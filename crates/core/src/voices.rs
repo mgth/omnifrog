@@ -268,15 +268,20 @@ fn one(path: &Path, reference: Option<&Path>, name: &str) -> Result<(Channel, u3
 ///
 /// Every position here is on the floor, and the encoder depends on it:
 /// harlettizer's cost guard refuses an overlay whose voice ends up far from
-/// where it belongs, and a voice at a floor speaker's place costs exactly
-/// nothing. The day the dub is laid onto the original's *dialogue* objects
+/// where it belongs, and a voice at the place of one of the master's floor
+/// elements costs exactly nothing. So the surround voices follow the
+/// master's bed (`master_bed`, its channels' names), not only the dub's. The day the dub is laid onto the original's *dialogue* objects
 /// — the idea this whole thing started from — the positions will be able to
 /// rise, and that refusal will arrive with them.
 ///
 /// Takes what the analysis decided rather than the analysis itself, since
 /// that is what the manifest keeps between the step that measured and the
 /// one that places.
-pub fn voice_objects(identical: bool, channels: &[String]) -> Vec<VoiceObject> {
+pub fn voice_objects(
+    identical: bool,
+    channels: &[String],
+    master_bed: &[&str],
+) -> Vec<VoiceObject> {
     let names: Vec<&str> = channels.iter().map(String::as_str).collect();
     if names.len() <= 1 {
         return names
@@ -313,11 +318,24 @@ pub fn voice_objects(identical: bool, channels: &[String]) -> Vec<VoiceObject> {
     // A 7.1 dub has a rear pair, which puts its side pair at the sides; a
     // 5.1 one has only the pair the bed calls side, and it is at the back.
     let rears = names.iter().any(|n| *n == "Lrs" || *n == "Rrs");
+    // Unless the master has nothing on the floor at the back: a bed whose
+    // surrounds are its side pair alone, as an Auro-3D master's 5.1 is, with
+    // its heights above the back corners. A voice at a back corner then has
+    // no floor element to land on, the nearest is the height above it, and
+    // on a layout with height the voice comes out of the ceiling. So every
+    // surround voice goes on that side pair, where the encoder has it.
+    let has = |name: &str| master_bed.contains(&name);
+    let sides_only = (has("Lss") || has("Rss")) && !(has("Lrs") || has("Rrs"));
+    let place = |name: &str| match name {
+        "Lrs" if sides_only => position("Lss", true),
+        "Rrs" if sides_only => position("Rss", true),
+        _ => position(name, rears || sides_only),
+    };
     names
         .into_iter()
         .map(|channel| VoiceObject {
             channel: channel.to_string(),
-            position: position(channel, rears),
+            position: place(channel),
             weight: 1.0,
         })
         .collect()
@@ -485,6 +503,11 @@ mod tests {
         }
     }
 
+    /// A master bed with a floor pair at the back as well as at the sides.
+    const SEVEN_ONE: [&str; 8] = ["L", "R", "C", "LFE", "Lss", "Rss", "Lrs", "Rrs"];
+    /// A master bed whose only surrounds are its side pair.
+    const FIVE_ONE: [&str; 6] = ["L", "R", "C", "LFE", "Lss", "Rss"];
+
     fn names(a: &Analysis) -> Vec<String> {
         a.channels.iter().map(|c| c.name.clone()).collect()
     }
@@ -509,7 +532,7 @@ mod tests {
             ],
             true,
         );
-        let objects = voice_objects(a.identical, &names(&a));
+        let objects = voice_objects(a.identical, &names(&a), &SEVEN_ONE);
         assert_eq!(objects.len(), 3);
         assert!(objects.iter().all(|o| o.channel == "C"));
         assert_eq!(objects[0].position, [0.0, 1.0, 0.0]);
@@ -529,7 +552,7 @@ mod tests {
             ],
             false,
         );
-        let objects = voice_objects(a.identical, &names(&a));
+        let objects = voice_objects(a.identical, &names(&a), &SEVEN_ONE);
         assert_eq!(objects.len(), 5);
         // No rear pair: the bed's side pair is the 5.1 surround, at the back.
         let lss = objects.iter().find(|o| o.channel == "Lss").unwrap();
@@ -552,16 +575,43 @@ mod tests {
             ],
             false,
         );
-        let objects = voice_objects(a.identical, &names(&a));
+        let objects = voice_objects(a.identical, &names(&a), &SEVEN_ONE);
         let at = |name: &str| objects.iter().find(|o| o.channel == name).unwrap().position;
         assert_eq!(at("Lss"), [-1.0, 0.0, 0.0]);
         assert_eq!(at("Lrs"), [-1.0, -1.0, 0.0]);
     }
 
     #[test]
+    fn a_master_with_only_side_surrounds_takes_every_surround_voice_at_the_sides() {
+        let at = |dub: &[&str], master: &[&str], name: &str| {
+            let dub: Vec<String> = dub.iter().map(|n| n.to_string()).collect();
+            voice_objects(false, &dub, master)
+                .into_iter()
+                .find(|o| o.channel == name)
+                .unwrap()
+                .position
+        };
+        let five_one = ["C", "L", "R", "Lss", "Rss"];
+        let seven_one = ["C", "L", "R", "Lss", "Rss", "Lrs", "Rrs"];
+        // Nothing on the master's floor at the back: the side pair carries
+        // the 5.1 surround, and a 7.1 dub's rear pair with it.
+        assert_eq!(at(&five_one, &FIVE_ONE, "Lss"), [-1.0, 0.0, 0.0]);
+        assert_eq!(at(&five_one, &FIVE_ONE, "Rss"), [1.0, 0.0, 0.0]);
+        assert_eq!(at(&seven_one, &FIVE_ONE, "Lrs"), [-1.0, 0.0, 0.0]);
+        assert_eq!(at(&seven_one, &FIVE_ONE, "Rrs"), [1.0, 0.0, 0.0]);
+        // The front does not move.
+        assert_eq!(at(&five_one, &FIVE_ONE, "L"), [-1.0, 1.0, 0.0]);
+        // A master with a back pair, or with no bed to say where its
+        // surrounds are, keeps the 5.1 surround at the back.
+        assert_eq!(at(&five_one, &SEVEN_ONE, "Lss"), [-1.0, -1.0, 0.0]);
+        assert_eq!(at(&five_one, &["LFE"], "Lss"), [-1.0, -1.0, 0.0]);
+        assert_eq!(at(&five_one, &[], "Rss"), [1.0, -1.0, 0.0]);
+    }
+
+    #[test]
     fn a_mono_dub_puts_its_one_voice_in_the_middle() {
         let a = analysis(vec![channel("C", 1.0, 0.3)], true);
-        let objects = voice_objects(a.identical, &names(&a));
+        let objects = voice_objects(a.identical, &names(&a), &SEVEN_ONE);
         assert_eq!(objects.len(), 1);
         assert_eq!(objects[0].position, [0.0, 1.0, 0.0]);
     }

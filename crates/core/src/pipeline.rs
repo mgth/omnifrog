@@ -7,11 +7,12 @@
 
 use crate::config::{Config, Encoder, IamfCodec, Pairs};
 use crate::job::{EncodeState, Job, Manifest, MasterState, SeparateState, Step};
-use crate::master::{MasterSet, Revoiced};
+use crate::master::{MasterSet, Revoiced, Trajectories};
 use crate::models::Catalogue;
 use crate::probe::{AudioTrack, Media};
 use crate::progress::{Event, Progress};
 use crate::runlog::RunLog;
+use crate::voices::VoiceObject;
 use crate::{Error, Result, encode, extract, master, probe, remux, separate, tracks, voices, wav};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -353,7 +354,7 @@ fn run_logged(
                         job.manifest.gain_db
                     }
                 };
-                let placed = voices::voice_objects(identical, &dub_state.elements);
+                let placed = placement(&job)?;
                 let revoiced = master::revoice(
                     &job,
                     &placed,
@@ -655,6 +656,12 @@ fn gone(job: &Job, progress: Progress) -> Option<Step> {
         if !whole {
             return complain(Step::Master, "the re-voiced master set is not all there");
         }
+        if !placed_as_now(job, &header) {
+            return complain(
+                Step::Master,
+                "the re-voiced master set places the voices elsewhere than this version does",
+            );
+        }
     }
     if let Some(state) = &job.manifest.encode
         && !std::fs::metadata(job.dir.join(&state.stream)).is_ok_and(|m| m.len() > 0)
@@ -670,6 +677,52 @@ fn gone(job: &Job, progress: Progress) -> Option<Step> {
         );
     }
     None
+}
+
+/// Where the dub's voices go: what its separation decided, on what the
+/// master can carry them on — its bed's surrounds most of all.
+fn placement(job: &Job) -> Result<Vec<VoiceObject>> {
+    let dub = job
+        .manifest
+        .separate_dub
+        .as_ref()
+        .ok_or_else(|| Error::msg("the dub's separation recorded nothing"))?;
+    let original = MasterSet::find(&job.extract_dir())?;
+    let bed: Vec<&str> = original.bed().map(|c| c.name.as_str()).collect();
+    Ok(voices::voice_objects(
+        dub.identical.unwrap_or(false),
+        &dub.elements,
+        &bed,
+    ))
+}
+
+/// Whether the re-voiced master set at `header` puts its voices where this
+/// version would. The placement is code, not a parameter the manifest
+/// compares, so a master set written before it changed would otherwise be
+/// encoded again as it was — and refused again the same way. Anything that
+/// cannot be read here is left to the steps that read it for real.
+fn placed_as_now(job: &Job, header: &std::path::Path) -> bool {
+    let (Ok(placed), Ok(set)) = (placement(job), MasterSet::read(header)) else {
+        return true;
+    };
+    let Ok(trajectories) = Trajectories::read(&set.metadata) else {
+        return true;
+    };
+    let objects: Vec<u32> = set.objects().map(|c| c.id).collect();
+    let Some(voices) = objects
+        .len()
+        .checked_sub(placed.len())
+        .map(|n| &objects[n..])
+    else {
+        return false;
+    };
+    voices.iter().zip(&placed).all(|(id, voice)| {
+        trajectories.of(*id).first().is_some_and(|(_, at)| {
+            at.iter()
+                .zip(&voice.position)
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+        })
+    })
 }
 
 /// « 1/6 extraction », the line a step opens with.
@@ -750,6 +803,7 @@ pub fn choose<'a>(media: &'a Media, options: &Options) -> Result<(&'a AudioTrack
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::tests::manifest;
     use crate::runlog::FILE_NAME;
     use std::fs;
 
@@ -853,5 +907,78 @@ mod tests {
         // From the first step, nothing was done before; done, every step.
         assert!(told(Some(Step::Extract)).is_empty());
         assert_eq!(told(None).len(), 3);
+    }
+
+    /// A master set's header with a 5.1 bed — side surrounds only — and
+    /// the objects `objects`.
+    fn header(name: &str, objects: &[u32]) -> String {
+        let mut text = format!(
+            "version: 0.5.1\npresentations:\n  - type: home\n    simplified: false\n    \
+             metadata: {name}.atmos.metadata\n    audio: {name}.atmos.audio\n    offset: 0.0\n    \
+             fps: 24\n    scBedConfiguration: [0, 1, 2, 3, 4, 5]\n    bedInstances:\n      - channels:\n"
+        );
+        for (id, channel) in ["L", "R", "C", "LFE", "Lss", "Rss"].iter().enumerate() {
+            text.push_str(&format!(
+                "          - channel: {channel}\n            ID: {id}\n"
+            ));
+        }
+        text.push_str("    objects:\n");
+        for id in objects {
+            text.push_str(&format!("      - ID: {id}\n"));
+        }
+        text
+    }
+
+    /// A job whose dub is a 5.1 of independent channels over a 5.1 master,
+    /// with a re-voiced master set placing the voices at `at`.
+    fn job_with_voices_at(name: &str, at: &[[i32; 3]; 5]) -> Job {
+        let work =
+            std::env::temp_dir().join(format!("omnifrog-pipeline-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let mut m = manifest();
+        m.separate_dub = Some(SeparateState {
+            signature: String::new(),
+            elements: ["L", "C", "R", "Rss", "Lss"].map(String::from).to_vec(),
+            lkfs: 0.0,
+            identical: Some(false),
+        });
+        let config = Config {
+            work_dir: Some(work),
+            ..Config::default()
+        };
+        let job = Job::new(&config, m);
+        fs::create_dir_all(job.extract_dir()).unwrap();
+        fs::create_dir_all(job.master_dir()).unwrap();
+        fs::write(job.extract_dir().join("vo.atmos"), header("vo", &[10])).unwrap();
+        let voices = [16, 17, 18, 19, 20];
+        fs::write(
+            job.master_dir().join("vf.atmos"),
+            header("vf", &[10, 16, 17, 18, 19, 20]),
+        )
+        .unwrap();
+        let mut events = String::from("sampleRate: 48000\nevents:\n");
+        events.push_str("  - ID: 10\n    samplePos: 0\n    active: true\n    pos: [0, 0, 1]\n");
+        for (id, [x, y, z]) in voices.iter().zip(at) {
+            events.push_str(&format!(
+                "  - ID: {id}\n    samplePos: 0\n    active: true\n    pos: [{x}, {y}, {z}]\n"
+            ));
+        }
+        fs::write(job.master_dir().join("vf.atmos.metadata"), events).unwrap();
+        job
+    }
+
+    #[test]
+    fn a_master_set_placed_by_an_older_version_is_made_again() {
+        let (l, c, r) = ([-1, 1, 0], [0, 1, 0], [1, 1, 0]);
+        let header = |job: &Job| job.master_dir().join("vf.atmos");
+        // The surround voices at the back corners, where a 5.1 master has
+        // nothing on the floor.
+        let job = job_with_voices_at("older", &[l, c, r, [1, -1, 0], [-1, -1, 0]]);
+        assert!(!placed_as_now(&job, &header(&job)));
+        let _ = fs::remove_dir_all(&job.dir);
+        // On its side pair, as this version places them.
+        let job = job_with_voices_at("now", &[l, c, r, [1, 0, 0], [-1, 0, 0]]);
+        assert!(placed_as_now(&job, &header(&job)));
+        let _ = fs::remove_dir_all(&job.dir);
     }
 }
