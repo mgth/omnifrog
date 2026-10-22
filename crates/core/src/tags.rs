@@ -194,7 +194,7 @@ mod tests {
         // The mode is the encoder the track records, with the same options.
         manifest.encoder = Encoder::IamfBed;
         let tag: Value = serde_json::from_str(&published(&manifest).unwrap()).unwrap();
-        assert_eq!(tag["encoder"], "iamf-lit");
+        assert_eq!(tag["encoder"], "iamf-bed");
         assert_eq!(tag["iamf_opts"], "--codec opus");
         assert!(tag.get("hz_opts").is_none(), "{tag}");
     }

@@ -33,7 +33,7 @@
 //!   the voices panned onto them exactly as the TrueHD overlay pans them —
 //!   the same objects, the same projection, the same guards, refused the
 //!   same way;
-//! - **`iamf-lit`**: the voices put on the fixed bed, and the original's
+//! - **`iamf-bed`**: the voices put on the fixed bed, and the original's
 //!   other objects left independent.
 //!
 //! Every other option is harlettizer's own, passed through as `iamf_opts`
@@ -233,7 +233,7 @@ fn flac_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> 
 
 /// Encode with harlettizer as IAMF objects, into an `.mka` of one track:
 /// the voices panned onto the master's objects (`encoder: iamf`) or put on
-/// the bed (`encoder: iamf-lit`). No TrueHD anywhere, and no bound of
+/// the bed (`encoder: iamf-bed`). No TrueHD anywhere, and no bound of
 /// sixteen. The overlay rounds what it mixes to the original's depth, as the
 /// TrueHD one does, so that the two carry the same scene.
 pub fn iamf(
@@ -388,7 +388,7 @@ fn into_matroska(help: &str) -> bool {
 }
 
 /// Whether an `iamf --help` offers what `encoder` asks of it, and if not
-/// the reason: `--overlay` for `iamf`, `--voices-to-bed` for `iamf-lit`.
+/// the reason: `--overlay` for `iamf`, `--voices-to-bed` for `iamf-bed`.
 pub(crate) fn iamf_mode(program: &Path, help: &str, encoder: Encoder) -> Result<()> {
     let Some(flag) = voices_flag(encoder) else {
         return Ok(());
@@ -702,7 +702,7 @@ fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log
         );
     }
     text.push_str(if encoder.is_iamf() {
-        "Or put the voices on the bed (--encoder iamf-lit), the master's other objects left as \
+        "Or put the voices on the bed (--encoder iamf-bed), the master's other objects left as \
          they are."
     } else {
         "Or encode with Dee (--encoder dee), which re-clusters the whole scene."
@@ -1104,7 +1104,7 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("--hz-opts"), "{said}");
-        assert!(said.contains("--encoder iamf-lit"), "{said}");
+        assert!(said.contains("--encoder iamf-bed"), "{said}");
         assert!(!said.contains("--encoder dee"), "{said}");
         // No stream to point at when none was left.
         assert!(!said.contains("written anyway"), "{said}");
@@ -1277,7 +1277,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains("no --voices-to-bed") && e.contains("encoder: iamf-lit"),
+            e.contains("no --voices-to-bed") && e.contains("encoder: iamf-bed"),
             "{e}"
         );
         // Nothing to ask for the TrueHD encoders.

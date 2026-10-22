@@ -71,7 +71,7 @@ enum Command {
         /// Write a full .mkv (video + the new track + the source's tracks, subtitles and chapters) instead of an .mka
         #[arg(long)]
         mkv: bool,
-        /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-lit with the voices on the bed
+        /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-bed with the voices on the bed
         #[arg(long, value_enum)]
         encoder: Option<EncoderArg>,
         /// Read only this many seconds of the film, for a trial run
@@ -86,7 +86,7 @@ enum Command {
         /// Options passed on to `harlettizer encode`, replacing the configuration's: --hz-opts "--presentations --overlay-cost 0"
         #[arg(long, allow_hyphen_values = true)]
         hz_opts: Option<String>,
-        /// Options passed on to `harlettizer iamf` with --encoder iamf or iamf-lit, replacing the configuration's: --iamf-opts "--codec opus --bitrate 48"; empty = harlettizer's defaults (FLAC, lossless)
+        /// Options passed on to `harlettizer iamf` with --encoder iamf or iamf-bed, replacing the configuration's: --iamf-opts "--codec opus --bitrate 48"; empty = harlettizer's defaults (FLAC, lossless)
         #[arg(long, allow_hyphen_values = true)]
         iamf_opts: Option<String>,
         /// The IAMF codec, replacing the configuration's: flac, lossless, or opus, lossy (a harlettizer built with its opus feature)
@@ -208,7 +208,7 @@ enum EncoderArg {
     Hz,
     Dee,
     Iamf,
-    #[value(name = "iamf-lit", alias = "iamf-bed")]
+    #[value(name = "iamf-bed", alias = "iamf-lit")]
     IamfBed,
 }
 

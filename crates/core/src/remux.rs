@@ -3,7 +3,7 @@
 //! Two shapes, both written by mkvmerge, which copies and never re-encodes:
 //!
 //! - an **`.mka`** of the new track alone — French, `Atmos Français`
-//!   (`IAMF Français` for IAMF, `IAMF Français (voix sur le lit)` with the
+//!   (`IAMF Français` for IAMF, `IAMF Français (voices on the bed)` with the
 //!   voices on the bed), default, carrying its tags. Named `<film>.Omnifrog-<codes>.mka` and put
 //!   beside the film, it is what a player loads beside the video;
 //! - a full **`.mkv`** — the source's video, the new track (default), the
@@ -45,7 +45,7 @@ pub fn track_name(encoder: Encoder) -> &'static str {
     match encoder {
         Encoder::Hz | Encoder::Dee => "Atmos Français",
         Encoder::Iamf => "IAMF Français",
-        Encoder::IamfBed => "IAMF Français (voix sur le lit)",
+        Encoder::IamfBed => "IAMF Français (voices on the bed)",
     }
 }
 
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(track_name(Encoder::Dee), "Atmos Français");
         assert_eq!(
             track_name(Encoder::IamfBed),
-            "IAMF Français (voix sur le lit)"
+            "IAMF Français (voices on the bed)"
         );
     }
 
