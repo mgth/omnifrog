@@ -59,8 +59,13 @@ pub struct App {
     pub device: Option<(Device, Recommendation)>,
     pub checks: Option<Vec<Check>>,
     pub checking: bool,
+    /// Checks asked for while others ran, on a configuration since
+    /// changed: run again once those are in.
+    recheck_pending: bool,
     /// The other machines' GPUs, by host; `None` until they first answered.
     pub remotes: Option<Vec<(String, Verdict)>>,
+    /// The same for the remotes.
+    remotes_pending: bool,
     /// Where the agent was when the remotes were last asked: looking for
     /// it touches sockets, which is not done while drawing.
     pub agent: Option<Agent>,
@@ -108,7 +113,9 @@ impl App {
             device: None,
             checks: None,
             checking: false,
+            recheck_pending: false,
             remotes: None,
+            remotes_pending: false,
             agent: None,
             asking_remotes: false,
             tool_refused: None,
@@ -154,6 +161,7 @@ impl App {
     /// which takes a second or two.
     pub fn recheck(&mut self) {
         if self.checking {
+            self.recheck_pending = true;
             return;
         }
         self.checking = true;
@@ -165,7 +173,11 @@ impl App {
     /// second each over SSH, ten for one that is off, two minutes at most
     /// for one that hangs.
     pub fn check_remotes(&mut self) {
-        if self.asking_remotes || self.config.remotes.is_empty() {
+        if self.asking_remotes {
+            self.remotes_pending = true;
+            return;
+        }
+        if self.config.remotes.is_empty() {
             return;
         }
         self.asking_remotes = true;
@@ -252,6 +264,9 @@ impl App {
                 self.config_error = None;
                 self.config_unreadable = false;
                 self.form.cancel_duplicates = self.config.cancel_duplicates;
+                // The remotes are this file's, not the defaults'.
+                self.remotes = None;
+                self.check_remotes();
             }
             Err(e) => self.config_error = Some(e.to_string()),
         }
@@ -273,7 +288,7 @@ impl App {
             let mut reload = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "Nothing is saved until it reads: fix or remove {}, then",
+                    "Nothing is saved or run until it reads: fix or remove {}, then",
                     Config::path().display()
                 ));
                 reload = ui.button("Reload").clicked();
@@ -362,8 +377,11 @@ impl App {
         self.start(Kind::Dub, name, request);
     }
 
+    /// Not while the configuration is unreadable: the request would be
+    /// built from the defaults, and a worker reading a file repaired since
+    /// would act on, or save, a mix of the two. Reload first.
     fn start(&mut self, kind: Kind, title: impl Into<String>, request: Request) {
-        if self.busy() {
+        if self.busy() || self.config_unreadable {
             return;
         }
         self.run = Some(Run::start(kind, title, &request, &self.ctx));
@@ -377,6 +395,10 @@ impl App {
                     self.remotes = Some(remotes);
                     self.agent = Some(agent);
                     self.asking_remotes = false;
+                    if std::mem::take(&mut self.remotes_pending) {
+                        self.remotes = None;
+                        self.check_remotes();
+                    }
                 }
                 Loaded::Checks(checks) => {
                     // A first launch on a machine not set up opens where
@@ -384,6 +406,9 @@ impl App {
                     let first = self.checks.is_none();
                     self.checks = Some(checks);
                     self.checking = false;
+                    if std::mem::take(&mut self.recheck_pending) {
+                        self.recheck();
+                    }
                     if first && !self.ready() && self.source.is_none() {
                         self.tab = Tab::Setup;
                     }
@@ -522,7 +547,8 @@ mod tests {
         let path = dir.join("config.yaml");
         let broken = "work_dir: /films/work\ntls: {group: [X25519MLKEM768]}\n";
         fs::write(&path, broken).unwrap();
-        // The only test of this binary that reads the environment.
+        // The only test of this binary that sets the environment; the other
+        // one that opens a window writes nothing, whichever file it reads.
         unsafe {
             std::env::set_var(ENV_CONFIG, &path);
             std::env::set_var(ENV_DATA, dir.join("data"));
@@ -532,9 +558,19 @@ mod tests {
         app.config.keep_work = true;
         app.save_config();
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
-
-        // Fixed on disk: reloading reads it, and saving writes again.
+        // Nor does anything run on the defaults, even once the file is
+        // repaired behind the window's back.
         fs::write(&path, "work_dir: /films/work\n").unwrap();
+        app.fetch(vec!["any".into()]);
+        app.source = Some(dir.join("film.mkv"));
+        app.dub();
+        assert!(app.run.is_none());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "work_dir: /films/work\n"
+        );
+
+        // Reloading reads it, and saving writes again.
         app.reload_config();
         assert!(!app.config_unreadable);
         assert_eq!(app.config.work_dir, Some(PathBuf::from("/films/work")));
@@ -546,5 +582,19 @@ mod tests {
             "{saved}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_asked_for_while_others_run_follow_them() {
+        let mut app = App::new(&egui::Context::default(), None);
+        // As if the first checks, on the configuration as it was, ran on.
+        app.checking = true;
+        app.recheck();
+        assert!(app.recheck_pending);
+        app.loaded_tx.send(Loaded::Checks(Vec::new())).unwrap();
+        app.drain();
+        // Their result is in, and the checks asked for since have started.
+        assert!(!app.recheck_pending);
+        assert!(app.checking);
     }
 }
