@@ -311,24 +311,35 @@ impl App {
     /// Read the configuration file again, after the user fixed it.
     pub fn reload_config(&mut self) {
         match Config::load() {
-            Ok(config) => {
-                self.on_disk = Some(config.clone());
-                self.config = config;
-                self.config_error = None;
-                self.config_detached = false;
-                self.form.cancel_duplicates = self.config.cancel_duplicates;
-                // The remotes are this file's, not the defaults', and so
-                // are the tools the open film was probed with.
-                self.remotes = None;
-                self.check_remotes();
-                if let Some(source) = self.source.clone() {
-                    self.open(source);
-                }
-            }
+            Ok(config) => self.adopt_config(config),
             Err(e) => self.config_error = Some(e.to_string()),
         }
         self.catalogue = Catalogue::load().ok();
         self.recheck();
+    }
+
+    /// Take `config`, just read from the file, as the window's, and bring
+    /// what was drawn from the one it replaces up to date: the form's
+    /// duplicate cancellation, the remotes' answers, the open film's probe
+    /// (its tools). Only what changed is asked again, so a fetch that
+    /// changed nothing keeps the film's tracks as they were chosen.
+    fn adopt_config(&mut self, config: Config) {
+        let old = std::mem::replace(&mut self.config, config);
+        self.on_disk = Some(self.config.clone());
+        self.config_error = None;
+        self.config_detached = false;
+        if old.cancel_duplicates != self.config.cancel_duplicates {
+            self.form.cancel_duplicates = self.config.cancel_duplicates;
+        }
+        if old.remotes != self.config.remotes {
+            self.remotes = None;
+            self.check_remotes();
+        }
+        if old.tools != self.config.tools
+            && let Some(source) = self.source.clone()
+        {
+            self.open(source);
+        }
     }
 
     /// The configuration's error, if any, at the top of a tab; while the
@@ -502,10 +513,7 @@ impl App {
             // protected, as at start.
             if !self.config_detached {
                 match Config::load() {
-                    Ok(config) => {
-                        self.on_disk = Some(config.clone());
-                        self.config = config;
-                    }
+                    Ok(config) => self.adopt_config(config),
                     Err(e) => {
                         self.config_error = Some(e.to_string());
                         self.config_detached = true;
@@ -755,5 +763,37 @@ mod tests {
         assert!(!app.probing);
         let expected = format!("probe {}", app.probe_id);
         assert!(matches!(&app.media, Some(Err(e)) if *e == expected));
+    }
+
+    #[test]
+    fn a_configuration_taken_from_the_file_refreshes_what_depends_on_it() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        let film = PathBuf::from("/films/film.mkv");
+        app.open(film.clone());
+        let probed = app.probe_id;
+
+        // As a fetch that changed nothing in the file: nothing asked again.
+        app.adopt_config(Config::default());
+        assert_eq!(app.probe_id, probed);
+        assert!(!app.asking_remotes);
+
+        // As the file edited during a setup: another ffprobe, a remote, no
+        // duplicate cancellation.
+        let mut edited = Config::default();
+        edited.tools.ffprobe = Some(PathBuf::from("/opt/ffmpeg/bin/ffprobe"));
+        edited.remotes = vec![omnifrog_core::config::Remote::new("gpu-box")];
+        edited.cancel_duplicates = false;
+        edited.keep_work = true;
+        assert!(app.form.cancel_duplicates);
+        app.adopt_config(edited.clone());
+        assert_eq!(app.config, edited);
+        assert!(app.probing && app.probe_id == probed + 1);
+        assert!(app.asking_remotes && app.remotes.is_none());
+        assert!(!app.form.cancel_duplicates);
     }
 }
