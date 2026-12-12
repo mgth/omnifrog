@@ -27,9 +27,9 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 # Downloads. TLS through rustls with the aws-lc-rs provider (the one with
-# ML-KEM), configured by `omnifrog_core::tls`; no gzip, so Content-Length
-# is the size that lands on disk.
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# ML-KEM), configured by `omnifrog_core::tls`. Gzip bodies are decoded.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+url = "2"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rayon = "1.10"
 realfft = "3.3"

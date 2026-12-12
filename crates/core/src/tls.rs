@@ -22,6 +22,9 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use ureq::config::ConfigBuilder;
+use ureq::tls::RootCerts;
+use ureq::typestate::AgentScope;
 
 /// A key exchange group, by the name the configuration file gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,11 +81,43 @@ impl Suite {
 }
 
 /// What the downloads offer, most preferred first in both lists.
+///
+/// Checked as the configuration is read: a misspelled key, an empty list
+/// or a repeated entry is an error there, before `setup` or a run changes
+/// anything, rather than a silent return to the default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(try_from = "RawTls")]
 pub struct Tls {
     pub groups: Vec<Group>,
     pub suites: Vec<Suite>,
+}
+
+/// The `tls:` key as written, before [`Tls`] checks it.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTls {
+    groups: Vec<Group>,
+    suites: Vec<Suite>,
+}
+
+impl Default for RawTls {
+    fn default() -> Self {
+        let Tls { groups, suites } = Tls::default();
+        Self { groups, suites }
+    }
+}
+
+impl TryFrom<RawTls> for Tls {
+    type Error = Error;
+
+    fn try_from(raw: RawTls) -> Result<Self> {
+        let tls = Self {
+            groups: raw.groups,
+            suites: raw.suites,
+        };
+        tls.check()?;
+        Ok(tls)
+    }
 }
 
 impl Default for Tls {
@@ -106,10 +141,14 @@ impl Tls {
         *self == Self::default()
     }
 
+    fn check(&self) -> Result<()> {
+        check("tls.groups", &self.groups)?;
+        check("tls.suites", &self.suites)
+    }
+
     /// The rustls provider offering exactly these groups and suites.
     pub fn provider(&self) -> Result<CryptoProvider> {
-        check("tls.groups", &self.groups)?;
-        check("tls.suites", &self.suites)?;
+        self.check()?;
         Ok(CryptoProvider {
             cipher_suites: self.suites.iter().map(|s| s.rustls()).collect(),
             kx_groups: self.groups.iter().map(|g| g.rustls()).collect(),
@@ -118,19 +157,31 @@ impl Tls {
     }
 
     /// An HTTP agent whose TLS is this, with `timeout` for the whole of one
-    /// request. No proxy, as before: the environment's is not read.
+    /// request. HTTPS only, redirects included: a plain `http://` URL, or a
+    /// redirect to one, is refused before anything is sent. No proxy, as
+    /// before: the environment's is not read.
     pub fn agent(&self, timeout: Duration) -> Result<ureq::Agent> {
+        let config = self.agent_config(timeout, RootCerts::WebPki)?.build();
+        Ok(ureq::Agent::new_with_config(config))
+    }
+
+    /// [`Self::agent`]'s settings, trusting `roots`; the tests trust their
+    /// own certificate and serve plain HTTP on loopback through it.
+    pub(crate) fn agent_config(
+        &self,
+        timeout: Duration,
+        roots: RootCerts,
+    ) -> Result<ConfigBuilder<AgentScope>> {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
-            .root_certs(ureq::tls::RootCerts::WebPki)
+            .root_certs(roots)
             .unversioned_rustls_crypto_provider(Arc::new(self.provider()?))
             .build();
-        let config = ureq::Agent::config_builder()
+        Ok(ureq::Agent::config_builder()
             .tls_config(tls)
+            .https_only(true)
             .proxy(None)
-            .timeout_global(Some(timeout))
-            .build();
-        Ok(ureq::Agent::new_with_config(config))
+            .timeout_global(Some(timeout)))
     }
 }
 
@@ -290,8 +341,43 @@ mod tests {
         assert_eq!(hello.suites, [CHACHA20]);
     }
 
+    /// The configuration file with this `tls:` key.
+    fn config(tls: &str) -> std::result::Result<crate::config::Config, serde_yaml_ng::Error> {
+        serde_yaml_ng::from_str(&format!("tls: {tls}\n"))
+    }
+
     #[test]
-    fn an_empty_or_repeated_list_is_refused() {
+    fn a_bad_tls_key_fails_the_configuration_as_it_is_read() {
+        for bad in [
+            // Misspelled: not a silent return to the default.
+            "{group: [X25519MLKEM768]}",
+            "{suite: [TLS_AES_256_GCM_SHA384]}",
+            "{groups: []}",
+            "{suites: [TLS_AES_256_GCM_SHA384, TLS_AES_256_GCM_SHA384]}",
+            // Post-quantum alone, and a TLS 1.2 suite, cannot be named.
+            "{groups: [MLKEM768]}",
+            "{suites: [TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]}",
+        ] {
+            assert!(config(bad).is_err(), "{bad} was accepted");
+        }
+        let one = config("{groups: [X25519MLKEM768]}").unwrap();
+        assert_eq!(one.tls.groups, [Group::X25519Mlkem768]);
+        assert_eq!(one.tls.suites, Tls::default().suites);
+    }
+
+    #[test]
+    fn the_default_stays_out_of_the_saved_configuration() {
+        let saved = serde_yaml_ng::to_string(&crate::config::Config::default()).unwrap();
+        assert!(!saved.contains("tls"), "{saved}");
+        let mut custom = crate::config::Config::default();
+        custom.tls.groups = vec![Group::P384];
+        let saved = serde_yaml_ng::to_string(&custom).unwrap();
+        let back: crate::config::Config = serde_yaml_ng::from_str(&saved).unwrap();
+        assert_eq!(back.tls, custom.tls);
+    }
+
+    #[test]
+    fn an_empty_or_repeated_list_built_in_code_is_refused() {
         let empty = Tls {
             groups: Vec::new(),
             ..Tls::default()
@@ -304,13 +390,99 @@ mod tests {
         assert!(twice.provider().is_err());
     }
 
+    /// A loopback listener, and whether anything connected to it.
+    fn untouched(listener: &TcpListener) -> bool {
+        listener.set_nonblocking(true).unwrap();
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
     #[test]
-    fn an_unknown_name_and_a_tls_1_2_suite_do_not_parse() {
-        assert!(serde_yaml_ng::from_str::<Tls>("groups: [MLKEM768]\n").is_err());
-        assert!(
-            serde_yaml_ng::from_str::<Tls>("suites: [TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]\n")
-                .is_err()
+    fn a_plain_http_url_is_refused_before_connecting() {
+        let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = plain.local_addr().unwrap().port();
+        let agent = Tls::default().agent(Duration::from_secs(5)).unwrap();
+        let err = agent
+            .get(format!("http://127.0.0.1:{port}/model.ckpt"))
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err}");
+        assert!(untouched(&plain));
+    }
+
+    /// An HTTPS server on loopback, under a P-384 certificate for
+    /// `localhost` the client is told to trust, that answers one request
+    /// with `response` and reports what its handshake settled on.
+    fn https_once(response: String) -> (u16, RootCerts, std::thread::JoinHandle<(String, String)>) {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::Write;
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let roots =
+            RootCerts::new_with_certs(&[ureq::tls::Certificate::from_der(cert.der()).to_owned()]);
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            Tls::default().provider().unwrap(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, socket);
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                tls.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            tls.write_all(response.as_bytes()).unwrap();
+            tls.flush().unwrap();
+            let group = format!(
+                "{:?}",
+                tls.conn.negotiated_key_exchange_group().unwrap().name()
+            );
+            let suite = format!("{:?}", tls.conn.negotiated_cipher_suite().unwrap().suite());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            (group, suite)
+        });
+        (port, roots, handle)
+    }
+
+    #[test]
+    fn a_redirect_from_https_to_plain_http_is_refused() {
+        let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain_port = plain.local_addr().unwrap().port();
+        let (port, roots, server) = https_once(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{plain_port}/model.ckpt\r\n\
+             Content-Length: 0\r\n\r\n"
+        ));
+        let agent = ureq::Agent::new_with_config(
+            Tls::default()
+                .agent_config(Duration::from_secs(5), roots)
+                .unwrap()
+                .build(),
         );
+        let err = agent
+            .get(format!("https://localhost:{port}/model.ckpt"))
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err}");
+        assert!(untouched(&plain));
+        // The first hop itself went over the hybrid group and a 256-bit suite.
+        let (group, suite) = server.join().unwrap();
+        assert_eq!(group, "X25519MLKEM768");
+        assert_eq!(suite, "TLS13_AES_256_GCM_SHA384");
     }
 
     /// Every host the catalogue downloads from, and the archive `setup`
