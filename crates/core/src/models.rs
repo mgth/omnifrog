@@ -334,7 +334,7 @@ pub fn fetch(model: &Model, config: &Config, progress: Progress) -> Result<Local
             "{}: fetching {}",
             model.key, model.config.file
         )));
-        download::fetch(&model.config.url, &local.config, progress)?;
+        download::fetch(&model.config.url, &local.config, &config.tls, progress)?;
     }
     if let (Some(source), Some(path)) = (&model.module, &local.module)
         && !path.is_file()
@@ -343,7 +343,7 @@ pub fn fetch(model: &Model, config: &Config, progress: Progress) -> Result<Local
             "{}: fetching {}",
             model.key, source.file
         )));
-        download::fetch(&source.url, path, progress)?;
+        download::fetch(&source.url, path, &config.tls, progress)?;
     }
     if !local.checkpoint.is_file() {
         match model.checkpoint.convert {
@@ -352,7 +352,12 @@ pub fn fetch(model: &Model, config: &Config, progress: Progress) -> Result<Local
                     "{}: fetching {}",
                     model.key, model.checkpoint.file
                 )));
-                download::fetch(&model.checkpoint.url, &local.checkpoint, progress)?;
+                download::fetch(
+                    &model.checkpoint.url,
+                    &local.checkpoint,
+                    &config.tls,
+                    progress,
+                )?;
             }
             Some(Convert::StripLightning) => {
                 let raw = dir.join(format!("{}.lightning", model.checkpoint.file));
@@ -361,7 +366,7 @@ pub fn fetch(model: &Model, config: &Config, progress: Progress) -> Result<Local
                         "{}: fetching {} (Lightning checkpoint, to convert)",
                         model.key, model.checkpoint.file
                     )));
-                    download::fetch(&model.checkpoint.url, &raw, progress)?;
+                    download::fetch(&model.checkpoint.url, &raw, &config.tls, progress)?;
                 }
                 progress(Event::message(format!(
                     "{}: converting {}",

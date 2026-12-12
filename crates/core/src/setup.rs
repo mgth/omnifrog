@@ -7,6 +7,7 @@
 
 use crate::config::{Config, Engine, Inference};
 use crate::progress::{Event, Progress};
+use crate::tls::Tls;
 use crate::{Error, Result, download, run, tools};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -454,7 +455,7 @@ pub fn run(config: &mut Config, options: &Options, progress: Progress) -> Result
             msst.display()
         )));
     } else {
-        install_msst(&venv_python, &msst, progress)?;
+        install_msst(&venv_python, &msst, &config.tls, progress)?;
     }
 
     // 4. Record and verify.
@@ -487,7 +488,7 @@ fn pip(python: &Path, args: &[&str], progress: Progress) -> Result<()> {
 
 /// The pinned MSST commit, as GitHub's zip archive, unpacked by the venv's
 /// own Python so nothing has to link a zip reader.
-fn install_msst(python: &Path, msst: &Path, progress: Progress) -> Result<()> {
+fn install_msst(python: &Path, msst: &Path, tls: &Tls, progress: Progress) -> Result<()> {
     let url = format!(
         "https://github.com/ZFTurbo/Music-Source-Separation-Training/archive/{MSST_COMMIT}.zip"
     );
@@ -496,7 +497,7 @@ fn install_msst(python: &Path, msst: &Path, progress: Progress) -> Result<()> {
         "fetching MSST at {}",
         &MSST_COMMIT[..7]
     )));
-    download::fetch(&url, &zip, progress)?;
+    download::fetch(&url, &zip, tls, progress)?;
     let staging = Config::data_dir().join("msst.unpack");
     if staging.exists() {
         fs::remove_dir_all(&staging).map_err(|e| Error::io(&staging, e))?;

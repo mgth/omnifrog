@@ -16,6 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 dirs.workspace = true
 ureq.workspace = true
+rustls.workspace = true
 rayon.workspace = true
 realfft.workspace = true
 

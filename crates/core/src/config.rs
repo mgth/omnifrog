@@ -8,6 +8,7 @@
 //! Keys this version does not know are kept and written back, so a file
 //! edited for a newer version survives an older one.
 
+use crate::tls::Tls;
 use crate::{Error, NAME, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -84,6 +85,10 @@ pub struct Config {
     /// [`crate::remote`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub remotes: Vec<Remote>,
+    /// What the downloads offer in TLS; see [`crate::tls`]. Left out of the
+    /// file while it is the built-in choice.
+    #[serde(skip_serializing_if = "Tls::is_default")]
+    pub tls: Tls,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -108,6 +113,7 @@ impl Default for Config {
             cancel_duplicates: true,
             keep_work: false,
             remotes: Vec::new(),
+            tls: Tls::default(),
             extra: BTreeMap::new(),
         }
     }
