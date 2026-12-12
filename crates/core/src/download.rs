@@ -48,7 +48,8 @@ const MAX_REDIRECTS: usize = 10;
 /// is. The redirects are followed here, not by the agent: each Location is
 /// resolved against the URL that sent it with [`url::Url::join`], as ureq
 /// 2 did, so a query-only one (`?download=1`) keeps the file name. Every
-/// hop goes through the agent, so HTTPS only.
+/// hop goes through the agent, so HTTPS only, within what is left of the
+/// agent's overall timeout: one deadline for the whole chain.
 pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
     let failed = |detail: String| Error::Download {
         url: url.to_string(),
@@ -58,8 +59,21 @@ pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Respons
     // catalogue's file name becomes `%20`, existing escapes and the query
     // stay as they are.
     let mut current = url::Url::parse(url).map_err(|e| failed(e.to_string()))?;
+    let deadline = agent
+        .config()
+        .timeouts()
+        .global
+        .map(|budget| std::time::Instant::now() + budget);
     for _ in 0..=MAX_REDIRECTS {
-        let response = agent.get(current.as_str()).call().map_err(|e| {
+        let mut request = agent.get(current.as_str());
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(failed("timed out following the redirects".into()));
+            }
+            request = request.config().timeout_global(Some(left)).build();
+        }
+        let response = request.call().map_err(|e| {
             failed(match e {
                 ureq::Error::StatusCode(code) => format!("HTTP {code}"),
                 e => e.to_string(),
@@ -72,7 +86,7 @@ pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Respons
             if status != 200 {
                 return Err(failed(format!("HTTP {status}")));
             }
-            check_encoding(&response).map_err(failed)?;
+            check_coding(&response).map_err(failed)?;
             return Ok(response);
         }
         // Any 3xx with somewhere to go is followed, 300 Multiple Choices
@@ -92,20 +106,48 @@ pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Respons
     Err(failed(format!("more than {MAX_REDIRECTS} redirects")))
 }
 
-/// The agent asks for `identity` and decodes nothing, so an encoded body
-/// would land on disk still encoded, with a Content-Length that matches,
-/// and look whole: refuse any coding but identity, in every
-/// Content-Encoding field and every item of each.
-fn check_encoding(response: &ureq::http::Response<ureq::Body>) -> std::result::Result<(), String> {
-    for field in response.headers().get_all("content-encoding") {
-        let field = field.to_str().unwrap_or("?");
-        if field
-            .split(',')
-            .map(str::trim)
-            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
-        {
-            return Err(format!("unsupported Content-Encoding `{field}`"));
-        }
+/// The body lands on disk as the reader hands it over, and must be whole:
+/// - The agent asks for `identity` and decodes nothing, so an encoded body
+///   would land still encoded, with a Content-Length that matches: any
+///   content coding but identity is refused, in every Content-Encoding
+///   field and every item of each.
+/// - The reader takes off chunked framing and nothing else: any other
+///   transfer coding (`gzip, chunked`) is refused the same way.
+/// - A body with neither a Content-Length nor chunked framing ends when the
+///   connection does, so one cut short would look whole: refused.
+fn check_coding(response: &ureq::http::Response<ureq::Body>) -> std::result::Result<(), String> {
+    let codings = |name: &str| -> Vec<String> {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .flat_map(|field| {
+                field
+                    .to_str()
+                    .unwrap_or("?")
+                    .split(',')
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+    if let Some(coding) = codings("content-encoding")
+        .iter()
+        .find(|c| *c != "identity")
+    {
+        return Err(format!("unsupported Content-Encoding `{coding}`"));
+    }
+    let transfer = codings("transfer-encoding");
+    if let Some(coding) = transfer.iter().find(|c| *c != "chunked") {
+        return Err(format!("unsupported Transfer-Encoding `{coding}`"));
+    }
+    if transfer.is_empty() && !response.headers().contains_key("content-length") {
+        return Err(
+            "neither a Content-Length nor chunked framing: a download cut short could not be \
+             told from a whole one"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -180,6 +222,14 @@ mod tests {
     fn http_serve(
         answers: Vec<(String, Vec<u8>)>,
     ) -> (u16, std::thread::JoinHandle<Vec<Vec<String>>>) {
+        http_serve_after(Duration::ZERO, answers)
+    }
+
+    /// The same, each answer `delay` after its request.
+    fn http_serve_after(
+        delay: Duration,
+        answers: Vec<(String, Vec<u8>)>,
+    ) -> (u16, std::thread::JoinHandle<Vec<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -196,9 +246,11 @@ mod tests {
                     }
                     lines.push(line.trim_end().to_string());
                 }
+                std::thread::sleep(delay);
                 let head = head.replacen("\r\n", "\r\nConnection: close\r\n", 1);
-                socket.write_all(head.as_bytes()).unwrap();
-                socket.write_all(&body).unwrap();
+                // A client that gave up has closed its end: nothing to tell.
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(&body);
                 requests.push(lines);
             }
             requests
@@ -478,5 +530,93 @@ mod tests {
             assert!(!dir.join("file.yaml.part").exists(), "{head}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Fetch `url` from the loopback server through `agent`: the error, if
+    /// any, and whether nothing was left behind.
+    fn try_fetch(agent: &ureq::Agent, port: u16, name: &str) -> (Result<Vec<u8>>, bool) {
+        let dir = scratch(name);
+        let dest = dir.join("file.yaml");
+        let result = fetch_with(
+            agent,
+            &format!("http://127.0.0.1:{port}/file.yaml"),
+            &dest,
+            &|_| {},
+        )
+        .map(|()| fs::read(&dest).unwrap());
+        let clean = result.is_ok() || (!dest.exists() && !dir.join("file.yaml.part").exists());
+        let _ = fs::remove_dir_all(&dir);
+        (result, clean)
+    }
+
+    #[test]
+    fn a_transfer_coding_other_than_chunked_is_refused() {
+        for fields in [
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: gzip\r\n",
+        ] {
+            let (port, server) = http_once(
+                format!("HTTP/1.1 200 OK\r\n{fields}\r\n"),
+                b"7\r\npartial\r\n0\r\n\r\n".to_vec(),
+            );
+            let (result, clean) = try_fetch(&agent(), port, "transfer");
+            server.join().unwrap();
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("Transfer-Encoding"),
+                "{fields}: {err}"
+            );
+            assert!(clean, "{fields}");
+        }
+        // Chunked alone is framing the reader checks: it lands.
+        let (port, server) = http_once(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".into(),
+            b"7\r\npartial\r\n0\r\n\r\n".to_vec(),
+        );
+        let (result, _) = try_fetch(&agent(), port, "chunked");
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), b"partial");
+    }
+
+    #[test]
+    fn a_body_with_no_length_and_no_chunks_is_refused() {
+        // Close-delimited: three bytes, then the connection goes.
+        let (port, server) = http_once("HTTP/1.1 200 OK\r\n\r\n".into(), b"abc".to_vec());
+        let (result, clean) = try_fetch(&agent(), port, "close");
+        server.join().unwrap();
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("Content-Length"), "{err}");
+        assert!(clean);
+    }
+
+    #[test]
+    fn one_deadline_covers_the_whole_redirect_chain() {
+        let agent = ureq::Agent::new_with_config(
+            Tls::default()
+                .agent_config(Duration::from_millis(300), ureq::tls::RootCerts::WebPki)
+                .unwrap()
+                .https_only(false)
+                .build(),
+        );
+        // Each hop alone fits in the budget; the two together do not.
+        let (port, server) = http_serve_after(
+            Duration::from_millis(210),
+            vec![
+                (
+                    "HTTP/1.1 302 Found\r\nLocation: /file.yaml?b\r\nContent-Length: 0\r\n\r\n"
+                        .into(),
+                    Vec::new(),
+                ),
+                (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", YAML.len()),
+                    YAML.to_vec(),
+                ),
+            ],
+        );
+        let (result, clean) = try_fetch(&agent, port, "deadline");
+        let _ = server.join();
+        assert!(result.is_err());
+        assert!(clean);
     }
 }

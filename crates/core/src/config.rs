@@ -604,11 +604,15 @@ impl Config {
         Self::load_from(&Self::path())
     }
 
+    /// The defaults only when there is no file: one that is there but
+    /// cannot be read (a directory that denies access, say) is an error,
+    /// not a silent return to the defaults.
     fn load_from(path: &Path) -> Result<Self> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(Error::io(path, e)),
+        };
         serde_yaml_ng::from_str(&text).map_err(|e| Error::Yaml {
             path: path.to_path_buf(),
             source: e,
@@ -785,6 +789,23 @@ mod tests {
         fs::write(&path, broken).unwrap();
         assert!(Config::update_at(&path, |c| c.python = None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_missing_file_means_the_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrog-config-access-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            Config::load_from(&dir.join("config.yaml")).unwrap(),
+            Config::default()
+        );
+        // There but not readable as a file: an error, not the defaults.
+        let there = dir.join("there.yaml");
+        fs::create_dir_all(&there).unwrap();
+        assert!(Config::load_from(&there).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
