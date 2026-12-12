@@ -27,6 +27,8 @@ pub enum Loaded {
     /// where ssh found the agent for them.
     Remotes(Vec<(String, Verdict)>, Agent),
     Probe {
+        /// Which `open` asked: only the latest one's answer counts.
+        id: u64,
         path: PathBuf,
         result: Result<Media, String>,
         chosen: Option<(u32, u32)>,
@@ -78,6 +80,8 @@ pub struct App {
     pub source: Option<PathBuf>,
     pub media: Option<Result<Media, String>>,
     pub probing: bool,
+    /// The latest `open`'s number.
+    probe_id: u64,
     pub original: Option<u32>,
     pub dub: Option<u32>,
     pub form: DubForm,
@@ -143,6 +147,7 @@ impl App {
             source: None,
             media: None,
             probing: false,
+            probe_id: 0,
             original: None,
             dub: None,
             form,
@@ -238,6 +243,8 @@ impl App {
         self.original = None;
         self.dub = None;
         self.probing = true;
+        self.probe_id += 1;
+        let id = self.probe_id;
         let config = self.config.clone();
         self.background(move || {
             let result = probe::media(&config, &path, &progress::quiet).map_err(|e| e.to_string());
@@ -251,6 +258,7 @@ impl App {
                     .map(|(o, d)| (o.index, d.index))
             });
             Loaded::Probe {
+                id,
                 path,
                 result,
                 chosen,
@@ -263,7 +271,7 @@ impl App {
     /// the defaults. The workers read the file themselves, so a run then
     /// fails on the same error rather than going on with the defaults.
     pub fn save_config(&mut self) {
-        if self.config_unreadable {
+        if self.config_unreadable || !self.file_still_reads() {
             return;
         }
         match self.config.save() {
@@ -274,6 +282,20 @@ impl App {
         self.recheck();
     }
 
+    /// Whether the configuration file still reads: it can be edited while
+    /// the window is open. If not, it is marked unreadable, as at start:
+    /// nothing is written or run until a reload.
+    fn file_still_reads(&mut self) -> bool {
+        match Config::load() {
+            Ok(_) => true,
+            Err(e) => {
+                self.config_error = Some(e.to_string());
+                self.config_unreadable = true;
+                false
+            }
+        }
+    }
+
     /// Read the configuration file again, after the user fixed it.
     pub fn reload_config(&mut self) {
         match Config::load() {
@@ -282,9 +304,13 @@ impl App {
                 self.config_error = None;
                 self.config_unreadable = false;
                 self.form.cancel_duplicates = self.config.cancel_duplicates;
-                // The remotes are this file's, not the defaults'.
+                // The remotes are this file's, not the defaults', and so
+                // are the tools the open film was probed with.
                 self.remotes = None;
                 self.check_remotes();
+                if let Some(source) = self.source.clone() {
+                    self.open(source);
+                }
             }
             Err(e) => self.config_error = Some(e.to_string()),
         }
@@ -399,7 +425,7 @@ impl App {
     /// built from the defaults, and a worker reading a file repaired since
     /// would act on, or save, a mix of the two. Reload first.
     fn start(&mut self, kind: Kind, title: impl Into<String>, request: Request) {
-        if self.busy() || self.config_unreadable {
+        if self.busy() || self.config_unreadable || !self.file_still_reads() {
             return;
         }
         self.run = Some(Run::start(kind, title, &request, &self.ctx));
@@ -432,12 +458,14 @@ impl App {
                     }
                 }
                 Loaded::Probe {
+                    id,
                     path,
                     result,
                     chosen,
                 } => {
-                    // A film opened since supersedes this one.
-                    if self.source.as_ref() != Some(&path) {
+                    // A film opened since, or the same one probed again on
+                    // a configuration reloaded since, supersedes this one.
+                    if id != self.probe_id || self.source.as_ref() != Some(&path) {
                         continue;
                     }
                     self.probing = false;
@@ -453,11 +481,17 @@ impl App {
             && run.pump()
             && matches!(run.kind, Kind::Setup | Kind::Fetch)
         {
-            // setup writes the venv and MSST into the configuration.
-            if !self.config_unreadable
-                && let Ok(config) = Config::load()
-            {
-                self.config = config;
+            // setup writes the venv and MSST into the configuration. A file
+            // edited into an unreadable one meanwhile is reported, and
+            // protected, as at start.
+            if !self.config_unreadable {
+                match Config::load() {
+                    Ok(config) => self.config = config,
+                    Err(e) => {
+                        self.config_error = Some(e.to_string());
+                        self.config_unreadable = true;
+                    }
+                }
             }
             self.catalogue = Catalogue::load().ok();
             self.recheck();
@@ -598,6 +632,17 @@ mod tests {
             saved.contains("/films/work") && saved.contains("keep_work: true"),
             "{saved}"
         );
+
+        // Edited into an unreadable file while the window is open: the
+        // next save finds out, keeps the edit, and nothing runs.
+        let edited = "models_dir: /mnt/models\ntls: {groups: [X25519, X25519]}\n";
+        fs::write(&path, edited).unwrap();
+        app.config.keep_work = false;
+        app.save_config();
+        assert!(app.config_unreadable && app.config_error.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        app.fetch(vec!["any".into()]);
+        assert!(app.run.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -620,5 +665,34 @@ mod tests {
         // Their result is in, and the checks asked for since have started.
         assert!(!app.recheck_pending);
         assert!(app.checking);
+    }
+
+    #[test]
+    fn a_probe_answer_counts_only_for_the_latest_open() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        let film = PathBuf::from("/films/film.mkv");
+        app.open(film.clone());
+        let stale = app.probe_id;
+        // The same film again, as a reload does.
+        app.open(film.clone());
+        let answer = |id| Loaded::Probe {
+            id,
+            path: film.clone(),
+            result: Err(format!("probe {id}")),
+            chosen: None,
+        };
+        app.loaded_tx.send(answer(stale)).unwrap();
+        app.drain();
+        assert!(app.probing && app.media.is_none());
+        app.loaded_tx.send(answer(app.probe_id)).unwrap();
+        app.drain();
+        assert!(!app.probing);
+        let expected = format!("probe {}", app.probe_id);
+        assert!(matches!(&app.media, Some(Err(e)) if *e == expected));
     }
 }

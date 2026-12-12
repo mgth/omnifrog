@@ -180,6 +180,8 @@ impl Tls {
         Ok(ureq::Agent::config_builder()
             .tls_config(tls)
             .https_only(true)
+            // `download` follows them, resolving each as ureq 2 did.
+            .max_redirects(0)
             // Files land as sent: nothing is decoded (see `download`).
             .accept_encoding(AutoHeaderValue::Provided(Arc::new("identity".to_string())))
             .proxy(None)
@@ -475,11 +477,17 @@ mod tests {
                 .unwrap()
                 .build(),
         );
-        let err = agent
-            .get(format!("https://localhost:{port}/model.ckpt"))
-            .call()
-            .unwrap_err();
-        assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err}");
+        let dir =
+            std::env::temp_dir().join(format!("omnifrog-tls-redirect-{}", std::process::id()));
+        let err = crate::download::fetch_with(
+            &agent,
+            &format!("https://localhost:{port}/model.ckpt"),
+            &dir.join("model.ckpt"),
+            &|_| {},
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.to_string().contains("https only"), "{err}");
         assert!(untouched(&plain));
         // The first hop itself went over the hybrid group and a 256-bit suite.
         let (group, suite) = server.join().unwrap();
@@ -515,9 +523,7 @@ mod tests {
         let mut failed = Vec::new();
         for url in &urls {
             let mut first = [0u8; 1024];
-            let got = agent
-                .get(url)
-                .call()
+            let got = crate::download::open(&agent, url)
                 .map_err(|e| e.to_string())
                 .and_then(|r| {
                     r.into_body()

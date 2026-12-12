@@ -21,7 +21,12 @@ pub fn fetch(url: &str, dest: &Path, tls: &Tls, progress: Progress) -> Result<()
 }
 
 /// [`fetch`] through `agent`.
-fn fetch_with(agent: &ureq::Agent, url: &str, dest: &Path, progress: Progress) -> Result<()> {
+pub(crate) fn fetch_with(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    progress: Progress,
+) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
@@ -36,13 +41,15 @@ fn fetch_with(agent: &ureq::Agent, url: &str, dest: &Path, progress: Progress) -
     result
 }
 
-fn stream(
-    agent: &ureq::Agent,
-    url: &str,
-    dest: &Path,
-    part: &Path,
-    progress: Progress,
-) -> Result<()> {
+/// Redirects followed before giving up, as ureq 2 did.
+const MAX_REDIRECTS: usize = 10;
+
+/// GET `url`: the response that carries the file, checked to be sent as
+/// is. The redirects are followed here, not by the agent: each Location is
+/// resolved against the URL that sent it with [`url::Url::join`], as ureq
+/// 2 did, so a query-only one (`?download=1`) keeps the file name. Every
+/// hop goes through the agent, so HTTPS only.
+pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
     let failed = |detail: String| Error::Download {
         url: url.to_string(),
         detail,
@@ -50,17 +57,36 @@ fn stream(
     // Through a URL parser first, as the old client did: a space in a
     // catalogue's file name becomes `%20`, existing escapes and the query
     // stay as they are.
-    let parsed = url::Url::parse(url).map_err(|e| failed(e.to_string()))?;
-    let response = agent.get(parsed.as_str()).call().map_err(|e| {
-        failed(match e {
-            ureq::Error::StatusCode(code) => format!("HTTP {code}"),
-            e => e.to_string(),
-        })
-    })?;
-    // The agent asks for `identity` and decodes nothing, so an encoded body
-    // would land on disk still encoded, with a Content-Length that matches,
-    // and look whole: refuse any coding but identity, in every
-    // Content-Encoding field and every item of each.
+    let mut current = url::Url::parse(url).map_err(|e| failed(e.to_string()))?;
+    for _ in 0..=MAX_REDIRECTS {
+        let response = agent.get(current.as_str()).call().map_err(|e| {
+            failed(match e {
+                ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+                e => e.to_string(),
+            })
+        })?;
+        let status = response.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            check_encoding(&response).map_err(failed)?;
+            return Ok(response);
+        }
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| failed(format!("HTTP {status} without a Location")))?;
+        current = current
+            .join(location)
+            .map_err(|e| failed(format!("redirect to `{location}`: {e}")))?;
+    }
+    Err(failed(format!("more than {MAX_REDIRECTS} redirects")))
+}
+
+/// The agent asks for `identity` and decodes nothing, so an encoded body
+/// would land on disk still encoded, with a Content-Length that matches,
+/// and look whole: refuse any coding but identity, in every
+/// Content-Encoding field and every item of each.
+fn check_encoding(response: &ureq::http::Response<ureq::Body>) -> std::result::Result<(), String> {
     for field in response.headers().get_all("content-encoding") {
         let field = field.to_str().unwrap_or("?");
         if field
@@ -68,9 +94,20 @@ fn stream(
             .map(str::trim)
             .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
         {
-            return Err(failed(format!("unsupported Content-Encoding `{field}`")));
+            return Err(format!("unsupported Content-Encoding `{field}`"));
         }
     }
+    Ok(())
+}
+
+fn stream(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    part: &Path,
+    progress: Progress,
+) -> Result<()> {
+    let response = open(agent, url)?;
     let total = response.body().content_length();
     let what = dest
         .file_name()
@@ -120,23 +157,41 @@ mod tests {
     /// `head` and `body`, and hands back the request's lines, the request
     /// line first.
     fn http_once(head: String, body: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let (port, handle) = http_serve(vec![(head, body)]);
+        (
+            port,
+            std::thread::spawn(move || handle.join().unwrap().remove(0)),
+        )
+    }
+
+    /// The same for one request per answer, in turn, each on a connection
+    /// of its own (`Connection: close` is added to each head); the request
+    /// lines it got, in order.
+    fn http_serve(
+        answers: Vec<(String, Vec<u8>)>,
+    ) -> (u16, std::thread::JoinHandle<Vec<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(socket.try_clone().unwrap());
-            let mut lines = Vec::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
+            let mut requests = Vec::new();
+            for (head, body) in answers {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    lines.push(line.trim_end().to_string());
                 }
-                lines.push(line.trim_end().to_string());
+                let head = head.replacen("\r\n", "\r\nConnection: close\r\n", 1);
+                socket.write_all(head.as_bytes()).unwrap();
+                socket.write_all(&body).unwrap();
+                requests.push(lines);
             }
-            socket.write_all(head.as_bytes()).unwrap();
-            socket.write_all(&body).unwrap();
-            lines
+            requests
         });
         (port, handle)
     }
@@ -262,6 +317,76 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("https only"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_query_only_redirect_keeps_the_file_name() {
+        let (port, server) = http_serve(vec![
+            (
+                "HTTP/1.1 302 Found\r\nLocation: ?download=1\r\nContent-Length: 0\r\n\r\n".into(),
+                Vec::new(),
+            ),
+            (
+                "HTTP/1.1 301 Moved\r\nLocation: /cdn/file.yaml?sig=a%2Bb\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+                Vec::new(),
+            ),
+            (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", YAML.len()),
+                YAML.to_vec(),
+            ),
+        ]);
+        let dir = scratch("redirect");
+        let dest = dir.join("file.yaml");
+        fetch_with(
+            &agent(),
+            &format!("http://127.0.0.1:{port}/models/file.yaml"),
+            &dest,
+            &|_| {},
+        )
+        .unwrap();
+        let firsts: Vec<String> = server
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|lines| lines[0].clone())
+            .collect();
+        assert_eq!(
+            firsts,
+            [
+                "GET /models/file.yaml HTTP/1.1",
+                "GET /models/file.yaml?download=1 HTTP/1.1",
+                "GET /cdn/file.yaml?sig=a%2Bb HTTP/1.1",
+            ]
+        );
+        assert_eq!(fs::read(&dest).unwrap(), YAML);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_redirect_loop_gives_up() {
+        let answers = (0..=MAX_REDIRECTS)
+            .map(|_| {
+                (
+                    "HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n".into(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let (port, server) = http_serve(answers);
+        let dir = scratch("loop");
+        let dest = dir.join("file.yaml");
+        let err = fetch_with(
+            &agent(),
+            &format!("http://127.0.0.1:{port}/again"),
+            &dest,
+            &|_| {},
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().contains("redirects"), "{err}");
+        assert!(!dest.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
