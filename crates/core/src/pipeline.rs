@@ -661,13 +661,18 @@ fn gone(job: &Job, progress: Progress) -> Option<Step> {
     {
         return complain(Step::Encode, "the encoded stream is not there");
     }
-    if let Some(output) = &job.manifest.output
-        && !output.is_file()
-    {
-        return complain(
-            Step::Remux,
-            "the track that was written is not there any more",
-        );
+    if let Some(output) = &job.manifest.output {
+        // Old encoder aliases still parse, but a completed job may have
+        // written its track under a different name. Reuse the stream.
+        if *output != job.output() {
+            return complain(Step::Remux, "the output path has changed");
+        }
+        if !output.is_file() {
+            return complain(
+                Step::Remux,
+                "the track that was written is not there any more",
+            );
+        }
     }
     None
 }
@@ -820,6 +825,27 @@ mod tests {
         assert!(job.join(FILE_NAME).is_file());
         assert!(output.with_extension("log").is_file());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_track_named_for_the_old_bed_encoder_is_remuxed_once() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-bed-name-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut m = crate::job::tests::manifest();
+        // Exercise the file check in isolation, with no extraction on disk.
+        m.done = 0;
+        m.out_dir = Some(dir.clone());
+        m.encoder = serde_yaml_ng::from_str("iamf-lit").unwrap();
+        let mut job = Job::new(&Config::default(), m);
+        let old = dir.join(job.output_name().replace("iamf-bed", "iamf-lit"));
+        fs::write(&old, b"old track").unwrap();
+        job.manifest.output = Some(old.clone());
+        assert_eq!(gone(&job, &|_| {}), Some(Step::Remux));
+        fs::write(job.output(), b"new track").unwrap();
+        job.manifest.output = Some(job.output());
+        assert_eq!(gone(&job, &|_| {}), None);
+        assert!(old.is_file());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A resumed run first says how long each step an earlier run did

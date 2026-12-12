@@ -889,6 +889,14 @@ fn reset_sigpipe() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_bed_encoder_accepts_both_spellings() {
+        for name in ["iamf-lit", "iamf-bed"] {
+            let encoder = EncoderArg::from_str(name, false).unwrap();
+            assert_eq!(Encoder::from(encoder).code(), "iamf-bed");
+        }
+    }
+
     /// A step started early rides at the end of the step's own line, or is
     /// the line when the step has none.
     #[test]

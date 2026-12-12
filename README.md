@@ -118,6 +118,9 @@ voices the master step appended:
 - **`iamf-bed`** — the voices on the fixed bed, the original's other objects independent. Written
   as `3.master/vf-bed.mka`, the track named `IAMF Français (voices on the bed)`, the output
   `<film>.Omnifrog-<model codes>-iamf-bed.mka` — beside the other, not over it.
+  The old spelling `iamf-lit` still works in commands and configuration files.
+  Resuming a completed job with the old name remuxes the saved stream under
+  the new name and leaves the old file in place.
 
   ```
   harlettizer iamf <job>/3.master/vf.atmos --objects --voices-to-bed K --out <job>/3.master/vf-bed.mka --progress [--mono-prefix <job>/3.master/wave] <iamf_opts>
