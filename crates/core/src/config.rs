@@ -601,27 +601,48 @@ impl Config {
 
     /// Load the file, or the defaults when there is none.
     pub fn load() -> Result<Self> {
-        let path = Self::path();
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
         if !path.is_file() {
             return Ok(Self::default());
         }
-        let text = fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+        let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
         serde_yaml_ng::from_str(&text).map_err(|e| Error::Yaml {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source: e,
         })
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
         let text = serde_yaml_ng::to_string(self).map_err(|e| Error::Yaml {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source: e,
         })?;
-        fs::write(&path, text).map_err(|e| Error::io(&path, e))
+        fs::write(path, text).map_err(|e| Error::io(path, e))
+    }
+
+    /// Write `change` into the file as it is now, not as it was read: for
+    /// what a long job (setup) found, so what was edited in the file while
+    /// it ran stays. A file that no longer reads is an error, left as it
+    /// is. The configuration written is returned.
+    pub fn update(change: impl FnOnce(&mut Self)) -> Result<Self> {
+        Self::update_at(&Self::path(), change)
+    }
+
+    fn update_at(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let mut config = Self::load_from(path)?;
+        change(&mut config);
+        config.save_to(path)?;
+        Ok(config)
     }
 
     /// Where this program keeps what it installs (venv, MSST, models, worker)
@@ -739,6 +760,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_update_keeps_what_was_edited_since_and_leaves_a_broken_file_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrog-config-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        fs::write(&path, "keep_work: true\n").unwrap();
+        let read_at_start = Config::load_from(&path).unwrap();
+        // Edited while a long job ran on `read_at_start`.
+        fs::write(&path, "keep_work: true\nmodels_dir: /mnt/models\n").unwrap();
+        let written =
+            Config::update_at(&path, |c| c.python = Some("/venv/bin/python".into())).unwrap();
+        assert!(read_at_start.models_dir.is_none());
+        let back = Config::load_from(&path).unwrap();
+        assert_eq!(back, written);
+        assert_eq!(back.models_dir, Some(PathBuf::from("/mnt/models")));
+        assert_eq!(back.python, Some(PathBuf::from("/venv/bin/python")));
+        assert!(back.keep_work);
+
+        let broken = "models_dir: /mnt/models\ntls: {group: [X25519]}\n";
+        fs::write(&path, broken).unwrap();
+        assert!(Config::update_at(&path, |c| c.python = None).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unknown_keys_survive_a_round_trip() {

@@ -66,14 +66,19 @@ pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Respons
             })
         })?;
         let status = response.status().as_u16();
-        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if !(300..400).contains(&status) {
             check_encoding(&response).map_err(failed)?;
             return Ok(response);
         }
+        // Any 3xx with somewhere to go is followed, 300 Multiple Choices
+        // included (its Location is the server's pick), as ureq 2 did; one
+        // without (a 304, a bare 300) is not the file and is refused rather
+        // than written.
         let location = response
             .headers()
             .get("location")
             .and_then(|v| v.to_str().ok())
+            .filter(|_| status != 304)
             .ok_or_else(|| failed(format!("HTTP {status} without a Location")))?;
         current = current
             .join(location)
@@ -388,5 +393,55 @@ mod tests {
         assert!(err.to_string().contains("redirects"), "{err}");
         assert!(!dest.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_choices_follow_the_server_s_pick_and_a_bare_3xx_is_refused() {
+        let (port, server) = http_serve(vec![
+            (
+                "HTTP/1.1 300 Multiple Choices\r\nLocation: /file.yaml\r\nContent-Length: 7\r\n\r\n"
+                    .into(),
+                b"choices".to_vec(),
+            ),
+            (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", YAML.len()),
+                YAML.to_vec(),
+            ),
+        ]);
+        let dir = scratch("choices");
+        let dest = dir.join("file.yaml");
+        fetch_with(
+            &agent(),
+            &format!("http://127.0.0.1:{port}/menu"),
+            &dest,
+            &|_| {},
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), YAML);
+        let _ = fs::remove_dir_all(&dir);
+
+        for head in [
+            "HTTP/1.1 300 Multiple Choices\r\nContent-Length: 7\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nLocation: /file.yaml\r\nContent-Length: 7\r\n\r\n",
+        ] {
+            let (port, server) = http_once(head.to_string(), b"choices".to_vec());
+            let dir = scratch("bare3xx");
+            let dest = dir.join("file.yaml");
+            let err = fetch_with(
+                &agent(),
+                &format!("http://127.0.0.1:{port}/menu"),
+                &dest,
+                &|_| {},
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            assert!(
+                err.to_string().contains("without a Location"),
+                "{head}: {err}"
+            );
+            assert!(!dest.exists(), "{head}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
