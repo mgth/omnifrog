@@ -321,8 +321,9 @@ impl App {
     /// Take `config`, just read from the file, as the window's, and bring
     /// what was drawn from the one it replaces up to date: the form's
     /// duplicate cancellation, the remotes' answers, the open film's probe
-    /// (its tools). Only what changed is asked again, so a fetch that
-    /// changed nothing keeps the film's tracks as they were chosen.
+    /// (the tools it runs). Only what changed is asked again, so a fetch
+    /// that changed nothing, or only an output tool, keeps the film's
+    /// tracks as they were chosen.
     fn adopt_config(&mut self, config: Config) {
         let old = std::mem::replace(&mut self.config, config);
         self.on_disk = Some(self.config.clone());
@@ -335,7 +336,7 @@ impl App {
             self.remotes = None;
             self.check_remotes();
         }
-        if old.tools != self.config.tools
+        if probe_tools(&old) != probe_tools(&self.config)
             && let Some(source) = self.source.clone()
         {
             self.open(source);
@@ -612,6 +613,13 @@ impl eframe::App for App {
     }
 }
 
+/// The tools `probe::media` runs; the others (mkvmerge, harlettizer, the
+/// encoders) do not change what the film is found to hold.
+fn probe_tools(config: &Config) -> [&Option<PathBuf>; 3] {
+    let tools = &config.tools;
+    [&tools.ffprobe, &tools.ffmpeg, &tools.harletty]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +803,28 @@ mod tests {
         assert!(app.probing && app.probe_id == probed + 1);
         assert!(app.asking_remotes && app.remotes.is_none());
         assert!(!app.form.cancel_duplicates);
+    }
+
+    #[test]
+    fn an_output_tool_changed_keeps_the_chosen_tracks() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        app.open(PathBuf::from("/films/film.mkv"));
+        app.probing = false;
+        app.original = Some(3);
+        app.dub = Some(5);
+        let probed = app.probe_id;
+        let mut edited = Config::default();
+        edited.tools.mkvmerge = Some(PathBuf::from("/opt/mkvtoolnix/mkvmerge"));
+        edited.tools.harlettizer = Some(PathBuf::from("/opt/harlettizer"));
+        edited.tools.dee = Some(PathBuf::from("/opt/dee"));
+        app.adopt_config(edited);
+        assert_eq!(app.probe_id, probed);
+        assert_eq!((app.original, app.dub), (Some(3), Some(5)));
+        assert!(!app.probing);
     }
 }
