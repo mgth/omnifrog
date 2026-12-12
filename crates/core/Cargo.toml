@@ -37,5 +37,3 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # A certificate for the loopback HTTPS server the TLS tests talk to.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
-# Gzip bodies for the download tests.
-flate2 = "1"

@@ -27,8 +27,9 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 # Downloads. TLS through rustls with the aws-lc-rs provider (the one with
-# ML-KEM), configured by `omnifrog_core::tls`. Gzip bodies are decoded.
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+# ML-KEM), configured by `omnifrog_core::tls`. No decoding: the downloads
+# ask for `identity` and refuse any other Content-Encoding.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = "2"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rayon = "1.10"

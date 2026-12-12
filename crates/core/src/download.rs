@@ -57,13 +57,18 @@ fn stream(
             e => e.to_string(),
         })
     })?;
-    // A gzip body comes out decoded, its Content-Encoding and Content-Length
-    // gone. Any other encoding would land on disk still encoded and look
-    // whole: refuse it.
-    if let Some(encoding) = response.headers().get("content-encoding") {
-        let encoding = encoding.to_str().unwrap_or("?");
-        if !encoding.eq_ignore_ascii_case("identity") {
-            return Err(failed(format!("unsupported Content-Encoding `{encoding}`")));
+    // The agent asks for `identity` and decodes nothing, so an encoded body
+    // would land on disk still encoded, with a Content-Length that matches,
+    // and look whole: refuse any coding but identity, in every
+    // Content-Encoding field and every item of each.
+    for field in response.headers().get_all("content-encoding") {
+        let field = field.to_str().unwrap_or("?");
+        if field
+            .split(',')
+            .map(str::trim)
+            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+        {
+            return Err(failed(format!("unsupported Content-Encoding `{field}`")));
         }
     }
     let total = response.body().content_length();
@@ -112,23 +117,26 @@ mod tests {
     use std::time::Duration;
 
     /// A plain HTTP server on loopback that answers one request with
-    /// `head` and `body`, and hands back the request line it got.
-    fn http_once(head: String, body: Vec<u8>) -> (u16, std::thread::JoinHandle<String>) {
+    /// `head` and `body`, and hands back the request's lines, the request
+    /// line first.
+    fn http_once(head: String, body: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(socket.try_clone().unwrap());
-            let mut first = String::new();
-            reader.read_line(&mut first).unwrap();
-            let mut line = String::new();
-            while line != "\r\n" {
-                line.clear();
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                lines.push(line.trim_end().to_string());
             }
             socket.write_all(head.as_bytes()).unwrap();
             socket.write_all(&body).unwrap();
-            first.trim_end().to_string()
+            lines
         });
         (port, handle)
     }
@@ -155,18 +163,15 @@ mod tests {
     const YAML: &[u8] = b"audio:\n  chunk_size: 485100\n  num_channels: 2\n";
 
     #[test]
-    fn a_gzip_body_lands_decoded() {
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(YAML).unwrap();
-        let gz = gz.finish().unwrap();
+    fn identity_is_asked_for_and_lands_as_sent() {
         let (port, server) = http_once(
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
-                gz.len()
+                "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: {}\r\n\r\n",
+                YAML.len()
             ),
-            gz,
+            YAML.to_vec(),
         );
-        let dir = scratch("gzip");
+        let dir = scratch("identity");
         let dest = dir.join("config.yaml");
         fetch_with(
             &agent(),
@@ -175,34 +180,52 @@ mod tests {
             &|_| {},
         )
         .unwrap();
-        server.join().unwrap();
+        let request = server.join().unwrap();
+        assert!(
+            request
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("accept-encoding: identity")),
+            "{request:#?}"
+        );
         assert_eq!(fs::read(&dest).unwrap(), YAML);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_body_in_an_encoding_not_decoded_is_refused() {
-        let (port, server) = http_once(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
-                YAML.len()
-            ),
-            YAML.to_vec(),
-        );
-        let dir = scratch("br");
-        let dest = dir.join("config.yaml");
-        let err = fetch_with(
-            &agent(),
-            &format!("http://127.0.0.1:{port}/config.yaml"),
-            &dest,
-            &|_| {},
-        )
-        .unwrap_err();
-        server.join().unwrap();
-        assert!(err.to_string().contains("Content-Encoding"), "{err}");
-        assert!(!dest.exists());
-        assert!(!dir.join("config.yaml.part").exists());
-        let _ = fs::remove_dir_all(&dir);
+    fn an_encoded_body_is_refused_whatever_its_fields_say() {
+        for fields in [
+            "Content-Encoding: gzip\r\n",
+            "Content-Encoding: br\r\n",
+            // Origin and intermediary each adding gzip, in separate fields.
+            "Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n",
+            "Content-Encoding: identity\r\nContent-Encoding: gzip\r\n",
+            "Content-Encoding: identity, gzip\r\n",
+        ] {
+            let (port, server) = http_once(
+                format!(
+                    "HTTP/1.1 200 OK\r\n{fields}Content-Length: {}\r\n\r\n",
+                    YAML.len()
+                ),
+                YAML.to_vec(),
+            );
+            let dir = scratch("encoded");
+            let dest = dir.join("config.yaml");
+            let err = fetch_with(
+                &agent(),
+                &format!("http://127.0.0.1:{port}/config.yaml"),
+                &dest,
+                &|_| {},
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            assert!(
+                err.to_string().contains("Content-Encoding"),
+                "{fields}: {err}"
+            );
+            assert!(!dest.exists(), "{fields}");
+            assert!(!dir.join("config.yaml.part").exists(), "{fields}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -221,7 +244,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            server.join().unwrap(),
+            server.join().unwrap()[0],
             "GET /my%20model/v1%2B2.yaml?download=1 HTTP/1.1"
         );
         assert_eq!(fs::read(&dest).unwrap(), YAML);

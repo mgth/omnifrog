@@ -51,6 +51,10 @@ pub struct App {
     pub tab: Tab,
     pub config: Config,
     pub config_error: Option<String>,
+    /// The file on disk could not be read: `config` is only the defaults,
+    /// and saving them would overwrite the user's settings. Nothing is
+    /// written until a reload succeeds.
+    pub config_unreadable: bool,
     pub catalogue: Option<Catalogue>,
     pub device: Option<(Device, Recommendation)>,
     pub checks: Option<Vec<Check>>,
@@ -79,9 +83,9 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context, film: Option<PathBuf>) -> Self {
-        let (config, config_error) = match Config::load() {
-            Ok(config) => (config, None),
-            Err(e) => (Config::default(), Some(e.to_string())),
+        let (config, config_error, config_unreadable) = match Config::load() {
+            Ok(config) => (config, None, false),
+            Err(e) => (Config::default(), Some(e.to_string()), true),
         };
         let catalogue = Catalogue::load().ok();
         let (loaded_tx, loaded_rx) = channel();
@@ -99,6 +103,7 @@ impl App {
             tab: Tab::Film,
             config,
             config_error,
+            config_unreadable,
             catalogue,
             device: None,
             checks: None,
@@ -223,14 +228,60 @@ impl App {
         });
     }
 
-    /// Write the configuration, and check again what depends on it.
+    /// Write the configuration, and check again what depends on it. Not
+    /// while the file on disk is unreadable: that would replace it with
+    /// the defaults. The workers read the file themselves, so a run then
+    /// fails on the same error rather than going on with the defaults.
     pub fn save_config(&mut self) {
+        if self.config_unreadable {
+            return;
+        }
         match self.config.save() {
             Ok(()) => self.config_error = None,
             Err(e) => self.config_error = Some(e.to_string()),
         }
         self.catalogue = Catalogue::load().ok();
         self.recheck();
+    }
+
+    /// Read the configuration file again, after the user fixed it.
+    pub fn reload_config(&mut self) {
+        match Config::load() {
+            Ok(config) => {
+                self.config = config;
+                self.config_error = None;
+                self.config_unreadable = false;
+                self.form.cancel_duplicates = self.config.cancel_duplicates;
+            }
+            Err(e) => self.config_error = Some(e.to_string()),
+        }
+        self.catalogue = Catalogue::load().ok();
+        self.recheck();
+    }
+
+    /// The configuration's error, if any, at the top of a tab; while the
+    /// file is unreadable, what to do about it and a way to read it again.
+    pub fn config_banner(&mut self, ui: &mut Ui) {
+        let Some(error) = &self.config_error else {
+            return;
+        };
+        ui.colored_label(
+            egui::Color32::from_rgb(230, 90, 80),
+            format!("Configuration: {error}"),
+        );
+        if self.config_unreadable {
+            let mut reload = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Nothing is saved until it reads: fix or remove {}, then",
+                    Config::path().display()
+                ));
+                reload = ui.button("Reload").clicked();
+            });
+            if reload {
+                self.reload_config();
+            }
+        }
     }
 
     /// Everything a run needs is there.
@@ -360,7 +411,9 @@ impl App {
             && matches!(run.kind, Kind::Setup | Kind::Fetch)
         {
             // setup writes the venv and MSST into the configuration.
-            if let Ok(config) = Config::load() {
+            if !self.config_unreadable
+                && let Ok(config) = Config::load()
+            {
                 self.config = config;
             }
             self.catalogue = Catalogue::load().ok();
@@ -452,5 +505,46 @@ impl eframe::App for App {
                     Tab::Setup => crate::view_setup::ui(self, ui),
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnifrog_core::config::{ENV_CONFIG, ENV_DATA};
+    use std::fs;
+
+    #[test]
+    fn an_unreadable_configuration_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-gui-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let broken = "work_dir: /films/work\ntls: {group: [X25519MLKEM768]}\n";
+        fs::write(&path, broken).unwrap();
+        // The only test of this binary that reads the environment.
+        unsafe {
+            std::env::set_var(ENV_CONFIG, &path);
+            std::env::set_var(ENV_DATA, dir.join("data"));
+        }
+        let mut app = App::new(&egui::Context::default(), None);
+        assert!(app.config_unreadable);
+        app.config.keep_work = true;
+        app.save_config();
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+
+        // Fixed on disk: reloading reads it, and saving writes again.
+        fs::write(&path, "work_dir: /films/work\n").unwrap();
+        app.reload_config();
+        assert!(!app.config_unreadable);
+        assert_eq!(app.config.work_dir, Some(PathBuf::from("/films/work")));
+        app.config.keep_work = true;
+        app.save_config();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("/films/work") && saved.contains("keep_work: true"),
+            "{saved}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

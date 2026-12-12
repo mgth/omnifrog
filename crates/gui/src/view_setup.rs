@@ -17,9 +17,7 @@ const RED: Color32 = Color32::from_rgb(230, 90, 80);
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
-    if let Some(error) = &app.config_error {
-        ui.colored_label(RED, format!("Configuration: {error}"));
-    }
+    app.config_banner(ui);
     device(app, ui);
     other_machines(app, ui);
     ui.add_space(10.0);

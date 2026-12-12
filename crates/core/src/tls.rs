@@ -22,7 +22,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
-use ureq::config::ConfigBuilder;
+use ureq::config::{AutoHeaderValue, ConfigBuilder};
 use ureq::tls::RootCerts;
 use ureq::typestate::AgentScope;
 
@@ -180,6 +180,8 @@ impl Tls {
         Ok(ureq::Agent::config_builder()
             .tls_config(tls)
             .https_only(true)
+            // Files land as sent: nothing is decoded (see `download`).
+            .accept_encoding(AutoHeaderValue::Provided(Arc::new("identity".to_string())))
             .proxy(None)
             .timeout_global(Some(timeout)))
     }
