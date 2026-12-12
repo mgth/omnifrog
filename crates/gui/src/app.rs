@@ -55,6 +55,8 @@ pub struct App {
     /// and saving them would overwrite the user's settings. Nothing is
     /// written until a reload succeeds.
     pub config_unreadable: bool,
+    /// Whether `background` runs its work; off in the tests.
+    background_work: bool,
     pub catalogue: Option<Catalogue>,
     pub device: Option<(Device, Recommendation)>,
     pub checks: Option<Vec<Check>>,
@@ -88,11 +90,30 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context, film: Option<PathBuf>) -> Self {
-        let (config, config_error, config_unreadable) = match Config::load() {
+        let mut app = Self::build(ctx, Config::load(), Catalogue::load().ok(), true);
+        app.detect_device();
+        app.recheck();
+        app.check_remotes();
+        if let Some(film) = film {
+            app.open(film);
+        }
+        app
+    }
+
+    /// The window over `loaded`, the configuration as read, before it asks
+    /// anything; `background_work` false keeps the questions that go out
+    /// to the machine (the device, the checks, the remotes over SSH) from
+    /// leaving, for the tests.
+    fn build(
+        ctx: &egui::Context,
+        loaded: omnifrog_core::Result<Config>,
+        catalogue: Option<Catalogue>,
+        background_work: bool,
+    ) -> Self {
+        let (config, config_error, config_unreadable) = match loaded {
             Ok(config) => (config, None, false),
             Err(e) => (Config::default(), Some(e.to_string()), true),
         };
-        let catalogue = Catalogue::load().ok();
         let (loaded_tx, loaded_rx) = channel();
         let form = DubForm {
             mkv: false,
@@ -104,7 +125,7 @@ impl App {
             out_dir: None,
             restart: false,
         };
-        let mut app = Self {
+        Self {
             tab: Tab::Film,
             config,
             config_error,
@@ -129,18 +150,15 @@ impl App {
             loaded_tx,
             loaded_rx,
             ctx: ctx.clone(),
-        };
-        app.detect_device();
-        app.recheck();
-        app.check_remotes();
-        if let Some(film) = film {
-            app.open(film);
+            background_work,
         }
-        app
     }
 
     /// Run `work` on a thread of its own and hand its result to the window.
     fn background(&self, work: impl FnOnce() -> Loaded + Send + 'static) {
+        if !self.background_work {
+            return;
+        }
         let tx = self.loaded_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -547,13 +565,12 @@ mod tests {
         let path = dir.join("config.yaml");
         let broken = "work_dir: /films/work\ntls: {group: [X25519MLKEM768]}\n";
         fs::write(&path, broken).unwrap();
-        // The only test of this binary that sets the environment; the other
-        // one that opens a window writes nothing, whichever file it reads.
+        // The only test of this binary that sets or reads the environment.
         unsafe {
             std::env::set_var(ENV_CONFIG, &path);
             std::env::set_var(ENV_DATA, dir.join("data"));
         }
-        let mut app = App::new(&egui::Context::default(), None);
+        let mut app = App::build(&egui::Context::default(), Config::load(), None, false);
         assert!(app.config_unreadable);
         app.config.keep_work = true;
         app.save_config();
@@ -586,9 +603,16 @@ mod tests {
 
     #[test]
     fn checks_asked_for_while_others_run_follow_them() {
-        let mut app = App::new(&egui::Context::default(), None);
+        // The defaults, nothing read from the machine, nothing asked of it.
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
         // As if the first checks, on the configuration as it was, ran on.
-        app.checking = true;
+        app.recheck();
+        assert!(app.checking && !app.recheck_pending);
         app.recheck();
         assert!(app.recheck_pending);
         app.loaded_tx.send(Loaded::Checks(Vec::new())).unwrap();
