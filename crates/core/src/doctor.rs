@@ -295,7 +295,7 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
                 "iamf",
                 Status::Ok,
                 "harlettizer writes IAMF into .mka, the voices panned onto the objects (encoder: \
-                 iamf) or on the bed (encoder: iamf-lit)",
+                 iamf) or on the bed (encoder: iamf-bed)",
             );
         }
         ([], lacking) => format!(

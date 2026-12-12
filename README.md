@@ -97,7 +97,7 @@ says to use Dee, which re-clusters the whole scene. A harlettizer that has `--mo
 the master's waveforms where they are; one that has not is handed an interleaved CAF, some twenty
 gigabytes a film, deleted once the stream is written.
 
-`--encoder iamf` and `--encoder iamf-lit` write [IAMF](https://aomediacodec.github.io/iamf/) instead
+`--encoder iamf` and `--encoder iamf-bed` write [IAMF](https://aomediacodec.github.io/iamf/) instead
 of TrueHD — the open format browsers and televisions decode — with `harlettizer iamf`, straight into
 an `.mka` of one `A_IAMF` track that the remux takes as it takes a TrueHD stream. Nothing in either
 goes through TrueHD: harlettizer reads the re-voiced master set and codes it as IAMF v2.0 objects,
@@ -108,16 +108,19 @@ voices the master step appended:
   the same way, under the same guards (`--overlay-cost`, `--overlay-drift`, …, with the same
   defaults), the elements a voice is mixed into rounded to the original's depth as `hz` rounds them
   (`--fold-depth`, unless `iamf_opts` gives it). A refused overlay fails the run as `hz` does, naming the option that would decline the
-  guard as an `--iamf-opts` to pass, or `--encoder iamf-lit`. Written as `3.master/vf.mka`, the
+  guard as an `--iamf-opts` to pass, or `--encoder iamf-bed`. Written as `3.master/vf.mka`, the
   track named `IAMF Français`, the output `<film>.Omnifrog-<model codes>-iamf.mka`.
 
   ```
   harlettizer iamf <job>/3.master/vf.atmos --objects --overlay K --out <job>/3.master/vf.mka --progress [--mono-prefix <job>/3.master/wave] [--fold-depth BITS] <iamf_opts>
   ```
 
-- **`iamf-lit`** — the voices on the fixed bed, the original's other objects independent. Written
-  as `3.master/vf-bed.mka`, the track named `IAMF Français (voix sur le lit)`, the output
-  `<film>.Omnifrog-<model codes>-iamf-lit.mka` — beside the other, not over it.
+- **`iamf-bed`** — the voices on the fixed bed, the original's other objects independent. Written
+  as `3.master/vf-bed.mka`, the track named `IAMF Français (voices on the bed)`, the output
+  `<film>.Omnifrog-<model codes>-iamf-bed.mka` — beside the other, not over it.
+  The old spelling `iamf-lit` still works in commands and configuration files.
+  Resuming a completed job with the old name remuxes the saved stream under
+  the new name and leaves the old file in place.
 
   ```
   harlettizer iamf <job>/3.master/vf.atmos --objects --voices-to-bed K --out <job>/3.master/vf-bed.mka --progress [--mono-prefix <job>/3.master/wave] <iamf_opts>
@@ -146,7 +149,7 @@ omnifrog config                       the effective configuration and where it i
 omnifrog probe FILE                   the audio tracks, and which two a run would take
 omnifrog bench-vram ELEMENT.wav       device memory and time of the separation under several settings
 omnifrog remotes                      whether each machine of `remotes` can take separation passes
-omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|iamf|iamf-lit] [--seconds N]
+omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|iamf|iamf-bed] [--seconds N]
                      [--gain-db X] [--hz-opts "…"] [--iamf-opts "…"] [--pairs LIST] [--no-cancel-duplicates]
                      [--out DIR] [--work DIR] [--restart] [--json]
                                          re-voice a film
@@ -158,7 +161,7 @@ description, commentary, hearing-impaired), the home dub before the Québec one,
 a better codec, a higher bit rate, and the container's order to break a tie.
 
 The track is written beside the film unless `--out DIR` says otherwise, as
-`<film>.Omnifrog-<model codes>-<hz|dee|iamf|iamf-lit>.mka`: one dotted segment after the film's name, so
+`<film>.Omnifrog-<model codes>-<hz|dee|iamf|iamf-bed>.mka`: one dotted segment after the film's name, so
 everything before the last dot is still the film. It carries, as tags of the track,
 `OMNIFROG_DATE`, `OMNIFROG_MODELS`, `OMNIFROG_MANIFEST` (the job's parameters and measurements,
 without a path from the machine that made it) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
@@ -337,7 +340,7 @@ python: ~/venv/bin/python        # set by `setup`
 msst_dir: ~/msst                 # set by `setup`
 tools: { harletty: /opt/harletty, harlettizer: /opt/harlettizer, dee: C:\Dee\dee.exe, wine: /usr/bin/wine }
 models: { vo: gfu3, vf: kf2b }
-encoder: hz                      # hz | dee | iamf (voices panned onto the objects) | iamf-lit (voices on the bed)
+encoder: hz                      # hz | dee | iamf (voices panned onto the objects) | iamf-bed (voices on the bed)
 hz_opts: "--presentations"
 iamf_opts: ""                    # `harlettizer iamf`'s options, either mode; empty = FLAC, lossless
 pairs: { original: false, dub: false, centre_twice: false }
@@ -472,7 +475,7 @@ its GPU. During the extraction, a remote follows elements of the original too, a
 
 ffmpeg, ffprobe, mkvmerge, [harletty](https://github.com/harletty/harletty-bridge), and
 harlettizer (one whose `iamf` writes `.mka` and has `--overlay` / `--voices-to-bed` for `encoder:
-iamf` / `iamf-lit`) or Dee; Python 3.11/3.12 for `setup`. A GPU (CUDA or ROCm) for the separation, which is
+iamf` / `iamf-bed`) or Dee; Python 3.11/3.12 for `setup`. A GPU (CUDA or ROCm) for the separation, which is
 hours on a CPU.
 
 ## Linux

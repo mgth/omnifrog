@@ -1117,11 +1117,11 @@ pub(crate) mod tests {
         let job = Job::new(&config, m);
         assert_eq!(
             job.output_name(),
-            "Some.Film.Omnifrog-uhav-ubb7-iamf-lit.mka"
+            "Some.Film.Omnifrog-uhav-ubb7-iamf-bed.mka"
         );
         assert_eq!(
             job.output_name().rsplit_once('.').unwrap().0,
-            "Some.Film.Omnifrog-uhav-ubb7-iamf-lit"
+            "Some.Film.Omnifrog-uhav-ubb7-iamf-bed"
         );
         // Opus is named for its bitrate, beside the FLAC stream; a TrueHD
         // track ignores an IAMF codec it was never handed.

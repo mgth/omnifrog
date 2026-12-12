@@ -63,7 +63,7 @@ impl Tool {
                 "decodes the original (TrueHD Atmos, E-AC-3 JOC, DTS:X, Auro-3D) into a master set"
             }
             Tool::Harlettizer => {
-                "encodes the re-voiced master as TrueHD Atmos (encoder: hz) or as IAMF (encoder: iamf or iamf-lit)"
+                "encodes the re-voiced master as TrueHD Atmos (encoder: hz) or as IAMF (encoder: iamf or iamf-bed)"
             }
             Tool::Dee => "an encoder you supply (encoder: dee)",
             Tool::Wine => "runs dee.exe on Linux",

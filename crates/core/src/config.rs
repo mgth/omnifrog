@@ -60,7 +60,7 @@ pub struct Config {
     /// program sets itself (`--overlay`, `--fold-depth`, `--progress`, `--out`).
     pub hz_opts: String,
     /// Options passed verbatim to `harlettizer iamf` (`encoder: iamf` or
-    /// `iamf-lit`), after the ones this program sets itself (`--objects`,
+    /// `iamf-bed`), after the ones this program sets itself (`--objects`,
     /// `--overlay` or `--voices-to-bed`, `--out`, `--progress`,
     /// `--mono-prefix`, the codec below). Empty is harlettizer's own
     /// choice for everything else.
@@ -422,7 +422,7 @@ pub enum Encoder {
     /// harlettizer's IAMF, in Matroska, the voices put on the fixed bed
     /// rather than panned onto the objects; the master's other objects stay
     /// independent.
-    #[serde(rename = "iamf-lit", alias = "iamf-bed")]
+    #[serde(rename = "iamf-bed", alias = "iamf-lit")]
     IamfBed,
 }
 
@@ -433,7 +433,7 @@ impl Encoder {
             Self::Hz => "hz",
             Self::Dee => "dee",
             Self::Iamf => "iamf",
-            Self::IamfBed => "iamf-lit",
+            Self::IamfBed => "iamf-bed",
         }
     }
 
@@ -792,18 +792,18 @@ mod tests {
     #[test]
     fn iamf_with_the_voices_on_the_bed_is_an_encoder_of_its_own() {
         let config: Config =
-            serde_yaml_ng::from_str("encoder: iamf-lit\niamf_opts: --codec opus\n").unwrap();
+            serde_yaml_ng::from_str("encoder: iamf-bed\niamf_opts: --codec opus\n").unwrap();
         assert_eq!(config.encoder, Encoder::IamfBed);
-        assert_eq!(config.encoder.code(), "iamf-lit");
+        assert_eq!(config.encoder.code(), "iamf-bed");
         assert!(config.encoder.is_iamf());
         assert_eq!(config.iamf_opts, "--codec opus");
         let back = serde_yaml_ng::to_string(&config).unwrap();
-        assert!(back.contains("encoder: iamf-lit"), "{back}");
+        assert!(back.contains("encoder: iamf-bed"), "{back}");
         let again: Config = serde_yaml_ng::from_str(&back).unwrap();
         assert_eq!(again, config);
         assert!(!Encoder::Hz.is_iamf() && !Encoder::Dee.is_iamf());
-        // The name it had before still reads.
-        let old: Config = serde_yaml_ng::from_str("encoder: iamf-bed\n").unwrap();
+        // The French spelling it had before still reads.
+        let old: Config = serde_yaml_ng::from_str("encoder: iamf-lit\n").unwrap();
         assert_eq!(old.encoder, Encoder::IamfBed);
     }
 

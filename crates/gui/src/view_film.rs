@@ -242,7 +242,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         ui.radio_value(&mut config.encoder, Encoder::IamfBed, "on the bed")
                             .on_hover_text(
                                 "the voices put on the fixed bed, the original's other objects \
-                                 left independent; written beside the other, as …-iamf-lit.mka",
+                                 left independent; written beside the other, as …-iamf-bed.mka",
                             );
                         save |= config.encoder != before;
                     });
