@@ -111,9 +111,11 @@ pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Respons
 ///   would land still encoded, with a Content-Length that matches: any
 ///   content coding but identity is refused, in every Content-Encoding
 ///   field and every item of each.
-/// - The reader takes off chunked framing and nothing else: any other
-///   transfer coding (`gzip, chunked`) is refused the same way.
-/// - A body with neither a Content-Length nor chunked framing ends when the
+/// - The reader takes off one layer of chunked framing, on HTTP/1.1 only,
+///   and nothing else: a transfer coding is accepted only as exactly one
+///   `chunked` across every field of an HTTP/1.1 response (not `gzip,
+///   chunked`, not `chunked, chunked`, not on HTTP/1.0).
+/// - A body with neither a Content-Length nor that framing ends when the
 ///   connection does, so one cut short would look whole: refused.
 fn check_coding(response: &ureq::http::Response<ureq::Body>) -> std::result::Result<(), String> {
     let codings = |name: &str| -> Vec<String> {
@@ -139,8 +141,14 @@ fn check_coding(response: &ureq::http::Response<ureq::Body>) -> std::result::Res
         return Err(format!("unsupported Content-Encoding `{coding}`"));
     }
     let transfer = codings("transfer-encoding");
-    if let Some(coding) = transfer.iter().find(|c| *c != "chunked") {
-        return Err(format!("unsupported Transfer-Encoding `{coding}`"));
+    if !transfer.is_empty()
+        && (transfer != ["chunked"] || response.version() != ureq::http::Version::HTTP_11)
+    {
+        return Err(format!(
+            "unsupported Transfer-Encoding `{}` on {:?}",
+            transfer.join(", "),
+            response.version()
+        ));
     }
     if transfer.is_empty() && !response.headers().contains_key("content-length") {
         return Err(
@@ -234,8 +242,27 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             let mut requests = Vec::new();
+            listener.set_nonblocking(true).unwrap();
             for (head, body) in answers {
-                let (mut socket, _) = listener.accept().unwrap();
+                // A client that stopped early never comes back: give up
+                // after a while rather than hang the suite.
+                let waited = std::time::Instant::now();
+                let accepted = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break Some(socket),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if waited.elapsed() > Duration::from_secs(10) {
+                                break None;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                let Some(mut socket) = accepted else {
+                    break;
+                };
+                socket.set_nonblocking(false).unwrap();
                 let mut reader = BufReader::new(socket.try_clone().unwrap());
                 let mut lines = Vec::new();
                 loop {
@@ -551,23 +578,34 @@ mod tests {
 
     #[test]
     fn a_transfer_coding_other_than_chunked_is_refused() {
-        for fields in [
-            "Transfer-Encoding: gzip, chunked\r\n",
-            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
-            "Transfer-Encoding: gzip\r\n",
+        for (version, fields) in [
+            ("1.1", "Transfer-Encoding: gzip, chunked\r\n"),
+            (
+                "1.1",
+                "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+            ),
+            ("1.1", "Transfer-Encoding: gzip\r\n"),
+            // One layer is taken off; the inner framing would land.
+            ("1.1", "Transfer-Encoding: chunked, chunked\r\n"),
+            (
+                "1.1",
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+            ),
+            // HTTP/1.0 has no chunks: the reader reads to the close.
+            ("1.0", "Transfer-Encoding: chunked\r\n"),
         ] {
             let (port, server) = http_once(
-                format!("HTTP/1.1 200 OK\r\n{fields}\r\n"),
-                b"7\r\npartial\r\n0\r\n\r\n".to_vec(),
+                format!("HTTP/{version} 200 OK\r\n{fields}\r\n"),
+                b"3\r\nabc\r\n".to_vec(),
             );
             let (result, clean) = try_fetch(&agent(), port, "transfer");
             server.join().unwrap();
             let err = result.unwrap_err();
             assert!(
                 err.to_string().contains("Transfer-Encoding"),
-                "{fields}: {err}"
+                "{version} {fields}: {err}"
             );
-            assert!(clean, "{fields}");
+            assert!(clean, "{version} {fields}");
         }
         // Chunked alone is framing the reader checks: it lands.
         let (port, server) = http_once(
@@ -594,14 +632,14 @@ mod tests {
     fn one_deadline_covers_the_whole_redirect_chain() {
         let agent = ureq::Agent::new_with_config(
             Tls::default()
-                .agent_config(Duration::from_millis(300), ureq::tls::RootCerts::WebPki)
+                .agent_config(Duration::from_millis(1000), ureq::tls::RootCerts::WebPki)
                 .unwrap()
                 .https_only(false)
                 .build(),
         );
         // Each hop alone fits in the budget; the two together do not.
         let (port, server) = http_serve_after(
-            Duration::from_millis(210),
+            Duration::from_millis(600),
             vec![
                 (
                     "HTTP/1.1 302 Found\r\nLocation: /file.yaml?b\r\nContent-Length: 0\r\n\r\n"
@@ -615,7 +653,9 @@ mod tests {
             ],
         );
         let (result, clean) = try_fetch(&agent, port, "deadline");
-        let _ = server.join();
+        let requests = server.join().unwrap();
+        // Both hops were asked: it is the chain that ran out, not one hop.
+        assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(result.is_err());
         assert!(clean);
     }
