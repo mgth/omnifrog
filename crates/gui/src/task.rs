@@ -147,8 +147,7 @@ fn perform(request: &Request) -> Result<Option<PathBuf>, String> {
         } => {
             let mut config = Config::load().map_err(text)?;
             if let Some(inference) = inference {
-                config.inference = *inference;
-                config.save().map_err(text)?;
+                config = Config::update(|c| c.inference = *inference).map_err(text)?;
                 progress(Event::message(format!(
                     "inference: {}",
                     config.inference.describe()

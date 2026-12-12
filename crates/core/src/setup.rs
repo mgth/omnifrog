@@ -7,6 +7,7 @@
 
 use crate::config::{Config, Engine, Inference};
 use crate::progress::{Event, Progress};
+use crate::tls::Tls;
 use crate::{Error, Result, download, run, tools};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -454,13 +455,16 @@ pub fn run(config: &mut Config, options: &Options, progress: Progress) -> Result
             msst.display()
         )));
     } else {
-        install_msst(&venv_python, &msst, progress)?;
+        install_msst(&venv_python, &msst, &config.tls, progress)?;
     }
 
-    // 4. Record and verify.
-    config.python = Some(venv_python.clone());
-    config.msst_dir = Some(msst.clone());
-    config.save()?;
+    // 4. Record and verify: into the file as it is now, so what was edited
+    // in it during the install stays.
+    let (python, msst_dir) = (venv_python.clone(), msst.clone());
+    *config = Config::update(|c| {
+        c.python = Some(python);
+        c.msst_dir = Some(msst_dir);
+    })?;
     let mut c = run::command(&venv_python);
     c.arg("-c")
         .arg("import sys, torch; sys.path.insert(0, sys.argv[1]); import inference; print(torch.__version__, 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu', getattr(torch.version, 'hip', None) or '')")
@@ -487,7 +491,7 @@ fn pip(python: &Path, args: &[&str], progress: Progress) -> Result<()> {
 
 /// The pinned MSST commit, as GitHub's zip archive, unpacked by the venv's
 /// own Python so nothing has to link a zip reader.
-fn install_msst(python: &Path, msst: &Path, progress: Progress) -> Result<()> {
+fn install_msst(python: &Path, msst: &Path, tls: &Tls, progress: Progress) -> Result<()> {
     let url = format!(
         "https://github.com/ZFTurbo/Music-Source-Separation-Training/archive/{MSST_COMMIT}.zip"
     );
@@ -496,7 +500,7 @@ fn install_msst(python: &Path, msst: &Path, progress: Progress) -> Result<()> {
         "fetching MSST at {}",
         &MSST_COMMIT[..7]
     )));
-    download::fetch(&url, &zip, progress)?;
+    download::fetch(&url, &zip, tls, progress)?;
     let staging = Config::data_dir().join("msst.unpack");
     if staging.exists() {
         fs::remove_dir_all(&staging).map_err(|e| Error::io(&staging, e))?;

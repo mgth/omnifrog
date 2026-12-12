@@ -16,6 +16,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 dirs.workspace = true
 ureq.workspace = true
+rustls.workspace = true
+url.workspace = true
 rayon.workspace = true
 realfft.workspace = true
 
@@ -31,3 +33,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
 ] }
+
+[dev-dependencies]
+# A certificate for the loopback HTTPS server the TLS tests talk to.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

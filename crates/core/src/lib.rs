@@ -38,6 +38,7 @@ pub mod separate;
 pub mod setup;
 pub mod tags;
 pub mod text;
+pub mod tls;
 pub mod tools;
 pub mod tracks;
 pub mod voices;

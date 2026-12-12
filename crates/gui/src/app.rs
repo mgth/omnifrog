@@ -27,6 +27,8 @@ pub enum Loaded {
     /// where ssh found the agent for them.
     Remotes(Vec<(String, Verdict)>, Agent),
     Probe {
+        /// Which `open` asked: only the latest one's answer counts.
+        id: u64,
         path: PathBuf,
         result: Result<Media, String>,
         chosen: Option<(u32, u32)>,
@@ -51,12 +53,28 @@ pub struct App {
     pub tab: Tab,
     pub config: Config,
     pub config_error: Option<String>,
+    /// The window's configuration is not the file's: the file could not
+    /// be read (`config` is then only the defaults), or it changed on disk
+    /// since the window last read or wrote it. Saving would overwrite it,
+    /// with the defaults or with a stale copy that undoes the edit (a TLS
+    /// restriction, say), and a run would mix the two: nothing is written
+    /// or run until a reload.
+    pub config_detached: bool,
+    /// The file as the window last read or wrote it.
+    on_disk: Option<Config>,
+    /// Whether `background` runs its work; off in the tests.
+    background_work: bool,
     pub catalogue: Option<Catalogue>,
     pub device: Option<(Device, Recommendation)>,
     pub checks: Option<Vec<Check>>,
     pub checking: bool,
+    /// Checks asked for while others ran, on a configuration since
+    /// changed: run again once those are in.
+    recheck_pending: bool,
     /// The other machines' GPUs, by host; `None` until they first answered.
     pub remotes: Option<Vec<(String, Verdict)>>,
+    /// The same for the remotes.
+    remotes_pending: bool,
     /// Where the agent was when the remotes were last asked: looking for
     /// it touches sockets, which is not done while drawing.
     pub agent: Option<Agent>,
@@ -67,6 +85,8 @@ pub struct App {
     pub source: Option<PathBuf>,
     pub media: Option<Result<Media, String>>,
     pub probing: bool,
+    /// The latest `open`'s number.
+    probe_id: u64,
     pub original: Option<u32>,
     pub dub: Option<u32>,
     pub form: DubForm,
@@ -79,11 +99,31 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context, film: Option<PathBuf>) -> Self {
-        let (config, config_error) = match Config::load() {
-            Ok(config) => (config, None),
-            Err(e) => (Config::default(), Some(e.to_string())),
+        let mut app = Self::build(ctx, Config::load(), Catalogue::load().ok(), true);
+        app.detect_device();
+        app.recheck();
+        app.check_remotes();
+        if let Some(film) = film {
+            app.open(film);
+        }
+        app
+    }
+
+    /// The window over `loaded`, the configuration as read, before it asks
+    /// anything; `background_work` false keeps the questions that go out
+    /// to the machine (the device, the checks, the remotes over SSH) from
+    /// leaving, for the tests.
+    fn build(
+        ctx: &egui::Context,
+        loaded: omnifrog_core::Result<Config>,
+        catalogue: Option<Catalogue>,
+        background_work: bool,
+    ) -> Self {
+        let on_disk = loaded.as_ref().ok().cloned();
+        let (config, config_error, config_detached) = match loaded {
+            Ok(config) => (config, None, false),
+            Err(e) => (Config::default(), Some(e.to_string()), true),
         };
-        let catalogue = Catalogue::load().ok();
         let (loaded_tx, loaded_rx) = channel();
         let form = DubForm {
             mkv: false,
@@ -95,21 +135,26 @@ impl App {
             out_dir: None,
             restart: false,
         };
-        let mut app = Self {
+        Self {
             tab: Tab::Film,
             config,
             config_error,
+            config_detached,
+            on_disk,
             catalogue,
             device: None,
             checks: None,
             checking: false,
+            recheck_pending: false,
             remotes: None,
+            remotes_pending: false,
             agent: None,
             asking_remotes: false,
             tool_refused: None,
             source: None,
             media: None,
             probing: false,
+            probe_id: 0,
             original: None,
             dub: None,
             form,
@@ -117,18 +162,15 @@ impl App {
             loaded_tx,
             loaded_rx,
             ctx: ctx.clone(),
-        };
-        app.detect_device();
-        app.recheck();
-        app.check_remotes();
-        if let Some(film) = film {
-            app.open(film);
+            background_work,
         }
-        app
     }
 
     /// Run `work` on a thread of its own and hand its result to the window.
     fn background(&self, work: impl FnOnce() -> Loaded + Send + 'static) {
+        if !self.background_work {
+            return;
+        }
         let tx = self.loaded_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -149,6 +191,7 @@ impl App {
     /// which takes a second or two.
     pub fn recheck(&mut self) {
         if self.checking {
+            self.recheck_pending = true;
             return;
         }
         self.checking = true;
@@ -160,7 +203,11 @@ impl App {
     /// second each over SSH, ten for one that is off, two minutes at most
     /// for one that hangs.
     pub fn check_remotes(&mut self) {
-        if self.asking_remotes || self.config.remotes.is_empty() {
+        if self.asking_remotes {
+            self.remotes_pending = true;
+            return;
+        }
+        if self.config.remotes.is_empty() {
             return;
         }
         self.asking_remotes = true;
@@ -203,6 +250,8 @@ impl App {
         self.original = None;
         self.dub = None;
         self.probing = true;
+        self.probe_id += 1;
+        let id = self.probe_id;
         let config = self.config.clone();
         self.background(move || {
             let result = probe::media(&config, &path, &progress::quiet).map_err(|e| e.to_string());
@@ -216,6 +265,7 @@ impl App {
                     .map(|(o, d)| (o.index, d.index))
             });
             Loaded::Probe {
+                id,
                 path,
                 result,
                 chosen,
@@ -223,14 +273,102 @@ impl App {
         });
     }
 
-    /// Write the configuration, and check again what depends on it.
+    /// Write the configuration, and check again what depends on it. Not
+    /// while the window and the file disagree (see `config_detached`).
     pub fn save_config(&mut self) {
+        if self.config_detached || !self.in_step_with_file() {
+            return;
+        }
         match self.config.save() {
-            Ok(()) => self.config_error = None,
+            Ok(()) => {
+                self.config_error = None;
+                self.on_disk = Config::load().ok();
+            }
             Err(e) => self.config_error = Some(e.to_string()),
         }
         self.catalogue = Catalogue::load().ok();
         self.recheck();
+    }
+
+    /// Whether the file is still what the window last read or wrote: it
+    /// can be edited while the window is open. If not (edited, or no
+    /// longer readable), the window detaches from it, as for a file found
+    /// unreadable at start: nothing is written or run until a reload.
+    fn in_step_with_file(&mut self) -> bool {
+        let problem = match Config::load() {
+            Ok(disk) if Some(&disk) == self.on_disk.as_ref() => return true,
+            Ok(_) => format!(
+                "{} changed on disk since this window read it",
+                Config::path().display()
+            ),
+            Err(e) => e.to_string(),
+        };
+        self.config_error = Some(problem);
+        self.config_detached = true;
+        false
+    }
+
+    /// Read the configuration file again, after the user fixed it.
+    pub fn reload_config(&mut self) {
+        match Config::load() {
+            Ok(config) => self.adopt_config(config),
+            Err(e) => self.config_error = Some(e.to_string()),
+        }
+        self.catalogue = Catalogue::load().ok();
+        self.recheck();
+    }
+
+    /// Take `config`, just read from the file, as the window's, and bring
+    /// what was drawn from the one it replaces up to date: the form's
+    /// duplicate cancellation, the remotes' answers, the open film's probe
+    /// (the tools it runs). Only what changed is asked again, so a fetch
+    /// that changed nothing, or only an output tool, keeps the film's
+    /// tracks as they were chosen.
+    fn adopt_config(&mut self, config: Config) {
+        let old = std::mem::replace(&mut self.config, config);
+        self.on_disk = Some(self.config.clone());
+        self.config_error = None;
+        self.config_detached = false;
+        if old.cancel_duplicates != self.config.cancel_duplicates {
+            self.form.cancel_duplicates = self.config.cancel_duplicates;
+        }
+        if old.remotes != self.config.remotes {
+            self.remotes = None;
+            self.check_remotes();
+        }
+        if probe_tools(&old) != probe_tools(&self.config)
+            && let Some(source) = self.source.clone()
+        {
+            self.open(source);
+        }
+    }
+
+    /// The configuration's error, if any, at the top of a tab; while the
+    /// window is detached from the file, what to do and a way to read it
+    /// again.
+    pub fn config_banner(&mut self, ui: &mut Ui) {
+        let Some(error) = &self.config_error else {
+            return;
+        };
+        ui.colored_label(
+            egui::Color32::from_rgb(230, 90, 80),
+            format!("Configuration: {error}"),
+        );
+        if self.config_detached {
+            let mut reload = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Nothing is saved or run until this window reads {} again \
+                     (fix it first if it does not read; what was changed here \
+                     since is dropped):",
+                    Config::path().display()
+                ));
+                reload = ui.button("Reload").clicked();
+            });
+            if reload {
+                self.reload_config();
+            }
+        }
     }
 
     /// Everything a run needs is there.
@@ -311,8 +449,11 @@ impl App {
         self.start(Kind::Dub, name, request);
     }
 
+    /// Not while the configuration is unreadable: the request would be
+    /// built from the defaults, and a worker reading a file repaired since
+    /// would act on, or save, a mix of the two. Reload first.
     fn start(&mut self, kind: Kind, title: impl Into<String>, request: Request) {
-        if self.busy() {
+        if self.busy() || self.config_detached || !self.in_step_with_file() {
             return;
         }
         self.run = Some(Run::start(kind, title, &request, &self.ctx));
@@ -326,6 +467,10 @@ impl App {
                     self.remotes = Some(remotes);
                     self.agent = Some(agent);
                     self.asking_remotes = false;
+                    if std::mem::take(&mut self.remotes_pending) {
+                        self.remotes = None;
+                        self.check_remotes();
+                    }
                 }
                 Loaded::Checks(checks) => {
                     // A first launch on a machine not set up opens where
@@ -333,17 +478,22 @@ impl App {
                     let first = self.checks.is_none();
                     self.checks = Some(checks);
                     self.checking = false;
+                    if std::mem::take(&mut self.recheck_pending) {
+                        self.recheck();
+                    }
                     if first && !self.ready() && self.source.is_none() {
                         self.tab = Tab::Setup;
                     }
                 }
                 Loaded::Probe {
+                    id,
                     path,
                     result,
                     chosen,
                 } => {
-                    // A film opened since supersedes this one.
-                    if self.source.as_ref() != Some(&path) {
+                    // A film opened since, or the same one probed again on
+                    // a configuration reloaded since, supersedes this one.
+                    if id != self.probe_id || self.source.as_ref() != Some(&path) {
                         continue;
                     }
                     self.probing = false;
@@ -359,9 +509,17 @@ impl App {
             && run.pump()
             && matches!(run.kind, Kind::Setup | Kind::Fetch)
         {
-            // setup writes the venv and MSST into the configuration.
-            if let Ok(config) = Config::load() {
-                self.config = config;
+            // setup writes the venv and MSST into the configuration. A file
+            // edited into an unreadable one meanwhile is reported, and
+            // protected, as at start.
+            if !self.config_detached {
+                match Config::load() {
+                    Ok(config) => self.adopt_config(config),
+                    Err(e) => {
+                        self.config_error = Some(e.to_string());
+                        self.config_detached = true;
+                    }
+                }
             }
             self.catalogue = Catalogue::load().ok();
             self.recheck();
@@ -452,5 +610,221 @@ impl eframe::App for App {
                     Tab::Setup => crate::view_setup::ui(self, ui),
                 });
         });
+    }
+}
+
+/// The tools `probe::media` runs; the others (mkvmerge, harlettizer, the
+/// encoders) do not change what the film is found to hold.
+fn probe_tools(config: &Config) -> [&Option<PathBuf>; 3] {
+    let tools = &config.tools;
+    [&tools.ffprobe, &tools.ffmpeg, &tools.harletty]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnifrog_core::config::{ENV_CONFIG, ENV_DATA};
+    use std::fs;
+
+    #[test]
+    fn the_configuration_file_is_never_overwritten_behind_the_window() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-gui-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let broken = "work_dir: /films/work\ntls: {group: [X25519MLKEM768]}\n";
+        fs::write(&path, broken).unwrap();
+        // The only test of this binary that sets or reads the environment.
+        unsafe {
+            std::env::set_var(ENV_CONFIG, &path);
+            std::env::set_var(ENV_DATA, dir.join("data"));
+        }
+        let mut app = App::build(&egui::Context::default(), Config::load(), None, false);
+        assert!(app.config_detached);
+        app.config.keep_work = true;
+        app.save_config();
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        // Nor does anything run on the defaults, even once the file is
+        // repaired behind the window's back.
+        fs::write(&path, "work_dir: /films/work\n").unwrap();
+        app.fetch(vec!["any".into()]);
+        app.source = Some(dir.join("film.mkv"));
+        app.dub();
+        assert!(app.run.is_none());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "work_dir: /films/work\n"
+        );
+
+        // Reloading reads it, and saving writes again.
+        app.reload_config();
+        assert!(!app.config_detached);
+        assert_eq!(app.config.work_dir, Some(PathBuf::from("/films/work")));
+        app.config.keep_work = true;
+        app.save_config();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("/films/work") && saved.contains("keep_work: true"),
+            "{saved}"
+        );
+
+        // Edited into an unreadable file while the window is open: the
+        // next save finds out, keeps the edit, and nothing runs.
+        let edited = "models_dir: /mnt/models\ntls: {groups: [X25519, X25519]}\n";
+        fs::write(&path, edited).unwrap();
+        app.config.keep_work = false;
+        app.save_config();
+        assert!(app.config_detached && app.config_error.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        app.fetch(vec!["any".into()]);
+        assert!(app.run.is_none());
+
+        // Edited into another valid file while the window is open, a TLS
+        // restriction here: the window's stale copy does not undo it.
+        let restricted = "models_dir: /mnt/models\ntls: {groups: [X25519MLKEM768]}\n";
+        fs::write(&path, restricted).unwrap();
+        app.reload_config();
+        assert!(!app.config_detached);
+        let edited =
+            "models_dir: /mnt/models\ntls: {groups: [X25519MLKEM768, P-384]}\nhz_opts: ''\n";
+        fs::write(&path, edited).unwrap();
+        app.config.keep_work = true;
+        app.save_config();
+        assert!(app.config_detached);
+        assert!(
+            app.config_error
+                .as_ref()
+                .unwrap()
+                .contains("changed on disk")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        app.dub();
+        assert!(app.run.is_none());
+        app.reload_config();
+        assert_eq!(
+            app.config.tls.groups,
+            [
+                omnifrog_core::tls::Group::X25519Mlkem768,
+                omnifrog_core::tls::Group::P384
+            ]
+        );
+        app.config.keep_work = true;
+        app.save_config();
+        assert!(!app.config_detached);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("X25519MLKEM768") && saved.contains("keep_work: true"),
+            "{saved}"
+        );
+        // In step again: a second save goes through.
+        app.config.keep_work = false;
+        app.save_config();
+        assert!(!app.config_detached);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_asked_for_while_others_run_follow_them() {
+        // The defaults, nothing read from the machine, nothing asked of it.
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        // As if the first checks, on the configuration as it was, ran on.
+        app.recheck();
+        assert!(app.checking && !app.recheck_pending);
+        app.recheck();
+        assert!(app.recheck_pending);
+        app.loaded_tx.send(Loaded::Checks(Vec::new())).unwrap();
+        app.drain();
+        // Their result is in, and the checks asked for since have started.
+        assert!(!app.recheck_pending);
+        assert!(app.checking);
+    }
+
+    #[test]
+    fn a_probe_answer_counts_only_for_the_latest_open() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        let film = PathBuf::from("/films/film.mkv");
+        app.open(film.clone());
+        let stale = app.probe_id;
+        // The same film again, as a reload does.
+        app.open(film.clone());
+        let answer = |id| Loaded::Probe {
+            id,
+            path: film.clone(),
+            result: Err(format!("probe {id}")),
+            chosen: None,
+        };
+        app.loaded_tx.send(answer(stale)).unwrap();
+        app.drain();
+        assert!(app.probing && app.media.is_none());
+        app.loaded_tx.send(answer(app.probe_id)).unwrap();
+        app.drain();
+        assert!(!app.probing);
+        let expected = format!("probe {}", app.probe_id);
+        assert!(matches!(&app.media, Some(Err(e)) if *e == expected));
+    }
+
+    #[test]
+    fn a_configuration_taken_from_the_file_refreshes_what_depends_on_it() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        let film = PathBuf::from("/films/film.mkv");
+        app.open(film.clone());
+        let probed = app.probe_id;
+
+        // As a fetch that changed nothing in the file: nothing asked again.
+        app.adopt_config(Config::default());
+        assert_eq!(app.probe_id, probed);
+        assert!(!app.asking_remotes);
+
+        // As the file edited during a setup: another ffprobe, a remote, no
+        // duplicate cancellation.
+        let mut edited = Config::default();
+        edited.tools.ffprobe = Some(PathBuf::from("/opt/ffmpeg/bin/ffprobe"));
+        edited.remotes = vec![omnifrog_core::config::Remote::new("gpu-box")];
+        edited.cancel_duplicates = false;
+        edited.keep_work = true;
+        assert!(app.form.cancel_duplicates);
+        app.adopt_config(edited.clone());
+        assert_eq!(app.config, edited);
+        assert!(app.probing && app.probe_id == probed + 1);
+        assert!(app.asking_remotes && app.remotes.is_none());
+        assert!(!app.form.cancel_duplicates);
+    }
+
+    #[test]
+    fn an_output_tool_changed_keeps_the_chosen_tracks() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        app.open(PathBuf::from("/films/film.mkv"));
+        app.probing = false;
+        app.original = Some(3);
+        app.dub = Some(5);
+        let probed = app.probe_id;
+        let mut edited = Config::default();
+        edited.tools.mkvmerge = Some(PathBuf::from("/opt/mkvtoolnix/mkvmerge"));
+        edited.tools.harlettizer = Some(PathBuf::from("/opt/harlettizer"));
+        edited.tools.dee = Some(PathBuf::from("/opt/dee"));
+        app.adopt_config(edited);
+        assert_eq!(app.probe_id, probed);
+        assert_eq!((app.original, app.dub), (Some(3), Some(5)));
+        assert!(!app.probing);
     }
 }

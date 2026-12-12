@@ -8,6 +8,7 @@
 //! Keys this version does not know are kept and written back, so a file
 //! edited for a newer version survives an older one.
 
+use crate::tls::Tls;
 use crate::{Error, NAME, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -84,6 +85,10 @@ pub struct Config {
     /// [`crate::remote`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub remotes: Vec<Remote>,
+    /// What the downloads offer in TLS; see [`crate::tls`]. Left out of the
+    /// file while it is the built-in choice.
+    #[serde(skip_serializing_if = "Tls::is_default")]
+    pub tls: Tls,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -108,6 +113,7 @@ impl Default for Config {
             cancel_duplicates: true,
             keep_work: false,
             remotes: Vec::new(),
+            tls: Tls::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -595,27 +601,52 @@ impl Config {
 
     /// Load the file, or the defaults when there is none.
     pub fn load() -> Result<Self> {
-        let path = Self::path();
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let text = fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+        Self::load_from(&Self::path())
+    }
+
+    /// The defaults only when there is no file: one that is there but
+    /// cannot be read (a directory that denies access, say) is an error,
+    /// not a silent return to the defaults.
+    fn load_from(path: &Path) -> Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(Error::io(path, e)),
+        };
         serde_yaml_ng::from_str(&text).map_err(|e| Error::Yaml {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source: e,
         })
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
         let text = serde_yaml_ng::to_string(self).map_err(|e| Error::Yaml {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source: e,
         })?;
-        fs::write(&path, text).map_err(|e| Error::io(&path, e))
+        fs::write(path, text).map_err(|e| Error::io(path, e))
+    }
+
+    /// Write `change` into the file as it is now, not as it was read: for
+    /// what a long job (setup) found, so what was edited in the file while
+    /// it ran stays. A file that no longer reads is an error, left as it
+    /// is. The configuration written is returned.
+    pub fn update(change: impl FnOnce(&mut Self)) -> Result<Self> {
+        Self::update_at(&Self::path(), change)
+    }
+
+    fn update_at(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let mut config = Self::load_from(path)?;
+        change(&mut config);
+        config.save_to(path)?;
+        Ok(config)
     }
 
     /// Where this program keeps what it installs (venv, MSST, models, worker)
@@ -733,6 +764,50 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_update_keeps_what_was_edited_since_and_leaves_a_broken_file_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrog-config-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        fs::write(&path, "keep_work: true\n").unwrap();
+        let read_at_start = Config::load_from(&path).unwrap();
+        // Edited while a long job ran on `read_at_start`.
+        fs::write(&path, "keep_work: true\nmodels_dir: /mnt/models\n").unwrap();
+        let written =
+            Config::update_at(&path, |c| c.python = Some("/venv/bin/python".into())).unwrap();
+        assert!(read_at_start.models_dir.is_none());
+        let back = Config::load_from(&path).unwrap();
+        assert_eq!(back, written);
+        assert_eq!(back.models_dir, Some(PathBuf::from("/mnt/models")));
+        assert_eq!(back.python, Some(PathBuf::from("/venv/bin/python")));
+        assert!(back.keep_work);
+
+        let broken = "models_dir: /mnt/models\ntls: {group: [X25519]}\n";
+        fs::write(&path, broken).unwrap();
+        assert!(Config::update_at(&path, |c| c.python = None).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_missing_file_means_the_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrog-config-access-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            Config::load_from(&dir.join("config.yaml")).unwrap(),
+            Config::default()
+        );
+        // There but not readable as a file: an error, not the defaults.
+        let there = dir.join("there.yaml");
+        fs::create_dir_all(&there).unwrap();
+        assert!(Config::load_from(&there).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unknown_keys_survive_a_round_trip() {

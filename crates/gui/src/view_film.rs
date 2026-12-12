@@ -8,12 +8,7 @@ use std::time::Duration;
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
-    if let Some(error) = &app.config_error {
-        ui.colored_label(
-            Color32::from_rgb(230, 90, 80),
-            format!("Configuration: {error}"),
-        );
-    }
+    app.config_banner(ui);
     if let Some(checks) = &app.checks
         && !app.ready()
     {
