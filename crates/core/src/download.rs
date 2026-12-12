@@ -67,6 +67,11 @@ pub(crate) fn open(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Respons
         })?;
         let status = response.status().as_u16();
         if !(300..400).contains(&status) {
+            // A whole file, not an error body, an empty 204 or a 206 piece:
+            // the agent only turns 4xx and 5xx into errors.
+            if status != 200 {
+                return Err(failed(format!("HTTP {status}")));
+            }
             check_encoding(&response).map_err(failed)?;
             return Ok(response);
         }
@@ -441,6 +446,36 @@ mod tests {
                 "{head}: {err}"
             );
             assert!(!dest.exists(), "{head}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn only_a_whole_200_lands() {
+        for head in [
+            "HTTP/1.1 600 Weird\r\nContent-Length: 7\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-6/10\r\nContent-Length: 7\r\n\r\n",
+        ] {
+            let body = if head.contains("204") {
+                Vec::new()
+            } else {
+                b"partial".to_vec()
+            };
+            let (port, server) = http_once(head.to_string(), body);
+            let dir = scratch("status");
+            let dest = dir.join("file.yaml");
+            let err = fetch_with(
+                &agent(),
+                &format!("http://127.0.0.1:{port}/file.yaml"),
+                &dest,
+                &|_| {},
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            assert!(err.to_string().contains("HTTP"), "{head}: {err}");
+            assert!(!dest.exists(), "{head}");
+            assert!(!dir.join("file.yaml.part").exists(), "{head}");
             let _ = fs::remove_dir_all(&dir);
         }
     }

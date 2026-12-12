@@ -53,10 +53,15 @@ pub struct App {
     pub tab: Tab,
     pub config: Config,
     pub config_error: Option<String>,
-    /// The file on disk could not be read: `config` is only the defaults,
-    /// and saving them would overwrite the user's settings. Nothing is
-    /// written until a reload succeeds.
-    pub config_unreadable: bool,
+    /// The window's configuration is not the file's: the file could not
+    /// be read (`config` is then only the defaults), or it changed on disk
+    /// since the window last read or wrote it. Saving would overwrite it,
+    /// with the defaults or with a stale copy that undoes the edit (a TLS
+    /// restriction, say), and a run would mix the two: nothing is written
+    /// or run until a reload.
+    pub config_detached: bool,
+    /// The file as the window last read or wrote it.
+    on_disk: Option<Config>,
     /// Whether `background` runs its work; off in the tests.
     background_work: bool,
     pub catalogue: Option<Catalogue>,
@@ -114,7 +119,8 @@ impl App {
         catalogue: Option<Catalogue>,
         background_work: bool,
     ) -> Self {
-        let (config, config_error, config_unreadable) = match loaded {
+        let on_disk = loaded.as_ref().ok().cloned();
+        let (config, config_error, config_detached) = match loaded {
             Ok(config) => (config, None, false),
             Err(e) => (Config::default(), Some(e.to_string()), true),
         };
@@ -133,7 +139,8 @@ impl App {
             tab: Tab::Film,
             config,
             config_error,
-            config_unreadable,
+            config_detached,
+            on_disk,
             catalogue,
             device: None,
             checks: None,
@@ -267,42 +274,48 @@ impl App {
     }
 
     /// Write the configuration, and check again what depends on it. Not
-    /// while the file on disk is unreadable: that would replace it with
-    /// the defaults. The workers read the file themselves, so a run then
-    /// fails on the same error rather than going on with the defaults.
+    /// while the window and the file disagree (see `config_detached`).
     pub fn save_config(&mut self) {
-        if self.config_unreadable || !self.file_still_reads() {
+        if self.config_detached || !self.in_step_with_file() {
             return;
         }
         match self.config.save() {
-            Ok(()) => self.config_error = None,
+            Ok(()) => {
+                self.config_error = None;
+                self.on_disk = Config::load().ok();
+            }
             Err(e) => self.config_error = Some(e.to_string()),
         }
         self.catalogue = Catalogue::load().ok();
         self.recheck();
     }
 
-    /// Whether the configuration file still reads: it can be edited while
-    /// the window is open. If not, it is marked unreadable, as at start:
-    /// nothing is written or run until a reload.
-    fn file_still_reads(&mut self) -> bool {
-        match Config::load() {
-            Ok(_) => true,
-            Err(e) => {
-                self.config_error = Some(e.to_string());
-                self.config_unreadable = true;
-                false
-            }
-        }
+    /// Whether the file is still what the window last read or wrote: it
+    /// can be edited while the window is open. If not (edited, or no
+    /// longer readable), the window detaches from it, as for a file found
+    /// unreadable at start: nothing is written or run until a reload.
+    fn in_step_with_file(&mut self) -> bool {
+        let problem = match Config::load() {
+            Ok(disk) if Some(&disk) == self.on_disk.as_ref() => return true,
+            Ok(_) => format!(
+                "{} changed on disk since this window read it",
+                Config::path().display()
+            ),
+            Err(e) => e.to_string(),
+        };
+        self.config_error = Some(problem);
+        self.config_detached = true;
+        false
     }
 
     /// Read the configuration file again, after the user fixed it.
     pub fn reload_config(&mut self) {
         match Config::load() {
             Ok(config) => {
+                self.on_disk = Some(config.clone());
                 self.config = config;
                 self.config_error = None;
-                self.config_unreadable = false;
+                self.config_detached = false;
                 self.form.cancel_duplicates = self.config.cancel_duplicates;
                 // The remotes are this file's, not the defaults', and so
                 // are the tools the open film was probed with.
@@ -319,7 +332,8 @@ impl App {
     }
 
     /// The configuration's error, if any, at the top of a tab; while the
-    /// file is unreadable, what to do about it and a way to read it again.
+    /// window is detached from the file, what to do and a way to read it
+    /// again.
     pub fn config_banner(&mut self, ui: &mut Ui) {
         let Some(error) = &self.config_error else {
             return;
@@ -328,11 +342,13 @@ impl App {
             egui::Color32::from_rgb(230, 90, 80),
             format!("Configuration: {error}"),
         );
-        if self.config_unreadable {
+        if self.config_detached {
             let mut reload = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "Nothing is saved or run until it reads: fix or remove {}, then",
+                    "Nothing is saved or run until this window reads {} again \
+                     (fix it first if it does not read; what was changed here \
+                     since is dropped):",
                     Config::path().display()
                 ));
                 reload = ui.button("Reload").clicked();
@@ -425,7 +441,7 @@ impl App {
     /// built from the defaults, and a worker reading a file repaired since
     /// would act on, or save, a mix of the two. Reload first.
     fn start(&mut self, kind: Kind, title: impl Into<String>, request: Request) {
-        if self.busy() || self.config_unreadable || !self.file_still_reads() {
+        if self.busy() || self.config_detached || !self.in_step_with_file() {
             return;
         }
         self.run = Some(Run::start(kind, title, &request, &self.ctx));
@@ -484,12 +500,15 @@ impl App {
             // setup writes the venv and MSST into the configuration. A file
             // edited into an unreadable one meanwhile is reported, and
             // protected, as at start.
-            if !self.config_unreadable {
+            if !self.config_detached {
                 match Config::load() {
-                    Ok(config) => self.config = config,
+                    Ok(config) => {
+                        self.on_disk = Some(config.clone());
+                        self.config = config;
+                    }
                     Err(e) => {
                         self.config_error = Some(e.to_string());
-                        self.config_unreadable = true;
+                        self.config_detached = true;
                     }
                 }
             }
@@ -592,7 +611,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn an_unreadable_configuration_is_never_overwritten() {
+    fn the_configuration_file_is_never_overwritten_behind_the_window() {
         let dir = std::env::temp_dir().join(format!("omnifrog-gui-config-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -605,7 +624,7 @@ mod tests {
             std::env::set_var(ENV_DATA, dir.join("data"));
         }
         let mut app = App::build(&egui::Context::default(), Config::load(), None, false);
-        assert!(app.config_unreadable);
+        assert!(app.config_detached);
         app.config.keep_work = true;
         app.save_config();
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
@@ -623,7 +642,7 @@ mod tests {
 
         // Reloading reads it, and saving writes again.
         app.reload_config();
-        assert!(!app.config_unreadable);
+        assert!(!app.config_detached);
         assert_eq!(app.config.work_dir, Some(PathBuf::from("/films/work")));
         app.config.keep_work = true;
         app.save_config();
@@ -639,10 +658,52 @@ mod tests {
         fs::write(&path, edited).unwrap();
         app.config.keep_work = false;
         app.save_config();
-        assert!(app.config_unreadable && app.config_error.is_some());
+        assert!(app.config_detached && app.config_error.is_some());
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
         app.fetch(vec!["any".into()]);
         assert!(app.run.is_none());
+
+        // Edited into another valid file while the window is open, a TLS
+        // restriction here: the window's stale copy does not undo it.
+        let restricted = "models_dir: /mnt/models\ntls: {groups: [X25519MLKEM768]}\n";
+        fs::write(&path, restricted).unwrap();
+        app.reload_config();
+        assert!(!app.config_detached);
+        let edited =
+            "models_dir: /mnt/models\ntls: {groups: [X25519MLKEM768, P-384]}\nhz_opts: ''\n";
+        fs::write(&path, edited).unwrap();
+        app.config.keep_work = true;
+        app.save_config();
+        assert!(app.config_detached);
+        assert!(
+            app.config_error
+                .as_ref()
+                .unwrap()
+                .contains("changed on disk")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        app.dub();
+        assert!(app.run.is_none());
+        app.reload_config();
+        assert_eq!(
+            app.config.tls.groups,
+            [
+                omnifrog_core::tls::Group::X25519Mlkem768,
+                omnifrog_core::tls::Group::P384
+            ]
+        );
+        app.config.keep_work = true;
+        app.save_config();
+        assert!(!app.config_detached);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("X25519MLKEM768") && saved.contains("keep_work: true"),
+            "{saved}"
+        );
+        // In step again: a second save goes through.
+        app.config.keep_work = false;
+        app.save_config();
+        assert!(!app.config_detached);
         let _ = fs::remove_dir_all(&dir);
     }
 

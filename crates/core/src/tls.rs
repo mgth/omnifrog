@@ -26,6 +26,9 @@ use ureq::config::{AutoHeaderValue, ConfigBuilder};
 use ureq::tls::RootCerts;
 use ureq::typestate::AgentScope;
 
+/// How long a download waits to connect, apart from how long it may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A key exchange group, by the name the configuration file gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Group {
@@ -157,7 +160,7 @@ impl Tls {
     }
 
     /// An HTTP agent whose TLS is this, with `timeout` for the whole of one
-    /// request. HTTPS only, redirects included: a plain `http://` URL, or a
+    /// request and 30 seconds, as ureq 2 had, to connect. HTTPS only, redirects included: a plain `http://` URL, or a
     /// redirect to one, is refused before anything is sent. No proxy, as
     /// before: the environment's is not read.
     pub fn agent(&self, timeout: Duration) -> Result<ureq::Agent> {
@@ -185,7 +188,10 @@ impl Tls {
             // Files land as sent: nothing is decoded (see `download`).
             .accept_encoding(AutoHeaderValue::Provided(Arc::new("identity".to_string())))
             .proxy(None)
-            .timeout_global(Some(timeout)))
+            .timeout_global(Some(timeout))
+            // A firewall that drops the packets would otherwise hold the
+            // download in TCP retries for as long as `timeout` allows.
+            .timeout_connect(Some(CONNECT_TIMEOUT)))
     }
 }
 
@@ -538,5 +544,18 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn connecting_has_a_budget_of_its_own() {
+        let config = Tls::default()
+            .agent_config(Duration::from_secs(60 * 60 * 6), RootCerts::WebPki)
+            .unwrap()
+            .build();
+        assert_eq!(config.timeouts().connect, Some(CONNECT_TIMEOUT));
+        assert_eq!(
+            config.timeouts().global,
+            Some(Duration::from_secs(60 * 60 * 6))
+        );
     }
 }
