@@ -114,6 +114,17 @@ pub fn ensure() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The reason in a worker's "MOTEUR MSST (<why>)" line, without the
+/// parentheses; `None` for any other engine.
+pub fn msst_reason(engine: &str) -> Option<&str> {
+    let rest = engine.strip_prefix("MSST")?.trim();
+    Some(
+        rest.strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(rest),
+    )
+}
+
 /// What the worker said, one line at a time.
 enum Word {
     Ready,
@@ -234,6 +245,9 @@ pub struct Worker {
     _lock: Option<Lock>,
     /// What the messages call the process.
     program: String,
+    /// What the worker said runs the model when pymss was asked: pymss, or
+    /// MSST and why. `None` when it said nothing (MSST asked).
+    engine: Option<String>,
     /// Set for a worker on another machine.
     remote: Option<Far>,
     /// Raised, the worker is killed wherever it is: another device made its
@@ -782,6 +796,7 @@ impl Worker {
             remote,
             stop,
             killed: false,
+            engine: None,
         })
     }
 
@@ -844,6 +859,7 @@ impl Worker {
                     // pymss when it falls back (the detail is on standard error).
                     if let Some(engine) = line.strip_prefix("MOTEUR ") {
                         progress(Event::message(format!("  engine: {}", engine.trim())));
+                        self.engine = Some(engine.trim().to_string());
                     }
                 }
                 Ok(_) => {}
@@ -1324,6 +1340,12 @@ impl Worker {
     /// GiB; `None` on a CPU or before the first request.
     pub fn device_peak(&self) -> Option<f64> {
         self.peak
+    }
+
+    /// Why MSST runs the model although pymss was asked, as the worker said
+    /// it when it loaded; `None` when pymss runs it, or MSST was asked.
+    pub fn msst_instead(&self) -> Option<&str> {
+        msst_reason(self.engine.as_deref()?)
     }
 
     /// The machine a remote worker runs on; `None` here.
