@@ -127,10 +127,7 @@ pub fn run(
             let load_seconds = started.elapsed().as_secs_f64();
             let (label, msst) = ran(setting, worker.msst_instead());
             if msst {
-                let batch = match setting.inference.batch_size {
-                    0 => model.batch,
-                    asked => asked,
-                };
+                let batch = msst_batch(setting.inference.batch_size, model.batch, &local.config);
                 if msst_batches.contains(&batch) {
                     progress(Event::message(format!(
                         "  {label}: measured above, not again"
@@ -186,6 +183,27 @@ pub fn run(
         let _ = fs::remove_dir_all(dir);
     }
     Ok(rows)
+}
+
+/// The batch MSST runs a model at: the configuration's, else the
+/// catalogue's, else the published config's `inference.batch_size` (0 when
+/// it gives none or cannot be read).
+fn msst_batch(asked: u32, catalogue: u32, published: &Path) -> u32 {
+    match (asked, catalogue) {
+        (0, 0) => fs::read_to_string(published)
+            .ok()
+            .and_then(|text| published_batch(&text))
+            .unwrap_or(0),
+        (0, catalogue) => catalogue,
+        (asked, _) => asked,
+    }
+}
+
+/// `inference.batch_size` of a published MSST config.
+fn published_batch(text: &str) -> Option<u32> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    let batch = doc.get("inference")?.get("batch_size")?.as_u64()?;
+    u32::try_from(batch).ok()
 }
 
 /// What a setting's row is called, and whether MSST made it: the setting's
@@ -287,6 +305,25 @@ mod tests {
             Some("pymss absent du venv")
         );
         assert_eq!(crate::worker::msst_reason("pymss, recouvrement 25 %"), None);
+    }
+
+    #[test]
+    fn msst_runs_at_the_published_batch_unless_one_is_asked() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-bench-batch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.yaml");
+        fs::write(
+            &config,
+            "audio: {chunk_size: 485100}\ninference:\n  batch_size: 8\n",
+        )
+        .unwrap();
+        assert_eq!(msst_batch(0, 0, &config), 8);
+        assert_eq!(msst_batch(8, 0, &config), 8);
+        assert_eq!(msst_batch(0, 2, &config), 2);
+        assert_eq!(msst_batch(1, 2, &config), 1);
+        assert_eq!(msst_batch(0, 0, &dir.join("missing.yaml")), 0);
+        assert_eq!(published_batch("inference: {num_overlap: 2}\n"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
