@@ -39,9 +39,9 @@ pub const REQUIREMENTS: &[&str] = &[
     "soxr==1.1.0",
     // The other engine, on the same checkpoints (`inference: { engine: pymss }`);
     // brings pymss-core and av, and leaves torch alone as long as it is
-    // >= 2.7.1, which TORCH_VERSION is: an older torch would be replaced with
+    // >= 2.4, which TORCH_VERSION is: an older torch would be replaced with
     // the PyPI build (no ROCm; CPU only on Windows).
-    "pymss==2.1.6",
+    "pymss==2.4.2",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
