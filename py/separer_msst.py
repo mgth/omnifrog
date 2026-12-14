@@ -21,7 +21,7 @@
    pymss=P (optionnel) = infère avec pymss (même checkpoint, même config, même contrat de sortie) au lieu du framework MSST : les fenêtres se recouvrent de P % au lieu
             de (N-1)/N ; P = 0 garde le pas de MSST. Mesuré sur 5 min d'un film (7900 XTX, HyperACE v2 Voc / Big Beta 7) : 1,6 à 1,8x plus rapide au même
             pas (sortie à 50 dB sous celle de MSST), 2,4x à 25 %, 3,1x à 5 %, et contre une vérité terrain (voix propres injectées dans un M&E) les mêmes scores
-            à 0,04 dB près. pymss absent du venv (ou qui ne s'importe pas), modèle qu'il ne sait pas charger (unwa Large-Inst) ou bigshifts > 1 (il ne les fait pas)
+            à 0,04 dB près. pymss absent du venv (ou qui ne s'importe pas), modèle qu'il ne sait pas charger (unwa Large-Inst), Bandit v2 (one input channel, better under MSST) ou bigshifts > 1 (il ne les fait pas)
             -> MSST. Un élément à court de VRAM sous pymss repasse seul par MSST (chargé à ce moment-là), le reste du lot continue sous pymss.
             Au chargement (avant "PRET"), une ligne "MOTEUR <texte>" dit lequel sépare et pourquoi ; l'appelant l'accroche au bilan de l'étape.
    bloc=S (optional, pymss) = seconds of an element handed to pymss at once (default BLOC_PYMSS_S): pymss keeps a whole block on the device, so this is what
@@ -230,7 +230,7 @@ def ecrit_stems(dossier_sortie, base, voix, sans, entree, sr):
 # Moteur pymss (jeton pymss=P) : même checkpoint et même config que MSST, inférence par pymss (fenêtres entières sur le GPU, recouvrement réglable). Renvoie None quand il ne peut pas servir ce modèle :
 # l'appelant charge alors MSST. La progression GLOB suit le même contrat : tout le lot = N entrées x passes (3 avec TTA).
 
-# Les passes TTA, selon la version de pymss : en 2.1.6 (celle de la doc), _separate appelle demix une fois par variante et chaque demix_track crée son _ProgressContext
+# Les passes TTA, selon la version de pymss : en 2.1.6 (the pin before 2.4.2), _separate appelle demix une fois par variante et chaque demix_track crée son _ProgressContext
 # -> la progression repart de 0 à chaque passe, total = celui d'UNE passe. Depuis 2.1.7, _separate la cumule lui-même (pass_index * total + fait, sur passes * total).
 # On reconnaît le cas au total : nettement plus grand que celui d'une passe (par_passe, estimé comme pymss le compte) = déjà cumulé. Les deux donnent la même barre.
 class _ProgresPymss:
@@ -252,6 +252,11 @@ class _ProgresPymss:
 def charge_pymss(config, checkpoint, model_type, bigshifts, use_tta, overlap, pct, bloc_s=0, batch=0):
    if int(bigshifts) > 1:
       print(f"MOTEUR MSST (pymss ne fait pas les passes décalées)", flush=True); return None
+   # Bandit v2 takes one input channel. MSST and pymss 2.1.6 doubled a mono element into two and
+   # averaged what came back; pymss 2.4 feeds it the one channel, and on a film mix its voice lost
+   # 2 to 5 dB of SI-SDR against MSST's, more at a light overlap. MSST was ahead of pymss 2.1.6 too.
+   if model_type == "bandit_v2":
+      print("MOTEUR MSST (Bandit v2 is separated by MSST)", flush=True); return None
    try:
       from pymss import MSSeparator
    except Exception as ex:                                                      # Pas seulement ImportError : une dépendance native cassée (av / PyAV, sa DLL) lève OSError ou RuntimeError à l'import
@@ -326,7 +331,7 @@ def fond_bloc(voix, sans, queue, fondu, dernier):
    return voix[:garde], sans[:garde], suite
 
 def stems_pymss(sep, x):                                                        # Un bloc (échantillons, canaux) -> (voix, sansvoix) de la même longueur, (échantillons, canaux du modèle)
-   stems  = sep.separate(x[:, 0] if x.shape[1] == 1 else x.T, pbar=False)      # Mono -> dupliqué en stéréo par pymss, comme MSST ; sorties (échantillons, canaux)
+   stems  = sep.separate(x[:, 0] if x.shape[1] == 1 else x.T, pbar=False)      # Stereo models see a mono input doubled; pymss >= 2.4 hands back as many channels as it was given (2.1.6: two)
    voix_k = [k for k in stems if any(v in k.lower() for v in VOIX)]
    autres = [stems[k] for k in stems if k not in voix_k]
    voix, sans = complete_stems(stems[voix_k[0]] if voix_k else None, somme(autres) if autres else None, x)

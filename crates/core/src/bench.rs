@@ -107,6 +107,10 @@ pub fn run(
         let element = here.join("element.wav");
         wav::copy_mono(input, &element, frames, model.rate, 1.0, wav::Sample::Float)?;
         let mut reference: Option<Stems> = None;
+        // A model pymss does not run goes through MSST whatever the overlap
+        // and block asked: measured once per batch, under the label of what
+        // ran. The batch reaches MSST too, so each one is its own row.
+        let mut msst_batches: Vec<u32> = Vec::new();
         for (index, setting) in settings.iter().enumerate() {
             progress(Event::message(format!(
                 "{} · {} ({}/{})",
@@ -121,6 +125,17 @@ pub fn run(
             let started = Instant::now();
             let mut worker = Worker::start(&this, model, &local, progress)?;
             let load_seconds = started.elapsed().as_secs_f64();
+            let (label, msst) = ran(setting, worker.msst_instead());
+            if msst {
+                let batch = msst_batch(setting.inference.batch_size, model.batch, &local.config);
+                if msst_batches.contains(&batch) {
+                    progress(Event::message(format!(
+                        "  {label}: measured above, not again"
+                    )));
+                    continue;
+                }
+                msst_batches.push(batch);
+            }
             let started = Instant::now();
             let stems = worker.separate(std::slice::from_ref(&element), &out, |f| {
                 progress(Event::ratio(
@@ -146,7 +161,7 @@ pub fn run(
             };
             let row = Row {
                 model: model.key.clone(),
-                setting: setting.label.clone(),
+                setting: label,
                 peak_gib,
                 load_seconds,
                 seconds,
@@ -168,6 +183,46 @@ pub fn run(
         let _ = fs::remove_dir_all(dir);
     }
     Ok(rows)
+}
+
+/// The batch MSST runs a model at: the configuration's, else the
+/// catalogue's, else the published config's `inference.batch_size` (0 when
+/// it gives none or cannot be read).
+fn msst_batch(asked: u32, catalogue: u32, published: &Path) -> u32 {
+    match (asked, catalogue) {
+        (0, 0) => fs::read_to_string(published)
+            .ok()
+            .and_then(|text| published_batch(&text))
+            .unwrap_or(0),
+        (0, catalogue) => catalogue,
+        (asked, _) => asked,
+    }
+}
+
+/// `inference.batch_size` of a published MSST config.
+fn published_batch(text: &str) -> Option<u32> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    let batch = doc.get("inference")?.get("batch_size")?.as_u64()?;
+    u32::try_from(batch).ok()
+}
+
+/// What a setting's row is called, and whether MSST made it: the setting's
+/// own label, unless the worker said MSST runs the model instead of the
+/// pymss asked, and why.
+fn ran(setting: &Setting, msst_instead: Option<&str>) -> (String, bool) {
+    match msst_instead {
+        Some(why) if setting.inference.engine == Engine::Pymss => {
+            let mut label = format!("msst ({why})");
+            if setting.inference.batch_size > 0 {
+                label.push_str(&format!(", batches of {}", setting.inference.batch_size));
+            }
+            (label, true)
+        }
+        _ => (
+            setting.label.clone(),
+            setting.inference.engine == Engine::Msst,
+        ),
+    }
 }
 
 /// One row as the table prints it.
@@ -223,6 +278,53 @@ pub fn default_dir(config: &Config) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_pymss_does_not_run_is_labelled_msst_once_named() {
+        let config = Config::default();
+        let list = settings(&config, &[], &[]);
+        let (pymss, msst) = (&list[0], list.last().unwrap());
+        assert_eq!(ran(pymss, None), ("pymss, 25 % overlap".to_string(), false));
+        assert_eq!(
+            ran(pymss, Some("Bandit v2 is separated by MSST")),
+            ("msst (Bandit v2 is separated by MSST)".to_string(), true)
+        );
+        // The batch reaches MSST too: kept in the label.
+        let batched = settings(&config, &[], &[2]);
+        assert_eq!(
+            ran(&batched[1], Some("Bandit v2 is separated by MSST")),
+            (
+                "msst (Bandit v2 is separated by MSST), batches of 2".to_string(),
+                true
+            )
+        );
+        // MSST asked: its own label, and MSST made it.
+        assert_eq!(ran(msst, None), ("msst".to_string(), true));
+        assert_eq!(
+            crate::worker::msst_reason("MSST (pymss absent du venv)"),
+            Some("pymss absent du venv")
+        );
+        assert_eq!(crate::worker::msst_reason("pymss, recouvrement 25 %"), None);
+    }
+
+    #[test]
+    fn msst_runs_at_the_published_batch_unless_one_is_asked() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-bench-batch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.yaml");
+        fs::write(
+            &config,
+            "audio: {chunk_size: 485100}\ninference:\n  batch_size: 8\n",
+        )
+        .unwrap();
+        assert_eq!(msst_batch(0, 0, &config), 8);
+        assert_eq!(msst_batch(8, 0, &config), 8);
+        assert_eq!(msst_batch(0, 2, &config), 2);
+        assert_eq!(msst_batch(1, 2, &config), 1);
+        assert_eq!(msst_batch(0, 0, &dir.join("missing.yaml")), 0);
+        assert_eq!(published_batch("inference: {num_overlap: 2}\n"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_reference_comes_first_and_nothing_is_tried_twice() {
