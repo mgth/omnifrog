@@ -20,6 +20,25 @@ they are, the voices panned onto them) or by Dee — or as IAMF by harlettizer, 
 onto the objects the same way or put on the bed; mkvmerge writes the `.mka` or the full `.mkv`,
 with the models and every parameter of the job as Matroska tags of the track.
 
+## Processing several files
+
+Choose several files together or drop them on the window. The displayed
+track choices apply to the first file. Each later file uses automatic
+track selection. In the CLI, explicit track numbers apply to every file.
+
+```sh
+omnifrog dub first.mkv second.mkv --encoder hz --hz-opts "--presentations --gpu hip"
+```
+
+Jobs run in order with separate outputs, logs and resume points. The CLI
+prints one output path per success. Use distinct names for the work
+directories. An error stops the series. Earlier outputs remain available.
+
+For GPU encoding with the hz encoder, a compatible harlettizer stays
+open for the series and can reuse device buffers between files. Older
+versions still run once per file. A single input uses the usual command.
+The other encoders keep their existing execution paths.
+
 ## Getting started
 
 1. **Install it**: on Arch the AUR's `omnifrog`, on another Linux the AppImage of a release, on

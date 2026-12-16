@@ -83,6 +83,7 @@ pub struct App {
     pub tool_refused: Option<String>,
 
     pub source: Option<PathBuf>,
+    pub more: Vec<PathBuf>,
     pub media: Option<Result<Media, String>>,
     pub probing: bool,
     /// The latest `open`'s number.
@@ -152,6 +153,7 @@ impl App {
             asking_remotes: false,
             tool_refused: None,
             source: None,
+            more: Vec::new(),
             media: None,
             probing: false,
             probe_id: 0,
@@ -241,6 +243,14 @@ impl App {
             .filter(|(_, verdict)| matches!(verdict, Verdict::Ready { .. }))
             .map(|(host, verdict)| (host.as_str(), verdict))
             .collect()
+    }
+
+    pub fn open_many(&mut self, paths: Vec<PathBuf>) {
+        let mut paths = paths.into_iter();
+        if let Some(first) = paths.next() {
+            self.more = paths.collect();
+            self.open(first);
+        }
     }
 
     /// Read the film's tracks, and which two a run would take.
@@ -431,6 +441,7 @@ impl App {
         self.save_config();
         let request = Request::Dub(task::Dub {
             source: source.clone(),
+            more: self.more.clone(),
             original: self.original,
             dub: self.dub,
             seconds: self.form.trial.then_some(self.form.seconds),
@@ -573,11 +584,9 @@ impl eframe::App for App {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        if let Some(path) = dropped.into_iter().next()
-            && !self.busy()
-        {
+        if !dropped.is_empty() && !self.busy() {
             self.tab = Tab::Film;
-            self.open(path);
+            self.open_many(dropped);
         }
 
         egui::Panel::top("top-bar").show(ui, |ui| {
