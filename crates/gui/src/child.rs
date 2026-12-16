@@ -224,7 +224,7 @@ fn read_replies(
         let reply = serde_json::from_str::<Reply>(&line).unwrap_or_else(|_| Reply::Progress {
             event: Event::message(line),
         });
-        if !matches!(reply, Reply::Progress { .. }) {
+        if matches!(reply, Reply::Failed { .. } | Reply::Done { .. }) {
             ended.store(true, Ordering::Release);
         }
         if tx.send(Heard::now(reply)).is_err() {

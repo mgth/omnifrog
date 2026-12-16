@@ -522,8 +522,14 @@ impl Job {
     /// manifest to overwrite and, at the end of a run, its directory to
     /// clean.
     pub fn new(config: &Config, manifest: Manifest) -> Self {
-        let stem = manifest
-            .source
+        Self {
+            dir: Self::directory(config, &manifest.source),
+            manifest,
+        }
+    }
+
+    pub(crate) fn directory(config: &Config, source: &Path) -> PathBuf {
+        let stem = source
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
@@ -533,10 +539,7 @@ impl Job {
         } else {
             text::ascii(&stem)
         };
-        Self {
-            dir: config.work_dir().join(format!("{name}.{}", crate::NAME)),
-            manifest,
-        }
+        config.work_dir().join(format!("{name}.{}", crate::NAME))
     }
 
     /// The master set of the original, its waveforms, and the dub's

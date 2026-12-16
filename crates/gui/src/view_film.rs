@@ -33,26 +33,34 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let busy = app.busy();
         if ui
-            .add_enabled(!busy, egui::Button::new("Choose a film…"))
+            .add_enabled(!busy, egui::Button::new("Choose films…"))
             .clicked()
-            && let Some(path) = rfd::FileDialog::new()
+            && let Some(paths) = rfd::FileDialog::new()
                 .add_filter("Films", &["mkv", "mka", "m2ts", "mp4", "mk3d"])
                 .add_filter("All files", &["*"])
-                .pick_file()
+                .pick_files()
         {
-            app.open(path);
+            app.open_many(paths);
         }
         match &app.source {
             Some(path) => {
                 ui.label(RichText::new(path.display().to_string()).strong());
             }
             None => {
-                ui.weak("or drop one on the window");
+                ui.weak("or drop files on the window");
             }
         }
     });
     ui.add_space(6.0);
 
+    if !app.more.is_empty() {
+        ui.collapsing(format!("{} films in order", app.more.len() + 1), |ui| {
+            for path in &app.more {
+                ui.label(path.display().to_string());
+            }
+        });
+        ui.label("The tracks below apply to the first film. Each later film uses automatic track selection. Other settings apply to all films.");
+    }
     if app.probing {
         ui.horizontal(|ui| {
             ui.spinner();

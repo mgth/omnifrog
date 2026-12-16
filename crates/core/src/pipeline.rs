@@ -68,12 +68,54 @@ pub struct Outcome {
 /// ([`crate::runlog`]): in the job's directory while it goes, beside the
 /// track once it is written.
 pub fn run(config: &Config, options: &Options, progress: Progress) -> Result<Outcome> {
+    run_one(config, options, progress, None)
+}
+
+/// Process files in order, preserving each job's own log, manifest and
+/// progress. A batch child is started lazily at the first GPU encode.
+pub fn run_series(
+    config: &Config,
+    jobs: &[Options],
+    progress: Progress,
+    mut starting: impl FnMut(usize, &Path),
+    mut completed: impl FnMut(&Outcome),
+) -> Result<()> {
+    check_series(config, jobs)?;
+    let mut batch = (jobs.len() > 1).then(encode::Batch::default);
+    for (i, opts) in jobs.iter().enumerate() {
+        starting(i, &opts.source);
+        let outcome = run_one(config, opts, progress, batch.as_mut())?;
+        completed(&outcome);
+    }
+    Ok(())
+}
+
+fn check_series(config: &Config, jobs: &[Options]) -> Result<()> {
+    let mut dirs = std::collections::HashSet::new();
+    for job in jobs {
+        let dir = Job::directory(config, &job.source);
+        if !dirs.insert(dir.clone()) {
+            return Err(Error::msg(format!(
+                "two inputs share the work directory {}. Run them separately",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn run_one(
+    config: &Config,
+    options: &Options,
+    progress: Progress,
+    batch: Option<&mut encode::Batch>,
+) -> Result<Outcome> {
     let log = RunLog::new();
     let logged = |event: Event| {
         log.record(&event);
         progress(event);
     };
-    let result = run_logged(config, options, &logged, &log);
+    let result = run_logged(config, options, &logged, &log, batch);
     if let Err(why) = &result {
         log.note(&format!("failed: {why}"));
     }
@@ -85,6 +127,7 @@ fn run_logged(
     options: &Options,
     progress: Progress,
     log: &RunLog,
+    mut batch: Option<&mut encode::Batch>,
 ) -> Result<Outcome> {
     if options.mkv && options.seconds.is_some() {
         // A trial is a track to listen to; a film whose new track stops
@@ -399,7 +442,14 @@ fn run_logged(
                 let encoded = match job.manifest.encoder {
                     Encoder::Hz => {
                         let options = job.manifest.hz_opts.clone();
-                        encode::harlettizer(config, &job, &revoiced, &options, progress)?
+                        encode::harlettizer_in(
+                            config,
+                            &job,
+                            &revoiced,
+                            &options,
+                            progress,
+                            batch.as_deref_mut(),
+                        )?
                     }
                     encoder @ (Encoder::Iamf | Encoder::IamfBed) => {
                         let options = job.manifest.encoder_options();
@@ -808,6 +858,18 @@ pub fn choose<'a>(media: &'a Media, options: &Options) -> Result<(&'a AudioTrack
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_series_checks_for_shared_work_directories_before_starting() {
+        let options = |path: &str| Options {
+            source: path.into(),
+            ..Default::default()
+        };
+        let config = Config::default();
+        assert!(check_series(&config, &[options("a/input.mkv"), options("b/input.mkv")]).is_err());
+        assert!(check_series(&config, &[options("first.mkv"), options("second.mkv")]).is_ok());
+    }
+
     use crate::job::tests::manifest;
     use crate::runlog::FILE_NAME;
     use std::fs;
