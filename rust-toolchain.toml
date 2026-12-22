@@ -2,5 +2,5 @@
 # the same toolchain as Omniphony Studio's egui client.
 # The core and the command line still build with 1.89 (rust-version).
 [toolchain]
-channel = "1.97.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

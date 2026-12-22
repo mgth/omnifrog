@@ -75,7 +75,7 @@ worker leads a process group on Unix and sits in a job object on Windows, so *St
 window or the window crashing ends pip, ffmpeg, harletty, the inference worker and the encoder
 with it. On Linux the worker is started through `/proc/self/exe`, so a window outlives a
 rebuild of its binary: the worker is the window's own build, never a newer one. It needs Rust
-1.95 (egui 0.36); `rust-toolchain.toml` pins 1.97.1.
+1.95 (egui 0.36); `rust-toolchain.toml` pins 1.100.1.
 
 ## Status
 
