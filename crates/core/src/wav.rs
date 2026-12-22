@@ -401,7 +401,12 @@ impl Appender {
             if read == 0 {
                 break;
             }
-            for (out, sample) in bytes.chunks_exact_mut(4).zip(&samples[..read]) {
+            for (out, sample) in bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&samples[..read])
+            {
                 out.copy_from_slice(&sample.to_le_bytes());
             }
             self.writer
