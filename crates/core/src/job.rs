@@ -522,8 +522,14 @@ impl Job {
     /// manifest to overwrite and, at the end of a run, its directory to
     /// clean.
     pub fn new(config: &Config, manifest: Manifest) -> Self {
-        let stem = manifest
-            .source
+        Self {
+            dir: Self::directory(config, &manifest.source),
+            manifest,
+        }
+    }
+
+    pub(crate) fn directory(config: &Config, source: &Path) -> PathBuf {
+        let stem = source
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
@@ -533,10 +539,7 @@ impl Job {
         } else {
             text::ascii(&stem)
         };
-        Self {
-            dir: config.work_dir().join(format!("{name}.{}", crate::NAME)),
-            manifest,
-        }
+        config.work_dir().join(format!("{name}.{}", crate::NAME))
     }
 
     /// The master set of the original, its waveforms, and the dub's
@@ -642,6 +645,16 @@ impl Job {
         // Not `remove_dir_all`: a directory with anything left in it stays.
         let _ = fs::remove_dir(&self.dir);
         Ok(())
+    }
+
+    /// The number of the last step the job in `dir` finished, 0 when none
+    /// or when its manifest cannot be read. It touches nothing, for a job
+    /// whose turn has not come.
+    pub(crate) fn left_at(dir: &Path) -> u32 {
+        fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Manifest>(&text).ok())
+            .map_or(0, |manifest| manifest.done)
     }
 
     /// The manifest a previous run left, or `None`. An unreadable one is

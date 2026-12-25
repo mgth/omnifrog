@@ -59,9 +59,10 @@ enum Command {
         #[arg(long)]
         vf: Option<u32>,
     },
-    /// Re-voice a film
+    /// Re-voice one or more films in order with the same options
     Dub {
-        file: PathBuf,
+        #[arg(required = true, num_args=1..,value_name="FILE")]
+        files: Vec<PathBuf>,
         /// Index of the original's track among the audio tracks (1-based); default: the first spatial one
         #[arg(long)]
         vo: Option<u32>,
@@ -510,7 +511,7 @@ fn main() -> Result<()> {
             &file, &models, seconds, &blocks, &batches, work, keep, &progress,
         ),
         Command::Dub {
-            file,
+            files,
             vo,
             vf,
             mkv,
@@ -531,8 +532,9 @@ fn main() -> Result<()> {
             restart,
             json: _,
         } => cmd_dub(
+            files,
             pipeline::Options {
-                source: file,
+                source: PathBuf::new(),
                 original: vo,
                 dub: vf,
                 seconds,
@@ -621,6 +623,7 @@ fn cmd_probe(
 
 /// Re-voice a film, and say where the run got to.
 fn cmd_dub(
+    files: Vec<PathBuf>,
     options: pipeline::Options,
     work: Option<PathBuf>,
     progress: &(dyn Fn(Event) + Sync),
@@ -629,9 +632,29 @@ fn cmd_dub(
     if let Some(work) = work {
         config.work_dir = Some(work);
     }
-    let outcome = pipeline::run(&config, &options, progress)?;
-    // The one line on standard output: the track, for a script to pick up.
-    println!("{}", outcome.output.display());
+    let jobs: Vec<_> = files
+        .into_iter()
+        .map(|source| pipeline::Options {
+            source,
+            ..options.clone()
+        })
+        .collect();
+    pipeline::run_series(
+        &config,
+        &jobs,
+        progress,
+        |i, path| {
+            if jobs.len() > 1 {
+                progress(Event::message(format!(
+                    "File {}/{} · {}",
+                    i + 1,
+                    jobs.len(),
+                    path.display()
+                )));
+            }
+        },
+        |outcome| println!("{}", outcome.output.display()),
+    )?;
     Ok(())
 }
 
@@ -888,6 +911,17 @@ fn reset_sigpipe() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dub_takes_files_in_order() {
+        let cli =
+            Cli::try_parse_from(["omnifrog", "dub", "a.mkv", "b.mkv", "--encoder", "hz"]).unwrap();
+        let Command::Dub { files, .. } = cli.command else {
+            panic!()
+        };
+        assert_eq!(files, vec![PathBuf::from("a.mkv"), PathBuf::from("b.mkv")]);
+        assert!(Cli::try_parse_from(["omnifrog", "dub"]).is_err());
+    }
 
     #[test]
     fn the_bed_encoder_accepts_both_spellings() {

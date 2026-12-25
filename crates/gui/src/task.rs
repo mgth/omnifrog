@@ -44,6 +44,8 @@ pub enum Request {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Dub {
     pub source: PathBuf,
+    #[serde(default)]
+    pub more: Vec<PathBuf>,
     pub original: Option<u32>,
     pub dub: Option<u32>,
     pub seconds: Option<f64>,
@@ -62,6 +64,9 @@ pub struct Dub {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum Reply {
+    File {
+        title: String,
+    },
     Progress {
         event: Event,
     },
@@ -192,8 +197,38 @@ fn perform(request: &Request) -> Result<Option<PathBuf>, String> {
                 out_dir: dub.out_dir.clone(),
                 restart: dub.restart,
             };
-            let outcome = pipeline::run(&config, &options, &progress).map_err(text)?;
-            Ok(Some(outcome.output))
+            let mut jobs = vec![options.clone()];
+            jobs.extend(dub.more.iter().map(|source| pipeline::Options {
+                source: source.clone(),
+                original: None,
+                dub: None,
+                ..options.clone()
+            }));
+            let mut last = None;
+            pipeline::run_series(
+                &config,
+                &jobs,
+                &progress,
+                |i, path| {
+                    if jobs.len() > 1 {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        send(&Reply::File {
+                            title: format!("{}/{} · {name}", i + 1, jobs.len()),
+                        });
+                    }
+                },
+                |outcome| {
+                    if jobs.len() > 1 {
+                        progress(Event::message(format!(
+                            "Wrote {}",
+                            outcome.output.display()
+                        )));
+                    }
+                    last = Some(outcome.output.clone());
+                },
+            )
+            .map_err(text)?;
+            Ok(last)
         }
     }
 }

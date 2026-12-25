@@ -140,6 +140,7 @@ impl Run {
         let mut ended = false;
         for Heard { at, reply } in replies {
             match reply {
+                Reply::File { title } => self.begin_file(title, at),
                 Reply::Progress { event } => self.heard(event, at),
                 Reply::Done { output } => {
                     self.finish(Ending::Done(output), at);
@@ -168,6 +169,19 @@ impl Run {
     fn finish(&mut self, ending: Ending, at: Instant) {
         self.ending = Some((ending, at.saturating_duration_since(self.started)));
         self.worker = None;
+        self.fraction = None;
+        self.ahead.clear();
+    }
+
+    fn begin_file(&mut self, title: String, at: Instant) {
+        self.push_log(title.clone());
+        self.title = title;
+        self.step = None;
+        self.first_step = None;
+        self.step_started = at;
+        self.took.fill(None);
+        self.step_best = 0.0;
+        self.overall_best = 0.0;
         self.fraction = None;
         self.ahead.clear();
     }
@@ -560,6 +574,16 @@ pub fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_file_resets_the_step_bars() {
+        let mut run = Run::new(Kind::Dub, "first");
+        run.event(step(5));
+        run.begin_file("second".into(), Instant::now());
+        assert_eq!(run.overall(), None);
+        assert!(run.first_step.is_none() && run.step.is_none() && run.ahead.is_empty());
+        assert_eq!(run.title, "second");
+    }
 
     fn step(number: u32) -> Event {
         Event::Step {

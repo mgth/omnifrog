@@ -46,6 +46,9 @@
 //! they are, linked under one prefix, and no CAF is written at all; one that
 //! has not gets the CAF too.
 
+mod batch;
+pub(crate) use batch::Batch;
+
 use crate::config::{Config, Encoder, IamfCodec, iamf_bits_for, names_codec};
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
@@ -125,6 +128,17 @@ pub fn harlettizer(
     hz_opts: &str,
     progress: Progress,
 ) -> Result<Encoded> {
+    harlettizer_in(config, job, revoiced, hz_opts, progress, None)
+}
+
+pub(crate) fn harlettizer_in(
+    config: &Config,
+    job: &Job,
+    revoiced: &Revoiced,
+    hz_opts: &str,
+    progress: Progress,
+    batch: Option<&mut Batch>,
+) -> Result<Encoded> {
     let program = tools::require(config, Tool::Harlettizer)?;
     overlay_fits(revoiced.inputs.len() - revoiced.voices)?;
     let options = split(hz_opts)?;
@@ -135,7 +149,16 @@ pub fn harlettizer(
 
     // The waveforms where they are, when this harlettizer reads them that
     // way; otherwise the CAF its header names.
-    let audio = if reads_mono(&program) {
+    let mut batch = batch.filter(|_| {
+        options
+            .iter()
+            .any(|a| a == "--gpu" || a.starts_with("--gpu="))
+    });
+    let mono = match batch.as_mut() {
+        Some(series) => series.reads_mono(&program),
+        None => reads_mono(&program),
+    };
+    let audio = if mono {
         progress(Event::message(
             "harlettizer reads the waveforms where they are (--mono-prefix): no CAF is written",
         ));
@@ -161,7 +184,7 @@ pub fn harlettizer(
         "harlettizer encode, overlay of {} voices",
         revoiced.voices
     )));
-    let (said, result) = run_harlettizer(command, &log, progress)?;
+    let (said, result) = run_harlettizer(command, &log, progress, batch)?;
     if let Err(e) = result {
         let refusals = said.refusals();
         if !refusals.is_empty() {
@@ -295,7 +318,7 @@ pub fn iamf(
     } else {
         format!("harlettizer iamf, {what}, {}", iamf_opts.trim())
     }));
-    let (said, result) = run_harlettizer(command, &log, progress)?;
+    let (said, result) = run_harlettizer(command, &log, progress, None)?;
     if let Err(e) = result {
         // The overlay's guards are the TrueHD overlay's, and say so the
         // same way.
@@ -458,12 +481,17 @@ impl Said {
 
 /// Run harlettizer with `--progress`, report how far it got, and write the
 /// command and everything it said to `log`: what it said, and how it ended.
-fn run_harlettizer(command: Command, log: &Path, progress: Progress) -> Result<(Said, Result<()>)> {
+fn run_harlettizer(
+    command: Command,
+    log: &Path,
+    progress: Progress,
+    batch: Option<&mut Batch>,
+) -> Result<(Said, Result<()>)> {
     let line = describe(&command);
     let mut lines = Vec::new();
     let mut errors = Vec::new();
     let mut last_complaint = None;
-    let result = run::lines(command, |stream, text| {
+    let on_line = |stream, text: &str| {
         if let Some(percent) = percentage(text, "progress") {
             progress(Event::ratio("encoding", percent));
             return;
@@ -481,7 +509,11 @@ fn run_harlettizer(command: Command, log: &Path, progress: Progress) -> Result<(
         if !text.trim().is_empty() {
             lines.push(text.to_string());
         }
-    });
+    };
+    let result = match batch {
+        Some(batch) => batch.lines(command, on_line),
+        None => run::lines(command, on_line),
+    };
     write_log(log, &line, &lines)?;
     let said = Said {
         lines,
