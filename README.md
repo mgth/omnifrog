@@ -94,7 +94,7 @@ worker leads a process group on Unix and sits in a job object on Windows, so *St
 window or the window crashing ends pip, ffmpeg, harletty, the inference worker and the encoder
 with it. On Linux the worker is started through `/proc/self/exe`, so a window outlives a
 rebuild of its binary: the worker is the window's own build, never a newer one. It needs Rust
-1.95 (egui 0.36); `rust-toolchain.toml` pins 1.97.1.
+1.95 (egui 0.36); `rust-toolchain.toml` pins 1.100.1.
 
 ## Status
 
@@ -376,16 +376,17 @@ By default (`inference: { engine: pymss }`) those same files run through [pymss]
 (MIT, installed by `setup`) instead of MSST's own inference: on five minutes of a film
 (7900 XTX) HyperACE v2 Voc takes 10.7 s instead of 25.9 s at the default 25 % overlap, Big Beta 7
 8.4 s instead of 22.0 s, and against a ground truth both score the same as under MSST within
-0.04 dB. A model pymss cannot load (unwa's Large Inst), one with shifted passes, or a venv where
-pymss is missing or does not import goes to MSST, and the progress says so. An element that runs
+0.04 dB. A model pymss cannot load (unwa's Large Inst), Bandit v2 (one input channel; its voice
+comes out cleaner under MSST), one with shifted passes, or a venv where pymss is missing or does not
+import goes to MSST, and the progress says so. An element that runs
 out of device memory under pymss goes through MSST alone, the log says which, and the next
 elements are tried under pymss again. Changing the engine does not redo stems a job already has.
 
 pymss installs into the venv without touching torch, provided the venv's torch is recent enough:
-torch >= 2.7.1 is required, otherwise pip would replace it with the PyPI build (no ROCm; CPU only on
+torch >= 2.4 is required, otherwise pip would replace it with the PyPI build (no ROCm; CPU only on
 Windows). `setup` installs torch 2.10 first, so a venv it built is fine; in a venv of your own (the
 configuration's `python`), check `python -c "import torch; print(torch.__version__)"` before
-`pip install pymss==2.1.6`.
+`pip install pymss==2.4.2`. A venv `setup` built before is moved to 2.4.2 by running `setup` again.
 
 **A smaller card.** pymss keeps a whole block of an element on the device: `inference.block_seconds`
 (300 by default) is what its memory grows with, and outside the fades between blocks the output does
