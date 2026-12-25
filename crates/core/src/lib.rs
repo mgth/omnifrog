@@ -22,6 +22,8 @@ pub mod download;
 pub mod duplicates;
 pub mod encode;
 pub mod extract;
+#[cfg(all(test, unix))]
+mod fake;
 pub mod job;
 pub mod loudness;
 pub mod master;

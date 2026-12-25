@@ -34,10 +34,12 @@ Jobs run in order with separate outputs, logs and resume points. The CLI
 prints one output path per success. Use distinct names for the work
 directories. An error stops the series. Earlier outputs remain available.
 
-For GPU encoding with the hz encoder, a compatible harlettizer stays
-open for the series and can reuse device buffers between files. Older
-versions still run once per file. A single input uses the usual command.
-The other encoders keep their existing execution paths.
+For GPU encoding with the hz encoder, encodes that follow one another,
+as when a series resumes files that were already separated, share one
+process of a compatible harlettizer, which can reuse its device buffers.
+It is closed before a file is separated, so that the two never hold the
+GPU together. Older versions still run once per file. A single input uses
+the usual command. The other encoders keep their existing execution paths.
 
 ## Getting started
 

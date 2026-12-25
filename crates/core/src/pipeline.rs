@@ -72,7 +72,12 @@ pub fn run(config: &Config, options: &Options, progress: Progress) -> Result<Out
 }
 
 /// Process files in order, preserving each job's own log, manifest and
-/// progress. A batch child is started lazily at the first GPU encode.
+/// progress.
+///
+/// Encodes that follow one another on the GPU share one encoder process. It
+/// never outlives them: it holds the GPU even when idle, and the next file's
+/// separation has to be alone on it. So it is closed as soon as a file's
+/// encode returns, unless the next file has only its encode left to do.
 pub fn run_series(
     config: &Config,
     jobs: &[Options],
@@ -84,10 +89,32 @@ pub fn run_series(
     let mut batch = (jobs.len() > 1).then(encode::Batch::default);
     for (i, opts) in jobs.iter().enumerate() {
         starting(i, &opts.source);
-        let outcome = run_one(config, opts, progress, batch.as_mut())?;
+        let series = batch.as_mut().map(|batch| Series {
+            batch,
+            keep: jobs
+                .get(i + 1)
+                .is_some_and(|next| only_encodes(config, next)),
+        });
+        let outcome = run_one(config, opts, progress, series)?;
         completed(&outcome);
     }
     Ok(())
+}
+
+/// The encoder process a series shares, as one of its jobs sees it.
+struct Series<'a> {
+    batch: &'a mut encode::Batch,
+    /// Leave it open after this job's encode: the next one's comes at once.
+    keep: bool,
+}
+
+/// Whether `next`, whose turn has not come, looks like a job an earlier run
+/// left at its encode. Its manifest alone is read here; when its turn comes
+/// and it has more to do after all, [`run_logged`] closes the encoder first.
+fn only_encodes(config: &Config, next: &Options) -> bool {
+    !next.restart
+        && next.encoder.unwrap_or(config.encoder) == Encoder::Hz
+        && Job::left_at(&Job::directory(config, &next.source)) >= Step::Master.number()
 }
 
 fn check_series(config: &Config, jobs: &[Options]) -> Result<()> {
@@ -108,14 +135,14 @@ fn run_one(
     config: &Config,
     options: &Options,
     progress: Progress,
-    batch: Option<&mut encode::Batch>,
+    series: Option<Series>,
 ) -> Result<Outcome> {
     let log = RunLog::new();
     let logged = |event: Event| {
         log.record(&event);
         progress(event);
     };
-    let result = run_logged(config, options, &logged, &log, batch);
+    let result = run_logged(config, options, &logged, &log, series);
     if let Err(why) = &result {
         log.note(&format!("failed: {why}"));
     }
@@ -127,7 +154,7 @@ fn run_logged(
     options: &Options,
     progress: Progress,
     log: &RunLog,
-    mut batch: Option<&mut encode::Batch>,
+    mut series: Option<Series>,
 ) -> Result<Outcome> {
     if options.mkv && options.seconds.is_some() {
         // A trial is a track to listen to; a film whose new track stops
@@ -209,6 +236,13 @@ fn run_logged(
             (step, None) => step,
         }
     };
+    // Before any other step than the encode the previous file's encoder
+    // goes: a separation may follow, and it wants the GPU to itself.
+    if from != Some(Step::Encode)
+        && let Some(series) = &mut series
+    {
+        series.batch.release();
+    }
     if let Some(from) = from {
         // Everything from the resumption point on is to be done again.
         job.manifest.done = job.manifest.done.min(from.number() - 1);
@@ -442,14 +476,20 @@ fn run_logged(
                 let encoded = match job.manifest.encoder {
                     Encoder::Hz => {
                         let options = job.manifest.hz_opts.clone();
-                        encode::harlettizer_in(
+                        let encoded = encode::harlettizer_in(
                             config,
                             &job,
                             &revoiced,
                             &options,
                             progress,
-                            batch.as_deref_mut(),
-                        )?
+                            series.as_mut().map(|series| &mut *series.batch),
+                        );
+                        if let Some(series) = &mut series
+                            && !series.keep
+                        {
+                            series.batch.release();
+                        }
+                        encoded?
                     }
                     encoder @ (Encoder::Iamf | Encoder::IamfBed) => {
                         let options = job.manifest.encoder_options();
@@ -1068,5 +1108,245 @@ mod tests {
         let job = job_with_voices_at("now", &[l, c, r, [1, 0, 0], [-1, 0, 0]]);
         assert!(placed_as_now(&job, &header(&job)));
         let _ = fs::remove_dir_all(&job.dir);
+    }
+
+    /// A series on programs that do nothing but write what they are asked,
+    /// in order, in `said`. Nothing of it is near a GPU: the separation is
+    /// MSST's, so nothing follows the extraction, and the fake decoder
+    /// refuses to extract, which ends the series there.
+    #[cfg(unix)]
+    struct Fakes {
+        tools: crate::fake::Tools,
+        config: Config,
+    }
+
+    #[cfg(unix)]
+    impl Fakes {
+        fn new(name: &str) -> Self {
+            let tools = crate::fake::Tools::new(name);
+            let say = |what: &str| format!("echo {what} >> '{}/said'", tools.dir().display());
+            let config = Config {
+                work_dir: Some(tools.dir().join("work")),
+                python: Some(tools.dir().join("no-python")),
+                inference: crate::config::Inference::msst(),
+                encoder: Encoder::Hz,
+                hz_opts: "--gpu hip".into(),
+                keep_work: true,
+                tools: crate::config::Tools {
+                    ffprobe: Some(tools.script(
+                        "ffprobe",
+                        r#"echo '{"streams":[
+{"index":0,"codec_type":"audio","codec_name":"truehd","channels":8,"tags":{"language":"eng"}},
+{"index":1,"codec_type":"audio","codec_name":"ac3","channels":6,"tags":{"language":"fre"}}],
+"format":{"duration":"1"}}'"#,
+                    )),
+                    ffmpeg: Some(tools.script("ffmpeg", "exit 0")),
+                    harletty: Some(tools.script(
+                        "harletty",
+                        &format!(
+                            r#"case " $* " in
+*" info "*" truehd "*) echo '{{"schema":1,"channels":8,"spatial":{{"label":"scene"}}}}' ;;
+*" info "*) echo '{{"schema":1,"channels":6}}' ;;
+*) {}; exit 1 ;;
+esac"#,
+                            say("extract")
+                        ),
+                    )),
+                    harlettizer: Some(tools.script(
+                        "harlettizer",
+                        &format!(
+                            r#"case "$*" in
+"encode-batch --help") echo HZB1; exit ;;
+"encode --help") echo --mono-prefix; exit ;;
+encode-batch) ;;
+*) {}; exit 1 ;;
+esac
+{}
+while read -r request; do
+  {}
+  out=${{request##*\"--out\",\"}}
+  echo stream > "${{out%%\"*}}"
+  printf '\000HZB1 OK\n' >&2
+  printf '\000HZB1 OK\n'
+done
+sleep 0.2
+{}"#,
+                            say("alone"),
+                            say("open"),
+                            say("encode"),
+                            say("closed")
+                        ),
+                    )),
+                    mkvmerge: Some(tools.script(
+                        "mkvmerge",
+                        &format!("{}\necho track > \"$3\"", say("remux")),
+                    )),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            Self { tools, config }
+        }
+
+        fn film(&self, name: &str) -> Options {
+            let source = self.tools.dir().join(name);
+            fs::write(&source, b"film").unwrap();
+            Options {
+                source,
+                ..Default::default()
+            }
+        }
+
+        /// The job of `film`, as a run stopped before its encode left it.
+        fn separated(&self, film: &Options) -> Job {
+            let media = probe::media(&self.config, &film.source, &|_| {}).unwrap();
+            let (original, dub) = choose(&media, film).unwrap();
+            let catalogue = Catalogue::load().unwrap();
+            let models = (
+                catalogue.get(&self.config.models.vo).unwrap(),
+                catalogue.get(&self.config.models.vf).unwrap(),
+            );
+            let mut m = Manifest::new(&media, original, dub, models, &self.config);
+            m.done = Step::Master.number();
+            m.extract = Some(crate::job::ExtractState {
+                source_codec: String::new(),
+                elements: vec![10],
+                objects: 1,
+                dub_channels: Vec::new(),
+                frames: 4,
+                begin: None,
+            });
+            m.master = Some(MasterState {
+                voices: 1,
+                gain_db: 0.0,
+                frames: 4,
+                inputs: vec!["1.extract/vo_10.wav".into(), "3.master/voice_16.wav".into()],
+                clipped: 0,
+                duplicates: None,
+            });
+            let job = Job::new(&self.config, m);
+            for (dir, name, objects, wave) in [
+                (job.extract_dir(), "vo", &[10][..], "vo_10.wav"),
+                (job.master_dir(), "vf", &[10, 16][..], "voice_16.wav"),
+            ] {
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(format!("{name}.atmos")), header(name, objects)).unwrap();
+                let mut out = Vec::new();
+                let format = wav::Format {
+                    channels: 1,
+                    sample_rate: 48_000,
+                    bits: 24,
+                    float: false,
+                    frames: 4,
+                    data_offset: 0,
+                };
+                wav::write_header(&mut out, format).unwrap();
+                out.extend([0; 12]);
+                fs::write(dir.join(wave), out).unwrap();
+            }
+            job.save().unwrap();
+            job
+        }
+
+        /// Run the series: what the programs were asked, `film` marking
+        /// where each one starts, and how it ended.
+        fn run(&self, films: &[Options]) -> (Vec<String>, Result<()>) {
+            let said = self.tools.dir().join("said");
+            let _ = fs::remove_file(&said);
+            let result = run_series(
+                &self.config,
+                films,
+                &|_| {},
+                |_, _| {
+                    let mut file = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&said)
+                        .unwrap();
+                    std::io::Write::write_all(&mut file, b"film\n").unwrap();
+                },
+                |_| {},
+            );
+            let said = fs::read_to_string(&said).unwrap();
+            (said.lines().map(String::from).collect(), result)
+        }
+    }
+
+    /// The encoder holds the GPU for as long as it lives: it is gone before
+    /// the next film, which has its separation to do, is even looked at.
+    #[cfg(unix)]
+    #[test]
+    fn the_encoder_is_closed_before_the_next_film_is_separated() {
+        let fakes = Fakes::new("series-separates");
+        let films = [fakes.film("first.mkv"), fakes.film("second.mkv")];
+        fakes.separated(&films[0]);
+        let (said, result) = fakes.run(&films);
+        assert!(result.is_err());
+        assert_eq!(
+            said,
+            [
+                "film", "open", "encode", "closed", "remux", "film", "extract"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encodes_that_follow_one_another_share_the_encoder() {
+        let fakes = Fakes::new("series-encodes");
+        let films = [fakes.film("first.mkv"), fakes.film("second.mkv")];
+        for film in &films {
+            fakes.separated(film);
+        }
+        let (said, result) = fakes.run(&films);
+        result.unwrap();
+        assert_eq!(
+            said,
+            [
+                "film", "open", "encode", "remux", "film", "encode", "closed", "remux"
+            ]
+        );
+    }
+
+    /// The manifest says the second film was separated, its files say it is
+    /// to be extracted again: the encoder kept for it goes first.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_kept_for_a_film_with_more_to_do_is_closed_first() {
+        let fakes = Fakes::new("series-gone");
+        let films = [fakes.film("first.mkv"), fakes.film("second.mkv")];
+        fakes.separated(&films[0]);
+        let second = fakes.separated(&films[1]);
+        fs::remove_file(second.extract_dir().join("vo_10.wav")).unwrap();
+        let (said, result) = fakes.run(&films);
+        assert!(result.is_err());
+        assert_eq!(
+            said,
+            [
+                "film", "open", "encode", "remux", "film", "closed", "extract"
+            ]
+        );
+    }
+
+    /// One asked to start over, or for another encoder, does not go to a
+    /// TrueHD encode, whatever its manifest says.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_is_not_kept_for_a_film_that_will_not_use_it() {
+        let fakes = Fakes::new("series-other");
+        let film = fakes.film("film.mkv");
+        assert!(!only_encodes(&fakes.config, &film));
+        fakes.separated(&film);
+        assert!(only_encodes(&fakes.config, &film));
+        let restart = Options {
+            restart: true,
+            ..film.clone()
+        };
+        assert!(!only_encodes(&fakes.config, &restart));
+        let other = Options {
+            encoder: Some(Encoder::Iamf),
+            ..film
+        };
+        assert!(!only_encodes(&fakes.config, &other));
     }
 }

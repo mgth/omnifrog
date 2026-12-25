@@ -647,6 +647,16 @@ impl Job {
         Ok(())
     }
 
+    /// The number of the last step the job in `dir` finished, 0 when none
+    /// or when its manifest cannot be read. It touches nothing, for a job
+    /// whose turn has not come.
+    pub(crate) fn left_at(dir: &Path) -> u32 {
+        fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Manifest>(&text).ok())
+            .map_or(0, |manifest| manifest.done)
+    }
+
     /// The manifest a previous run left, or `None`. An unreadable one is
     /// moved aside and reported rather than silently overwritten.
     pub fn previous(&self) -> (Option<Manifest>, Option<String>) {

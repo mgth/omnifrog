@@ -1,5 +1,9 @@
 //! A private child for a series of jobs. Never retry a submitted request:
 //! the encoder might already have written the file or refused the overlay.
+//!
+//! The child holds the GPU for as long as it lives, idle or not, and the
+//! separation wants the GPU to itself ([`crate::worker`]): whoever owns a
+//! [`Batch`] closes it ([`Batch::release`]) before anything but an encode.
 use crate::run::{self, Stream};
 use crate::{Error, Result};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,6 +20,12 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    /// Close the child, if there is one, and wait until it is gone: only
+    /// then is the GPU free. The next encode starts another.
+    pub(crate) fn release(&mut self) {
+        self.worker = None;
+    }
+
     fn probe(&mut self, path: &Path) {
         if self.program != path {
             self.worker = None;
@@ -47,11 +57,7 @@ impl Batch {
             return run::lines(command, line);
         };
         if let Some(worker) = &mut self.worker
-            && worker
-                .child
-                .try_wait()
-                .map_err(|e| Error::io(path, e))?
-                .is_some()
+            && worker.over().map_err(|e| Error::io(path, e))?
         {
             self.worker = None;
         }
@@ -62,6 +68,8 @@ impl Batch {
         let result = worker.run(&request, &mut line);
         if result.is_err() {
             let _ = worker.child.kill();
+        }
+        if result.is_err() || worker.ended {
             self.worker = None;
         }
         result
@@ -80,9 +88,14 @@ fn request(command: &Command) -> Option<Vec<u8>> {
     (data.len() <= 1024 * 1024).then_some(data)
 }
 
+/// What a reader sends once its pipe is closed.
+const EOF: &str = "\0EOF";
+
 struct Worker {
     child: Child,
     lines: Receiver<(Stream, String)>,
+    /// A pipe closed after its answer: no job can follow.
+    ended: bool,
 }
 
 fn read(pipe: impl Read + Send + 'static, stream: Stream, tx: Sender<(Stream, String)>) {
@@ -93,8 +106,8 @@ fn read(pipe: impl Read + Send + 'static, stream: Stream, tx: Sender<(Stream, St
                 return;
             }
         }
-        // Losing either pipe before its terminator invalidates the session.
-        let _ = tx.send((stream, "\0EOF".into()));
+        // Losing either pipe before its answer fails the job.
+        let _ = tx.send((stream, EOF.into()));
     });
 }
 
@@ -110,24 +123,43 @@ impl Worker {
         let (tx, lines) = mpsc::channel();
         read(child.stdout.take().unwrap(), Stream::Stdout, tx.clone());
         read(child.stderr.take().unwrap(), Stream::Stderr, tx);
-        Ok(Self { child, lines })
+        Ok(Self {
+            child,
+            lines,
+            ended: false,
+        })
+    }
+
+    /// Whether the session is over between two jobs: the child is gone, or
+    /// it said something, if only that a pipe closed, that no job asked for.
+    fn over(&mut self) -> std::io::Result<bool> {
+        Ok(self.child.try_wait()?.is_some() || self.lines.try_recv().is_ok())
     }
 
     fn run(&mut self, request: &[u8], line: &mut impl FnMut(Stream, &str)) -> Result<()> {
-        self.child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(request)
-            .map_err(|e| Error::msg(format!("writing to harlettizer failed: {e}")))?;
+        let written = self.child.stdin.as_mut().unwrap().write_all(request);
+        if written.is_err() {
+            // It is of no more use, and has perhaps said why.
+            let _ = self.child.kill();
+        }
         let mut done = [false; 2];
         let mut success = true;
+        let mut answered = true;
         while !done.iter().all(|v| *v) {
             let (stream, text) = self
                 .lines
                 .recv()
                 .map_err(|_| Error::msg("harlettizer stopped mid-encode"))?;
             let index = usize::from(stream == Stream::Stderr);
+            // The two pipes are read apart: a child that ends, whether it
+            // answered or died, can have one closed before the other's last
+            // lines, the ones that say why, are in. So the other is read on.
+            if text == EOF {
+                self.ended = true;
+                answered &= done[index];
+                done[index] = true;
+                continue;
+            }
             if done[index] {
                 return Err(Error::msg("unexpected data after the encoder response"));
             }
@@ -141,6 +173,10 @@ impl Worker {
                 }
                 _ => line(stream, &text),
             }
+        }
+        written.map_err(|e| Error::msg(format!("writing to harlettizer failed: {e}")))?;
+        if !answered {
+            return Err(Error::msg("harlettizer stopped mid-encode"));
         }
         if success {
             Ok(())
@@ -187,41 +223,100 @@ mod tests {
         assert!(batch.worker.is_none());
     }
 
+    /// The first answer of the encoder below, and its second.
     #[cfg(unix)]
-    #[test]
-    fn failed_jobs_are_not_replayed_and_release_the_worker() {
-        use std::os::unix::fs::PermissionsExt;
-        let script = std::env::temp_dir().join(format!("batch-{}.sh", std::process::id()));
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-if [ "$2" = "--help" ]; then echo HZB1; exit; fi
+    fn two_jobs(name: &str, second: &str) -> (Vec<String>, Vec<String>, Batch) {
+        let tools = crate::fake::Tools::new(name);
+        let encoder = tools.script(
+            "encoder",
+            &format!(
+                r#"if [ "$2" = "--help" ]; then echo HZB1; exit; fi
 if [ "$1" != "encode-batch" ]; then echo replay; exit; fi
 read -r request
 printf 'progress 1%%\n\000HZB1 OK\n' >&2
 printf 'first\n\000HZB1 OK\n'
 read -r request
-printf '\000HZB1 ERROR\n'
-printf 'error: overlay: refused\n\000HZB1 ERROR\n' >&2
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+{second}"#
+            ),
+        );
         let mut batch = Batch::default();
         let mut first = Vec::new();
         batch
-            .lines(run::command(&script), |_, s| first.push(s.to_owned()))
+            .lines(run::command(&encoder), |_, s| first.push(s.to_owned()))
             .unwrap();
         first.sort();
-        assert_eq!(first, ["first", "progress 1%"]);
         let mut second = Vec::new();
         assert!(
             batch
-                .lines(run::command(&script), |_, s| second.push(s.to_owned()))
+                .lines(run::command(&encoder), |_, s| second.push(s.to_owned()))
                 .is_err()
+        );
+        (first, second, batch)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_jobs_are_not_replayed_and_release_the_worker() {
+        let (first, second, batch) = two_jobs(
+            "batch-refused",
+            r"printf '\000HZB1 ERROR\n'
+printf 'error: overlay: refused\n\000HZB1 ERROR\n' >&2",
+        );
+        assert_eq!(first, ["first", "progress 1%"]);
+        assert_eq!(second, ["error: overlay: refused"]);
+        assert!(batch.worker.is_none());
+    }
+
+    /// The encoder ends with its refusal and its standard output closes well
+    /// before the reason is out: the reason is still the job's.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_closed_after_its_answer_loses_nothing_of_the_other() {
+        let (_, second, batch) = two_jobs(
+            "batch-closed",
+            r"printf '\000HZB1 ERROR\n'
+exec 1>&-
+sleep 0.3
+printf 'error: overlay: refused\n\000HZB1 ERROR\n' >&2",
         );
         assert_eq!(second, ["error: overlay: refused"]);
         assert!(batch.worker.is_none());
-        std::fs::remove_file(script).unwrap();
+    }
+
+    /// Closed before its answer, it is an encoder that died, whatever the
+    /// other says; and why it died is read to the end.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_that_dies_fails_its_job_and_its_reason_is_kept() {
+        for last in ["", r"printf '\000HZB1 OK\n' >&2"] {
+            let (_, second, batch) = two_jobs(
+                "batch-died",
+                &format!("exec 1>&-\nsleep 0.3\necho 'error: no memory left' >&2\n{last}"),
+            );
+            assert_eq!(second, ["error: no memory left"]);
+            assert!(batch.worker.is_none());
+        }
+    }
+
+    /// One that does not even read its job is heard too.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_that_reads_nothing_is_heard_when_the_job_cannot_be_written() {
+        let tools = crate::fake::Tools::new("batch-deaf");
+        let encoder = tools.script(
+            "encoder",
+            r#"if [ "$2" = "--help" ]; then echo HZB1; exit; fi
+if [ "$1" != "encode-batch" ]; then echo replay; exit; fi
+echo 'error: no device' >&2"#,
+        );
+        // More than a pipe holds, so that the write cannot succeed.
+        let mut command = run::command(&encoder);
+        command.arg("x".repeat(512 * 1024));
+        let mut said = Vec::new();
+        let why = Batch::default()
+            .lines(command, |_, s| said.push(s.to_owned()))
+            .unwrap_err();
+        assert_eq!(said, ["error: no device"]);
+        assert!(why.to_string().contains("writing to harlettizer"), "{why}");
     }
 }
