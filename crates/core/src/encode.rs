@@ -63,7 +63,7 @@ use std::process::Command;
 /// What an encode left.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Encoded {
-    /// `3.master/vf.thd`, or `3.master/vf.mka` for IAMF.
+    /// `3.master/vf.thd`, or `3.master/vf.mka` for IAMF; see [`stream`].
     pub stream: PathBuf,
     /// The command, then everything the encoder said.
     pub log: PathBuf,
@@ -98,15 +98,24 @@ pub fn overlay_fits(elements: usize) -> Result<()> {
 }
 
 /// The stream's path inside `3.master/`: a raw TrueHD stream, or the `.mka`
-/// harlettizer writes IAMF into — `vf-bed.mka` with the voices on the bed,
-/// so either IAMF sits beside the other.
+/// harlettizer writes IAMF into. Each encoder has a name of its own —
+/// `vf-dee.thd` for Dee, `vf-bed.mka` with the voices on the bed — so the
+/// streams of a run that names several sit beside one another.
 pub fn stream(job: &Job, encoder: Encoder) -> PathBuf {
     let name = match encoder {
-        Encoder::Hz | Encoder::Dee => format!("{REVOICED}.thd"),
+        Encoder::Hz => format!("{REVOICED}.thd"),
+        Encoder::Dee => format!("{REVOICED}-dee.thd"),
         Encoder::Iamf => format!("{REVOICED}.mka"),
         Encoder::IamfBed => format!("{REVOICED}-bed.mka"),
     };
     job.master_dir().join(name)
+}
+
+/// Where 0.1.0, which knew one encoder a run, wrote the stream of `encoder`
+/// when it is not where [`stream`] says: Dee's was at `vf.thd`, now
+/// harlettizer's alone. A job it finished still records it there.
+pub(crate) fn former_stream(job: &Job, encoder: Encoder) -> Option<PathBuf> {
+    (encoder == Encoder::Dee).then(|| stream(job, Encoder::Hz))
 }
 
 /// The option of `harlettizer iamf` that says what becomes of the voices:
@@ -451,6 +460,81 @@ pub fn require_iamf(config: &Config, encoder: Encoder) -> Result<PathBuf> {
     Ok(program)
 }
 
+/// The Dee a run encodes with, and the Wine that runs it when it is a
+/// Windows program on another system.
+fn require_dee(config: &Config) -> Result<(PathBuf, Option<PathBuf>)> {
+    let program =
+        tools::require(config, Tool::Dee).map_err(|why| needed(Encoder::Dee, Tool::Dee, why))?;
+    let wine = if tools::needs_wine(&program) {
+        let wine = tools::require(config, Tool::Wine)
+            .map_err(|why| needed(Encoder::Dee, Tool::Wine, why))?;
+        Some(wine)
+    } else {
+        None
+    };
+    Ok((program, wine))
+}
+
+/// Refuse a run that has a stream of `encoder`'s to make when what makes it
+/// is missing or cannot run, saying what to set and where: asked before the
+/// run starts, so hours of separation are not spent to learn it at the end.
+pub fn require(config: &Config, encoder: Encoder) -> Result<()> {
+    let starts =
+        |path: &Path, tool| tools::starts(path, tool).map_err(|why| needed(encoder, tool, why));
+    match encoder {
+        Encoder::Hz => {
+            let tool = Tool::Harlettizer;
+            let program = tools::require(config, tool).map_err(|why| needed(encoder, tool, why))?;
+            starts(&program, tool)?;
+            overlays(&program).map_err(|why| needed(encoder, tool, why))
+        }
+        Encoder::Iamf | Encoder::IamfBed => require_iamf(config, encoder)
+            .map(|_| ())
+            .map_err(|why| needed(encoder, Tool::Harlettizer, why)),
+        Encoder::Dee => {
+            let (program, wine) = require_dee(config)?;
+            starts(&program, Tool::Dee)?;
+            wine.map_or(Ok(()), |wine| starts(&wine, Tool::Wine))
+        }
+    }
+}
+
+/// Whether the harlettizer found has the `encode` a TrueHD run asks of it,
+/// with the overlay of the voices, and if not the reason. Starting is not
+/// enough: a program that starts and then fails — another program under
+/// that name, one that lacks a library — or a harlettizer from before the
+/// overlay would be found out at the encode, as the other formats' commands
+/// are not.
+fn overlays(program: &Path) -> Result<()> {
+    let out = crate::run::command(program)
+        .args(["encode", "--help"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::io(program, e))?;
+    let lacks = if !out.status.success() {
+        "it has no `encode` command"
+    } else if !offers(&String::from_utf8_lossy(&out.stdout), "--overlay") {
+        "its `encode` has no --overlay"
+    } else {
+        return Ok(());
+    };
+    Err(Error::msg(format!(
+        "`{}`: {} — {lacks}; encoder: hz needs a harlettizer that overlays the voices",
+        Tool::Harlettizer.name(),
+        program.display()
+    )))
+}
+
+/// `why` a tool is no use, with which encoder of the run needs it and where
+/// its path is set.
+fn needed(encoder: Encoder, tool: Tool, why: Error) -> Error {
+    let (code, name) = (encoder.code(), tool.name());
+    Error::msg(format!(
+        "{why}. This run has a stream to make with encoder: {code}, which needs {name}: set its \
+         path on the window's Setup tab, or as `tools: {{ {name}: … }}` in the configuration file"
+    ))
+}
+
 /// Everything harlettizer said, sorted the way a failure is reported.
 struct Said {
     /// Every line that was not a progress report, for the log.
@@ -544,7 +628,7 @@ pub fn dee(
     clusters: usize,
     progress: Progress,
 ) -> Result<Encoded> {
-    let program = tools::require(config, Tool::Dee)?;
+    let (program, wine) = require_dee(config)?;
     let dir = job.master_dir();
     if !dir.to_string_lossy().is_ascii() {
         return Err(Error::msg(format!(
@@ -577,8 +661,7 @@ pub fn dee(
     )
     .map_err(|e| Error::io(&xml, e))?;
 
-    let mut command = if tools::needs_wine(&program) {
-        let wine = tools::require(config, Tool::Wine)?;
+    let mut command = if let Some(wine) = wine {
         let mut c = crate::run::command(wine);
         c.arg(&program);
         c
@@ -655,6 +738,23 @@ fn interleave(job: &Job, revoiced: &Revoiced, progress: Progress) -> Result<Path
     )?;
     fs::rename(&temporary, &audio).map_err(|e| Error::io(&audio, e))?;
     Ok(audio)
+}
+
+/// Drop the interleaved CAF an earlier encode left: the master set is about
+/// to be made again, and [`interleave`] takes a CAF of the right size for
+/// the one it would write — which another gain on the voices does not
+/// change. One that cannot be deleted — open in another program on Windows
+/// — is an error for the same reason: left there, it would be encoded as
+/// the new master.
+pub(crate) fn forget_interleaved(job: &Job) -> Result<()> {
+    let audio = job.master_dir().join(format!("{REVOICED}.atmos.audio"));
+    for file in [audio.with_extension("audio.part"), audio] {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(&file, e)),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The CAF goes once the stream is written, unless the job is to be kept
@@ -1276,7 +1376,52 @@ mod tests {
     }
 
     #[test]
-    fn either_iamf_has_a_stream_of_its_own() {
+    fn a_master_set_made_again_takes_the_interleaved_audio_with_it() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-forget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = Config {
+            work_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        let job = Job::new(&config, crate::job::tests::manifest());
+        fs::create_dir_all(job.master_dir()).unwrap();
+        let audio = job.master_dir().join("vf.atmos.audio");
+        let part = job.master_dir().join("vf.atmos.audio.part");
+        let header = job.master_dir().join("vf.atmos");
+        for file in [&audio, &part, &header] {
+            fs::write(file, b"x").unwrap();
+        }
+        forget_interleaved(&job).unwrap();
+        assert!(!audio.exists() && !part.exists());
+        assert!(header.exists());
+        // Nothing to forget is no error.
+        forget_interleaved(&job).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interleaved_audio_that_cannot_be_deleted_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-stuck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = Config {
+            work_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        let job = Job::new(&config, crate::job::tests::manifest());
+        // A directory is what no platform deletes as a file.
+        for name in ["vf.atmos.audio", "vf.atmos.audio.part"] {
+            let stuck = job.master_dir().join(name);
+            fs::create_dir_all(&stuck).unwrap();
+            let e = forget_interleaved(&job).unwrap_err().to_string();
+            assert!(e.contains(&stuck.display().to_string()), "{e}");
+            fs::remove_dir(&stuck).unwrap();
+        }
+        forget_interleaved(&job).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_encoder_has_a_stream_of_its_own() {
         let config = Config {
             work_dir: Some("/work".into()),
             ..Config::default()
@@ -1284,7 +1429,7 @@ mod tests {
         let job = Job::new(&config, crate::job::tests::manifest());
         let master = job.master_dir();
         assert_eq!(stream(&job, Encoder::Hz), master.join("vf.thd"));
-        assert_eq!(stream(&job, Encoder::Dee), master.join("vf.thd"));
+        assert_eq!(stream(&job, Encoder::Dee), master.join("vf-dee.thd"));
         assert_eq!(stream(&job, Encoder::Iamf), master.join("vf.mka"));
         assert_eq!(stream(&job, Encoder::IamfBed), master.join("vf-bed.mka"));
     }

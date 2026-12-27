@@ -56,7 +56,11 @@ pub struct Config {
     pub pairs: Pairs,
     /// What runs the models.
     pub inference: Inference,
-    pub encoder: Encoder,
+    /// What a run encodes with: one encoder (`encoder: hz`), or several
+    /// (`encoder: [hz, iamf]`), each writing a track of its own from the
+    /// same re-voiced master set.
+    #[serde(rename = "encoder", alias = "encoders")]
+    pub encoders: Encoders,
     /// Options passed verbatim to `harlettizer encode`, after the ones this
     /// program sets itself (`--overlay`, `--fold-depth`, `--progress`, `--out`).
     pub hz_opts: String,
@@ -104,7 +108,7 @@ impl Default for Config {
             models: Selection::default(),
             pairs: Pairs::default(),
             inference: Inference::default(),
-            encoder: Encoder::default(),
+            encoders: Encoders::default(),
             hz_opts: DEFAULT_HZ_OPTS.to_string(),
             iamf_opts: String::new(),
             iamf_codec: IamfCodec::default(),
@@ -457,6 +461,219 @@ impl Encoder {
     /// `iamf_opts`.
     pub fn is_iamf(self) -> bool {
         matches!(self, Self::Iamf | Self::IamfBed)
+    }
+
+    /// The encoder a file or a command names: its code, or a spelling it
+    /// used to have — the names the configuration reads.
+    pub fn named(name: &str) -> std::result::Result<Self, String> {
+        use serde::de::IntoDeserializer;
+        let name: serde::de::value::StrDeserializer<serde::de::value::Error> =
+            name.into_deserializer();
+        Self::deserialize(name).map_err(|e| format!("encoder: {e}"))
+    }
+
+    /// Where it stands among the encoders: TrueHD first, then IAMF.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Hz => 0,
+            Self::Dee => 1,
+            Self::Iamf => 2,
+            Self::IamfBed => 3,
+        }
+    }
+}
+
+/// What a run encodes with: one encoder, or several. Each writes a track of
+/// its own from the same re-voiced master set, so a film gets its TrueHD
+/// Atmos track and its IAMF one out of a single run — the hours of
+/// separation done once, where a second run would do them again unless the
+/// job was kept.
+///
+/// Never empty, and no encoder twice. The order is the tracks': the first
+/// is the default track of an `.mkv` that carries them all. In a file one
+/// encoder is its name, as it always was (`encoder: hz`), and several are a
+/// list (`encoder: [hz, iamf]`) or their names in one string (`hz,iamf`,
+/// `hz+iamf`), which is also what `--encoder` takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Encoders(Vec<Encoder>);
+
+impl Default for Encoders {
+    fn default() -> Self {
+        Self::one(Encoder::default())
+    }
+}
+
+impl From<Encoder> for Encoders {
+    fn from(encoder: Encoder) -> Self {
+        Self::one(encoder)
+    }
+}
+
+impl Encoders {
+    /// A run with one encoder.
+    pub fn one(encoder: Encoder) -> Self {
+        Self(vec![encoder])
+    }
+
+    /// The encoders of a run, in the order given; refused when there is
+    /// none, or one of them twice.
+    pub fn new(list: impl IntoIterator<Item = Encoder>) -> std::result::Result<Self, String> {
+        let mut encoders = Vec::new();
+        for encoder in list {
+            if encoders.contains(&encoder) {
+                return Err(format!(
+                    "encoder {} is named twice: each one writes one track",
+                    encoder.code()
+                ));
+            }
+            encoders.push(encoder);
+        }
+        if encoders.is_empty() {
+            return Err("no encoder is named: a run writes at least one track".to_string());
+        }
+        Ok(Self(encoders))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Encoder> + '_ {
+        self.0.iter().copied()
+    }
+
+    pub fn as_slice(&self) -> &[Encoder] {
+        &self.0
+    }
+
+    /// How many tracks a run writes.
+    #[allow(clippy::len_without_is_empty)] // never empty
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The first track's encoder, or the only one.
+    pub fn first(&self) -> Encoder {
+        self.0[0]
+    }
+
+    pub fn contains(&self, encoder: Encoder) -> bool {
+        self.0.contains(&encoder)
+    }
+
+    /// Whether any of them writes IAMF.
+    pub fn any_iamf(&self) -> bool {
+        self.0.iter().any(|encoder| encoder.is_iamf())
+    }
+
+    /// Add `encoder` or take it out, for a front end's switch; whether
+    /// anything changed. The last one stays: a run writes at least one
+    /// track. One added takes its place in the encoders' own order —
+    /// TrueHD first, IAMF last — which is the order a front end shows them
+    /// in. A list written in another order is somebody's choice of the
+    /// film's default track, the first: it is left as it is, and the new
+    /// one goes last.
+    pub fn set(&mut self, encoder: Encoder, on: bool) -> bool {
+        match (self.contains(encoder), on) {
+            (false, true) => {
+                let at = if self.0.is_sorted_by_key(|encoder| encoder.rank()) {
+                    self.0
+                        .partition_point(|there| there.rank() < encoder.rank())
+                } else {
+                    self.0.len()
+                };
+                self.0.insert(at, encoder);
+                true
+            }
+            (true, false) if self.0.len() > 1 => {
+                self.0.retain(|kept| *kept != encoder);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Put `new` where `old` stands, for a front end's choice between two
+    /// modes of one format; whether anything changed. Nothing does when
+    /// `old` is not named or `new` already is.
+    pub fn replace(&mut self, old: Encoder, new: Encoder) -> bool {
+        if self.contains(new) {
+            return false;
+        }
+        match self.0.iter_mut().find(|there| **there == old) {
+            Some(there) => {
+                *there = new;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Their codes, joined as the name of an `.mkv` that carries every
+    /// track joins them: `hz+iamf`.
+    pub fn codes(&self) -> String {
+        self.0
+            .iter()
+            .map(|encoder| encoder.code())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
+impl std::str::FromStr for Encoders {
+    type Err = String;
+
+    /// `hz`, or several apart by a comma or a plus: `hz,iamf`, `hz+iamf-bed`.
+    fn from_str(names: &str) -> std::result::Result<Self, String> {
+        let mut encoders = Vec::new();
+        for name in names.split([',', '+']) {
+            encoders.push(Encoder::named(name.trim())?);
+        }
+        Self::new(encoders)
+    }
+}
+
+impl Serialize for Encoders {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        // One encoder as it was always written, so a file with one is the
+        // file an earlier version reads.
+        match self.0.as_slice() {
+            [one] => one.serialize(serializer),
+            several => several.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Encoders {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Shape;
+        impl<'de> serde::de::Visitor<'de> for Shape {
+            type Value = Encoders;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an encoder (hz, dee, iamf, iamf-bed) or a list of them")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                names: &str,
+            ) -> std::result::Result<Encoders, E> {
+                names.parse().map_err(E::custom)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut list: A,
+            ) -> std::result::Result<Encoders, A::Error> {
+                let mut encoders = Vec::new();
+                while let Some(encoder) = list.next_element::<Encoder>()? {
+                    encoders.push(encoder);
+                }
+                Encoders::new(encoders).map_err(serde::de::Error::custom)
+            }
+        }
+        deserializer.deserialize_any(Shape)
     }
 }
 
@@ -813,7 +1030,7 @@ mod tests {
     fn unknown_keys_survive_a_round_trip() {
         let text = "encoder: dee\nfuture_key: 42\nmodels:\n  vo: ulin\n";
         let config: Config = serde_yaml_ng::from_str(text).unwrap();
-        assert_eq!(config.encoder, Encoder::Dee);
+        assert_eq!(config.encoders.first(), Encoder::Dee);
         assert_eq!(config.models.vo, "ulin");
         assert_eq!(config.models.vf, "kf2b");
         assert_eq!(config.hz_opts, DEFAULT_HZ_OPTS);
@@ -855,22 +1072,22 @@ mod tests {
         let config: Config =
             serde_yaml_ng::from_str("encoder: iamf\niamf_opts: --codec opus --bitrate 48\n")
                 .unwrap();
-        assert_eq!(config.encoder, Encoder::Iamf);
-        assert_eq!(config.encoder.code(), "iamf");
+        assert_eq!(config.encoders.first(), Encoder::Iamf);
+        assert_eq!(config.encoders.first().code(), "iamf");
         assert_eq!(config.iamf_opts, "--codec opus --bitrate 48");
         assert_eq!(config.hz_opts, DEFAULT_HZ_OPTS);
         let back = serde_yaml_ng::to_string(&config).unwrap();
         assert!(back.contains("encoder: iamf"), "{back}");
-        assert!(config.encoder.is_iamf());
+        assert!(config.encoders.first().is_iamf());
     }
 
     #[test]
     fn iamf_with_the_voices_on_the_bed_is_an_encoder_of_its_own() {
         let config: Config =
             serde_yaml_ng::from_str("encoder: iamf-bed\niamf_opts: --codec opus\n").unwrap();
-        assert_eq!(config.encoder, Encoder::IamfBed);
-        assert_eq!(config.encoder.code(), "iamf-bed");
-        assert!(config.encoder.is_iamf());
+        assert_eq!(config.encoders.first(), Encoder::IamfBed);
+        assert_eq!(config.encoders.first().code(), "iamf-bed");
+        assert!(config.encoders.first().is_iamf());
         assert_eq!(config.iamf_opts, "--codec opus");
         let back = serde_yaml_ng::to_string(&config).unwrap();
         assert!(back.contains("encoder: iamf-bed"), "{back}");
@@ -879,7 +1096,83 @@ mod tests {
         assert!(!Encoder::Hz.is_iamf() && !Encoder::Dee.is_iamf());
         // The French spelling it had before still reads.
         let old: Config = serde_yaml_ng::from_str("encoder: iamf-lit\n").unwrap();
-        assert_eq!(old.encoder, Encoder::IamfBed);
+        assert_eq!(old.encoders.first(), Encoder::IamfBed);
+    }
+
+    #[test]
+    fn a_run_can_name_several_encoders() {
+        // A list, in the order of the tracks; one is still written as its
+        // name alone, the file an earlier version reads.
+        let config: Config = serde_yaml_ng::from_str("encoder: [hz, iamf]\n").unwrap();
+        assert_eq!(config.encoders.as_slice(), [Encoder::Hz, Encoder::Iamf]);
+        assert!(config.encoders.any_iamf());
+        assert_eq!(config.encoders.codes(), "hz+iamf");
+        let back = serde_yaml_ng::to_string(&config).unwrap();
+        assert!(back.contains("encoder:\n- hz\n- iamf\n"), "{back}");
+        assert_eq!(serde_yaml_ng::from_str::<Config>(&back).unwrap(), config);
+        let one = serde_yaml_ng::to_string(&Config::default()).unwrap();
+        assert!(one.contains("encoder: hz\n"), "{one}");
+        // Their names in one string, as `--encoder` takes them, an old
+        // spelling among them; and the key in the plural.
+        for text in ["encoder: iamf-lit, dee\n", "encoders: iamf-bed+dee\n"] {
+            let config: Config = serde_yaml_ng::from_str(text).unwrap();
+            assert_eq!(
+                config.encoders.as_slice(),
+                [Encoder::IamfBed, Encoder::Dee],
+                "{text}"
+            );
+        }
+        // None, one twice, or a name that is no encoder's: refused, by name.
+        let refused = |text: &str| {
+            serde_yaml_ng::from_str::<Config>(text)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused("encoder: []\n").contains("no encoder is named"));
+        assert!(refused("encoder: [iamf, hz, iamf]\n").contains("iamf is named twice"));
+        assert!(refused("encoder: hz,hz\n").contains("hz is named twice"));
+        let unknown = refused("encoder: [hz, flac]\n");
+        assert!(
+            unknown.contains("flac") && unknown.contains("iamf-bed"),
+            "{unknown}"
+        );
+        let unknown = refused("encoder: hz,flac\n");
+        assert!(
+            unknown.contains("flac") && unknown.contains("iamf-bed"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn a_front_end_leaves_an_order_written_by_hand() {
+        // IAMF first: the film's default track, by somebody's choice.
+        let mut encoders: Encoders = "iamf,hz".parse().unwrap();
+        assert!(encoders.set(Encoder::Dee, true));
+        assert_eq!(encoders.codes(), "iamf+hz+dee");
+        assert!(encoders.replace(Encoder::Iamf, Encoder::IamfBed));
+        assert_eq!(encoders.codes(), "iamf-bed+hz+dee");
+        assert!(encoders.set(Encoder::Hz, false));
+        assert_eq!(encoders.codes(), "iamf-bed+dee");
+        // Nothing to put in the place of one that is not there, and no
+        // encoder twice.
+        assert!(!encoders.replace(Encoder::Iamf, Encoder::Hz));
+        assert!(!encoders.replace(Encoder::Dee, Encoder::IamfBed));
+        assert_eq!(encoders.codes(), "iamf-bed+dee");
+    }
+
+    #[test]
+    fn a_front_end_switches_encoders_on_and_off_but_never_all_off() {
+        let mut encoders = Encoders::one(Encoder::Iamf);
+        // Added in the encoders' own order, whichever was there first.
+        assert!(encoders.set(Encoder::Hz, true));
+        assert_eq!(encoders.as_slice(), [Encoder::Hz, Encoder::Iamf]);
+        assert!(!encoders.set(Encoder::Hz, true));
+        assert!(encoders.set(Encoder::Iamf, false));
+        assert_eq!(encoders, Encoders::one(Encoder::Hz));
+        // The last one stays.
+        assert!(!encoders.set(Encoder::Hz, false));
+        assert_eq!(encoders.first(), Encoder::Hz);
+        assert_eq!(encoders.len(), 1);
     }
 
     #[test]

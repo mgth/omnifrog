@@ -3,7 +3,7 @@
 use crate::app::{App, Tab};
 use crate::run::clock;
 use egui::{Color32, RichText, Ui};
-use omnifrog_core::config::{Encoder, IAMF_BITS, IamfCodec};
+use omnifrog_core::config::{Encoder, Encoders, IAMF_BITS, IamfCodec};
 use std::time::Duration;
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
@@ -18,10 +18,18 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let (what, then) = if app.can_start() {
+            (
+                "⚠ An encoder is not ready:",
+                " Only a run that has a stream to make with it is refused.",
+            )
+        } else {
+            ("⚠ Not ready to run:", "")
+        };
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(Color32::from_rgb(220, 170, 60), "⚠ Not ready to run:");
-                ui.label(format!("missing {missing}."));
+                ui.colored_label(Color32::from_rgb(220, 170, 60), what);
+                ui.label(format!("missing {missing}.{then}"));
                 if ui.button("Open Setup").clicked() {
                     app.tab = Tab::Setup;
                 }
@@ -159,9 +167,21 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.label("Write");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut form.mkv, false, ".mka — the new track alone");
+                // A run with several formats writes a track for each.
+                let (mka, mkv) = if config.encoders.len() > 1 {
+                    (
+                        ".mka — each new track alone",
+                        ".mkv — the whole film with them",
+                    )
+                } else {
+                    (
+                        ".mka — the new track alone",
+                        ".mkv — the whole film with it",
+                    )
+                };
+                ui.radio_value(&mut form.mkv, false, mka);
                 ui.add_enabled_ui(!form.trial, |ui| {
-                    ui.radio_value(&mut form.mkv, true, ".mkv — the whole film with it")
+                    ui.radio_value(&mut form.mkv, true, mkv)
                         .on_disabled_hover_text("a trial writes an .mka to listen to");
                 });
             });
@@ -206,48 +226,64 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
 
             ui.label("Format");
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let before = config.encoder;
-                    ui.radio_value(&mut config.encoder, Encoder::Hz, "TrueHD · harlettizer")
-                        .on_hover_text(
-                            "TrueHD Atmos that keeps the original's elements and pans the \
-                             new voices onto them",
-                        );
-                    ui.radio_value(&mut config.encoder, Encoder::Dee, "TrueHD · Dee")
-                        .on_hover_text(
-                            "TrueHD Atmos by Dee, an encoder you supply, which re-clusters \
-                             the whole scene",
-                        );
-                    // One choice for IAMF, which starts as the overlay;
-                    // what becomes of the voices is chosen under it.
-                    let iamf = ui.radio(config.encoder.is_iamf(), "IAMF").on_hover_text(
-                        "the open format browsers and televisions decode, by harlettizer: \
-                             the master's elements as IAMF objects, no TrueHD anywhere",
+                // A switch each, not a choice of one: the run writes a track
+                // for every format that is on, all from the one separation.
+                ui.horizontal_wrapped(|ui| {
+                    let encoders = &mut config.encoders;
+                    save |= format_switch(
+                        ui,
+                        encoders,
+                        &[Encoder::Hz],
+                        "TrueHD · harlettizer",
+                        "TrueHD Atmos that keeps the original's elements and pans the new \
+                         voices onto them",
                     );
-                    if iamf.clicked() && !config.encoder.is_iamf() {
-                        config.encoder = Encoder::Iamf;
-                    }
-                    save |= config.encoder != before;
+                    save |= format_switch(
+                        ui,
+                        encoders,
+                        &[Encoder::Dee],
+                        "TrueHD · Dee",
+                        "TrueHD Atmos by Dee, an encoder you supply, which re-clusters the \
+                         whole scene",
+                    );
+                    // One switch for IAMF, which starts as the overlay;
+                    // what becomes of the voices is chosen under it.
+                    save |= format_switch(
+                        ui,
+                        encoders,
+                        &[Encoder::Iamf, Encoder::IamfBed],
+                        "IAMF",
+                        "the open format browsers and televisions decode, by harlettizer: the \
+                         master's elements as IAMF objects, no TrueHD anywhere",
+                    );
                 });
-                if config.encoder.is_iamf() {
+                if config.encoders.len() > 1 {
+                    ui.weak(
+                        "one run, a track for each format: the film is separated once and \
+                         encoded as each",
+                    );
+                }
+                if config.encoders.any_iamf() {
                     ui.horizontal(|ui| {
-                        let before = config.encoder;
+                        let before = IamfModes::of(&config.encoders);
+                        let mut modes = before;
                         ui.label("Voices");
-                        ui.radio_value(
-                            &mut config.encoder,
-                            Encoder::Iamf,
-                            "panned onto the objects",
-                        )
-                        .on_hover_text(
-                            "the same objects as the TrueHD overlay, the voices projected \
+                        ui.radio_value(&mut modes, IamfModes::Objects, "panned onto the objects")
+                            .on_hover_text(
+                                "the same objects as the TrueHD overlay, the voices projected \
                                  onto them the same way, under the same guards",
-                        );
-                        ui.radio_value(&mut config.encoder, Encoder::IamfBed, "on the bed")
+                            );
+                        ui.radio_value(&mut modes, IamfModes::Bed, "on the bed")
                             .on_hover_text(
                                 "the voices put on the fixed bed, the original's other objects \
                                  left independent; written beside the other, as …-iamf-bed.mka",
                             );
-                        save |= config.encoder != before;
+                        ui.radio_value(&mut modes, IamfModes::Both, "both")
+                            .on_hover_text("a track of each, from the same run");
+                        if modes != before {
+                            modes.choose(&mut config.encoders);
+                            save = true;
+                        }
                     });
                     ui.horizontal(|ui| {
                         let before = config.iamf_codec;
@@ -380,7 +416,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(12.0);
     let why_not = if app.busy() {
         Some("a task is running")
-    } else if !app.ready() {
+    } else if !app.can_start() {
         Some("the setup is not complete")
     } else if app.original.is_none() || app.dub.is_none() {
         Some("choose the original and the dub")
@@ -396,6 +432,86 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     } else if start.clicked() {
         app.dub();
     }
+}
+
+/// Which of IAMF's two modes a run writes, as the Film tab's choice shows
+/// them: one, the other, or a track of each — which a configuration may
+/// name too, and the choice must not hide.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum IamfModes {
+    Objects,
+    Bed,
+    Both,
+}
+
+impl IamfModes {
+    /// What `encoders` names; the overlay when it names no IAMF, which is
+    /// what its switch turns on.
+    fn of(encoders: &Encoders) -> Self {
+        match (
+            encoders.contains(Encoder::Iamf),
+            encoders.contains(Encoder::IamfBed),
+        ) {
+            (true, true) => Self::Both,
+            (false, true) => Self::Bed,
+            _ => Self::Objects,
+        }
+    }
+
+    /// Make `encoders` name these modes, each staying where it stood among
+    /// the others: one takes the other's place, a second goes in beside
+    /// the first, and the one given up goes out.
+    fn choose(self, encoders: &mut Encoders) {
+        match self {
+            Self::Both => {
+                encoders.set(Encoder::Iamf, true);
+                encoders.set(Encoder::IamfBed, true);
+            }
+            Self::Objects | Self::Bed => {
+                let (kept, dropped) = if self == Self::Objects {
+                    (Encoder::Iamf, Encoder::IamfBed)
+                } else {
+                    (Encoder::IamfBed, Encoder::Iamf)
+                };
+                if !encoders.replace(dropped, kept) {
+                    encoders.set(dropped, false);
+                }
+            }
+        }
+    }
+}
+
+/// A format's switch: on, the run writes a track of it. `modes` are the
+/// encoders that write it — the first is the one switched on, all of them
+/// go when it is switched off. The only format on cannot be switched off,
+/// since a run writes at least one track; whether the choice changed.
+fn format_switch(
+    ui: &mut Ui,
+    encoders: &mut Encoders,
+    modes: &[Encoder],
+    label: &str,
+    about: &str,
+) -> bool {
+    let mut on = modes.iter().any(|mode| encoders.contains(*mode));
+    let only = on && encoders.iter().all(|encoder| modes.contains(&encoder));
+    let switch = ui
+        .add_enabled(!only, egui::Checkbox::new(&mut on, label))
+        .on_hover_text(about)
+        .on_disabled_hover_text(format!(
+            "{about} — the only format chosen, and a run writes at least one track"
+        ));
+    if !switch.changed() {
+        return false;
+    }
+    if on {
+        return encoders.set(modes[0], true);
+    }
+    // Every one of them, not up to the first that was on.
+    let mut changed = false;
+    for mode in modes {
+        changed |= encoders.set(*mode, false);
+    }
+    changed
 }
 
 /// What the FLAC depth menu says for a choice.
@@ -427,4 +543,94 @@ fn parse_time(text: &str) -> Option<f64> {
         seconds = seconds * 60.0 + value;
     }
     Some(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    /// Click the switch of the format `modes` write, drawn alone, and say
+    /// whether the click changed the choice.
+    fn click(encoders: &mut Encoders, modes: &[Encoder]) -> bool {
+        let ctx = egui::Context::default();
+        let mut at = Pos2::ZERO;
+        let mut changed = false;
+        let button = |at, pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Laid out, pointed at, pressed, released, and once more for a
+        // click that is told a frame late.
+        for step in 0..5 {
+            let events = match step {
+                1 => vec![Event::PointerMoved(at)],
+                2 => vec![button(at, true)],
+                3 => vec![button(at, false)],
+                _ => Vec::new(),
+            };
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                // Inside the box of the switch, at its left end.
+                at = ui.cursor().min + egui::vec2(8.0, 8.0);
+                changed |= format_switch(ui, encoders, modes, "IAMF", "about");
+            });
+            // No renderer takes the font atlas here.
+            output.textures_delta.clear();
+        }
+        changed
+    }
+
+    #[test]
+    fn a_format_is_switched_on_beside_the_one_already_chosen() {
+        let iamf = [Encoder::Iamf, Encoder::IamfBed];
+        let mut encoders = Encoders::one(Encoder::Hz);
+        assert!(click(&mut encoders, &iamf));
+        // IAMF starts as the overlay, after the TrueHD track.
+        assert_eq!(encoders.as_slice(), [Encoder::Hz, Encoder::Iamf]);
+        // Off again, whichever of its modes were on.
+        let mut encoders: Encoders = "hz,iamf,iamf-bed".parse().unwrap();
+        assert!(click(&mut encoders, &iamf));
+        assert_eq!(encoders, Encoders::one(Encoder::Hz));
+    }
+
+    #[test]
+    fn the_choice_of_iamf_modes_shows_and_keeps_what_the_configuration_names() {
+        let chosen = |from: &str, modes: IamfModes| {
+            let mut encoders: Encoders = from.parse().unwrap();
+            modes.choose(&mut encoders);
+            assert_eq!(IamfModes::of(&encoders), modes, "{from}");
+            encoders.codes()
+        };
+        // Both named by hand are shown as both, not as the first of them.
+        let both: Encoders = "iamf,iamf-bed".parse().unwrap();
+        assert_eq!(IamfModes::of(&both), IamfModes::Both);
+        assert_eq!(chosen("hz,iamf", IamfModes::Both), "hz+iamf+iamf-bed");
+        assert_eq!(chosen("hz,iamf,iamf-bed", IamfModes::Bed), "hz+iamf-bed");
+        assert_eq!(chosen("iamf,iamf-bed", IamfModes::Objects), "iamf");
+        // One mode for the other keeps its place: IAMF first stays first,
+        // and with it the film's default track.
+        assert_eq!(chosen("iamf,hz", IamfModes::Bed), "iamf-bed+hz");
+        assert_eq!(chosen("iamf-bed", IamfModes::Objects), "iamf");
+    }
+
+    #[test]
+    fn the_only_format_chosen_cannot_be_switched_off() {
+        let mut encoders = Encoders::one(Encoder::Hz);
+        assert!(!click(&mut encoders, &[Encoder::Hz]));
+        assert_eq!(encoders, Encoders::one(Encoder::Hz));
+        // Both modes of the one format are still one format.
+        let mut encoders: Encoders = "iamf,iamf-bed".parse().unwrap();
+        assert!(!click(&mut encoders, &[Encoder::Iamf, Encoder::IamfBed]));
+        assert_eq!(encoders.len(), 2);
+        // With another beside it, it can.
+        let mut encoders: Encoders = "hz,dee".parse().unwrap();
+        assert!(click(&mut encoders, &[Encoder::Hz]));
+        assert_eq!(encoders, Encoders::one(Encoder::Dee));
+    }
 }

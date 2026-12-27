@@ -26,7 +26,8 @@ pub enum Kind {
 }
 
 pub enum Ending {
-    Done(Option<PathBuf>),
+    /// With the tracks a run wrote, none for anything else.
+    Done(Vec<PathBuf>),
     Failed(String),
     Stopped,
 }
@@ -142,8 +143,8 @@ impl Run {
             match reply {
                 Reply::File { title } => self.begin_file(title, at),
                 Reply::Progress { event } => self.heard(event, at),
-                Reply::Done { output } => {
-                    self.finish(Ending::Done(output), at);
+                Reply::Done { outputs } => {
+                    self.finish(Ending::Done(outputs), at);
                     ended = true;
                 }
                 Reply::Failed { error } => {
@@ -419,16 +420,27 @@ impl Run {
         }
 
         match &self.ending {
-            Some((Ending::Done(output), _)) => {
+            Some((Ending::Done(outputs), _)) => {
+                // The first track beside the tick, as one always was; the
+                // others of a run that wrote several, each on its line.
+                let track = |ui: &mut Ui, output: &PathBuf| {
+                    ui.label(output.display().to_string());
+                    if ui.small_button("Show in folder").clicked() {
+                        reveal(output);
+                    }
+                };
                 ui.horizontal(|ui| {
                     ui.colored_label(Color32::from_rgb(90, 190, 110), "✔ Done");
-                    if let Some(output) = output {
-                        ui.label(output.display().to_string());
-                        if ui.small_button("Show in folder").clicked() {
-                            reveal(output);
-                        }
+                    if let Some(output) = outputs.first() {
+                        track(ui, output);
                     }
                 });
+                for output in outputs.iter().skip(1) {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(Color32::from_rgb(90, 190, 110), "✔");
+                        track(ui, output);
+                    });
+                }
             }
             Some((Ending::Failed(error), _)) => {
                 ui.colored_label(Color32::from_rgb(230, 90, 80), format!("✖ {error}"));
@@ -715,7 +727,10 @@ mod tests {
         runs.push(early);
         runs[1].event(Event::bytes("gfu3", 10 << 20, Some(100 << 20)));
         let mut done = Run::new(Kind::Dub, "film");
-        done.finish(Ending::Done(Some("/x/film.mka".into())), Instant::now());
+        done.finish(
+            Ending::Done(vec!["/x/film-hz.mka".into(), "/x/film-iamf.mka".into()]),
+            Instant::now(),
+        );
         runs.push(done);
         let mut failed = Run::new(Kind::Fetch, "fetch");
         failed.finish(Ending::Failed("no network".into()), Instant::now());

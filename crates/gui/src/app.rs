@@ -381,11 +381,19 @@ impl App {
         }
     }
 
-    /// Everything a run needs is there.
+    /// Everything a run may need is there, the configured encoders
+    /// included.
     pub fn ready(&self) -> bool {
         self.checks
             .as_ref()
             .is_some_and(|checks| !checks.iter().any(|c| c.status == Status::Missing))
+    }
+
+    /// Nothing is missing that every run needs. An encoder that is missing
+    /// does not hold a run back here: one whose streams are all kept does
+    /// without, and the pipeline, which knows, refuses the others at once.
+    pub fn can_start(&self) -> bool {
+        self.checks.as_deref().is_some_and(doctor::can_start)
     }
 
     /// The models that are not all on disk, among the two selected.
@@ -447,7 +455,7 @@ impl App {
             seconds: self.form.trial.then_some(self.form.seconds),
             start: (self.form.trial && self.form.start > 0.0).then_some(self.form.start),
             mkv: self.form.mkv && !self.form.trial,
-            encoder: Some(self.config.encoder),
+            encoders: Some(self.config.encoders.clone()),
             gain_db: self.form.gain_db,
             cancel_duplicates: Some(self.form.cancel_duplicates),
             out_dir: self.form.out_dir.clone(),
@@ -751,6 +759,35 @@ mod tests {
         // Their result is in, and the checks asked for since have started.
         assert!(!app.recheck_pending);
         assert!(app.checking);
+    }
+
+    #[test]
+    fn a_missing_encoder_leaves_the_setup_unfinished_and_a_run_free_to_start() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        let missing = |name: &str, encoding| Check {
+            name: name.into(),
+            status: Status::Missing,
+            detail: String::new(),
+            encoding,
+        };
+        // Nothing is known yet.
+        assert!(!app.ready() && !app.can_start());
+        app.loaded_tx
+            .send(Loaded::Checks(vec![missing("harlettizer", true)]))
+            .unwrap();
+        app.drain();
+        assert!(!app.ready() && app.can_start());
+        // The window still opens where it is set up.
+        assert_eq!(app.tab, Tab::Setup);
+        app.checks = Some(vec![missing("harlettizer", true), missing("ffmpeg", false)]);
+        assert!(!app.ready() && !app.can_start());
+        app.checks = Some(Vec::new());
+        assert!(app.ready() && app.can_start());
     }
 
     #[test]

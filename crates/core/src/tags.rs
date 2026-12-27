@@ -14,7 +14,9 @@
 //! - `OMNIFROG_DATE` — when the track was made, in UTC;
 //! - `OMNIFROG_MODELS` — `objets: <name> [<checkpoint>] ; voix: <name> [<checkpoint>]`;
 //! - `OMNIFROG_MANIFEST` — the job's manifest as JSON, minus what is only a
-//!   resume's state and minus anything that names the machine it ran on;
+//!   resume's state and minus anything that names the machine it ran on. A
+//!   run that names several encoders tags each track with its own: the one
+//!   encoder that made it, as `encoder`, and what that encoder left;
 //! - `OMNIFROG_TOOL` — this program and its version, so a track says which
 //!   of the two tools made it.
 
@@ -26,14 +28,19 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Write the tags of the new track to `path`, in the XML `mkvmerge --tags`
-/// reads (the one `mkvextract tags` writes). mkvmerge adds the track's UID
-/// itself for the track `--tags TID:` names.
-pub fn write(manifest: &Manifest, catalogue: &Catalogue, path: &Path) -> Result<()> {
+/// Write the tags of the track `encoder` made to `path`, in the XML
+/// `mkvmerge --tags` reads (the one `mkvextract tags` writes). mkvmerge adds
+/// the track's UID itself for the track `--tags TID:` names.
+pub fn write(
+    manifest: &Manifest,
+    encoder: Encoder,
+    catalogue: &Catalogue,
+    path: &Path,
+) -> Result<()> {
     let tags = [
         ("OMNIFROG_DATE", utc_now()),
         ("OMNIFROG_MODELS", models(manifest, catalogue)),
-        ("OMNIFROG_MANIFEST", published(manifest)?),
+        ("OMNIFROG_MANIFEST", published(manifest, encoder)?),
         ("OMNIFROG_TOOL", format!("{NAME} {VERSION}")),
     ];
     let mut xml = String::from(
@@ -65,14 +72,19 @@ fn models(manifest: &Manifest, catalogue: &Catalogue) -> String {
     )
 }
 
-/// The manifest as the track carries it: what describes the track — its
-/// sources, models, parameters and measurements — and nothing that is only
-/// a resume's bookkeeping or a path on the machine that made it. The source
-/// is its file name alone; the stems' signatures, which hold its full path,
-/// are dropped with the rest of the state. Of the encoders' free options
-/// only those of the encoder that made the track are kept: the others were
-/// handed to nothing.
-fn published(manifest: &Manifest) -> Result<String> {
+/// The manifest as the track `encoder` made carries it: what describes the
+/// track — its sources, models, parameters and measurements — and nothing
+/// that is only a resume's bookkeeping or a path on the machine that made
+/// it. The source is its file name alone; the stems' signatures, which hold
+/// its full path, are dropped with the rest of the state. It is the track's
+/// own, not the run's: of the encoders the run names, the one that made
+/// this track and what it left; of their free options only this one's —
+/// the others were handed to nothing that is in the track.
+fn published(manifest: &Manifest, encoder: Encoder) -> Result<String> {
+    let mut manifest = manifest.clone();
+    manifest.encoders = encoder.into();
+    manifest.encodes.retain(|state| state.encoder == encoder);
+    let manifest = &manifest;
     let mut value = serde_json::to_value(manifest)
         .map_err(|e| Error::msg(format!("the manifest as a tag: {e}")))?;
     let Value::Object(object) = &mut value else {
@@ -81,11 +93,11 @@ fn published(manifest: &Manifest) -> Result<String> {
     for state in ["done", "durations", "out_dir", "output"] {
         object.remove(state);
     }
-    if manifest.encoder != Encoder::Hz {
+    if encoder != Encoder::Hz {
         object.remove("hz_opts");
     }
-    if !manifest.encoder.is_iamf() {
-        for key in ["iamf_opts", "iamf_codec", "iamf_bitrate"] {
+    if !encoder.is_iamf() {
+        for key in ["iamf_opts", "iamf_codec", "iamf_bitrate", "iamf_bits"] {
             object.remove(key);
         }
     } else if manifest.iamf_codec != IamfCodec::Opus {
@@ -107,6 +119,8 @@ fn published(manifest: &Manifest) -> Result<String> {
     }
     if let Some(Value::Object(encode)) = object.get_mut("encode") {
         encode.remove("stream");
+        // Said once already, as the track's options.
+        encode.remove("options");
     }
     serde_json::to_string(&value).map_err(|e| Error::msg(format!("the manifest as a tag: {e}")))
 }
@@ -179,21 +193,20 @@ mod tests {
     #[test]
     fn a_track_carries_the_options_of_its_own_encoder_only() {
         let mut manifest = crate::job::tests::manifest();
-        manifest.encoder = Encoder::Iamf;
         manifest.iamf_opts = "--codec opus".into();
-        let tag: Value = serde_json::from_str(&published(&manifest).unwrap()).unwrap();
+        let tag: Value =
+            serde_json::from_str(&published(&manifest, Encoder::Iamf).unwrap()).unwrap();
         assert_eq!(tag["encoder"], "iamf");
         assert_eq!(tag["iamf_opts"], "--codec opus");
         assert!(tag.get("hz_opts").is_none(), "{tag}");
         assert!(tag.get("done").is_none(), "{tag}");
         assert_eq!(tag["source"], "Some.Film.mkv");
-        manifest.encoder = Encoder::Hz;
-        let tag: Value = serde_json::from_str(&published(&manifest).unwrap()).unwrap();
+        let tag: Value = serde_json::from_str(&published(&manifest, Encoder::Hz).unwrap()).unwrap();
         assert_eq!(tag["hz_opts"], "--presentations");
         assert!(tag.get("iamf_opts").is_none(), "{tag}");
         // The mode is the encoder the track records, with the same options.
-        manifest.encoder = Encoder::IamfBed;
-        let tag: Value = serde_json::from_str(&published(&manifest).unwrap()).unwrap();
+        let tag: Value =
+            serde_json::from_str(&published(&manifest, Encoder::IamfBed).unwrap()).unwrap();
         assert_eq!(tag["encoder"], "iamf-bed");
         assert_eq!(tag["iamf_opts"], "--codec opus");
         assert!(tag.get("hz_opts").is_none(), "{tag}");
@@ -202,19 +215,60 @@ mod tests {
     #[test]
     fn a_track_carries_its_iamf_codec_and_an_opus_bitrate_only() {
         let mut manifest = crate::job::tests::manifest();
-        manifest.encoder = Encoder::Iamf;
-        let tag: Value = serde_json::from_str(&published(&manifest).unwrap()).unwrap();
+        let tag: Value =
+            serde_json::from_str(&published(&manifest, Encoder::Iamf).unwrap()).unwrap();
         assert_eq!(tag["iamf_codec"], "flac");
         assert!(tag.get("iamf_bitrate").is_none(), "{tag}");
         manifest.iamf_codec = IamfCodec::Opus;
         manifest.iamf_bitrate = 48;
-        let tag: Value = serde_json::from_str(&published(&manifest).unwrap()).unwrap();
+        let tag: Value =
+            serde_json::from_str(&published(&manifest, Encoder::Iamf).unwrap()).unwrap();
         assert_eq!(tag["iamf_codec"], "opus");
         assert_eq!(tag["iamf_bitrate"], 48);
-        manifest.encoder = Encoder::Hz;
-        let tag: Value = serde_json::from_str(&published(&manifest).unwrap()).unwrap();
+        let tag: Value = serde_json::from_str(&published(&manifest, Encoder::Hz).unwrap()).unwrap();
         assert!(tag.get("iamf_codec").is_none(), "{tag}");
         assert!(tag.get("iamf_bitrate").is_none(), "{tag}");
+    }
+
+    #[test]
+    fn each_track_of_a_run_with_several_encoders_carries_its_own() {
+        let mut manifest = crate::job::tests::manifest();
+        manifest.encoders = "hz,iamf".parse().unwrap();
+        manifest.iamf_opts = "--overlay-cost 0".into();
+        manifest.iamf_bits = Some(16);
+        let encoded = |encoder: Encoder, stream: &str, depth| crate::job::EncodeState {
+            encoder,
+            stream: stream.into(),
+            summary: format!("by {}", encoder.code()),
+            depth,
+            options: Some(manifest.encoder_options(encoder)),
+        };
+        manifest.encodes = vec![
+            encoded(Encoder::Hz, "3.master/vf.thd", Some(24)),
+            encoded(Encoder::Iamf, "3.master/vf.mka", None),
+        ];
+        let tag = |encoder| -> Value {
+            serde_json::from_str(&published(&manifest, encoder).unwrap()).unwrap()
+        };
+        // The shape a run with that one encoder gives: a reader of the tag
+        // is told of one encoder, the track's.
+        let hz = tag(Encoder::Hz);
+        assert_eq!(hz["encoder"], "hz");
+        assert_eq!(hz["encode"]["encoder"], "hz");
+        assert_eq!(hz["encode"]["summary"], "by hz");
+        assert_eq!(hz["encode"]["depth"], 24);
+        assert!(hz["encode"].get("stream").is_none(), "{hz}");
+        // What the encoder was handed is said once, as the track's options.
+        assert!(hz["encode"].get("options").is_none(), "{hz}");
+        // A depth asked of IAMF is nothing of a TrueHD track's.
+        assert!(hz.get("iamf_bits").is_none(), "{hz}");
+        assert_eq!(hz["hz_opts"], "--presentations");
+        assert!(hz.get("iamf_opts").is_none(), "{hz}");
+        let iamf = tag(Encoder::Iamf);
+        assert_eq!(iamf["encoder"], "iamf");
+        assert_eq!(iamf["encode"]["summary"], "by iamf");
+        assert_eq!(iamf["iamf_opts"], "--overlay-cost 0");
+        assert!(iamf.get("hz_opts").is_none(), "{iamf}");
     }
 
     #[test]

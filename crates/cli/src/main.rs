@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use omnifrog_core::config::{Config, Encoder, IamfCodec, Pairs};
+use omnifrog_core::config::{Config, Encoders, IamfCodec, Pairs};
 use omnifrog_core::doctor::{self, Status};
 use omnifrog_core::job::Step;
 use omnifrog_core::models::{self, Catalogue};
@@ -72,9 +72,9 @@ enum Command {
         /// Write a full .mkv (video + the new track + the source's tracks, subtitles and chapters) instead of an .mka
         #[arg(long)]
         mkv: bool,
-        /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-bed with the voices on the bed
-        #[arg(long, value_enum)]
-        encoder: Option<EncoderArg>,
+        /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-bed with the voices on the bed. Several, apart by commas, write a track each from one run: --encoder hz,iamf
+        #[arg(long, value_name = "hz|dee|iamf|iamf-bed[,…]", value_parser = parse_encoders)]
+        encoder: Option<Encoders>,
         /// Read only this many seconds of the film, for a trial run
         #[arg(long)]
         seconds: Option<f64>,
@@ -204,13 +204,9 @@ impl From<GpuArg> for Gpu {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum EncoderArg {
-    Hz,
-    Dee,
-    Iamf,
-    #[value(name = "iamf-bed", alias = "iamf-lit")]
-    IamfBed,
+/// `--encoder hz` or `--encoder hz,iamf`: what the run encodes with.
+fn parse_encoders(names: &str) -> std::result::Result<Encoders, String> {
+    names.parse()
 }
 
 /// A FLAC depth asked for: `None` is the original's.
@@ -253,17 +249,6 @@ impl From<IamfCodecArg> for IamfCodec {
         match c {
             IamfCodecArg::Flac => IamfCodec::Flac,
             IamfCodecArg::Opus => IamfCodec::Opus,
-        }
-    }
-}
-
-impl From<EncoderArg> for Encoder {
-    fn from(e: EncoderArg) -> Self {
-        match e {
-            EncoderArg::Hz => Encoder::Hz,
-            EncoderArg::Dee => Encoder::Dee,
-            EncoderArg::Iamf => Encoder::Iamf,
-            EncoderArg::IamfBed => Encoder::IamfBed,
         }
     }
 }
@@ -540,7 +525,7 @@ fn main() -> Result<()> {
                 seconds,
                 start,
                 mkv,
-                encoder: encoder.map(Into::into),
+                encoders: encoder,
                 gain_db,
                 hz_opts,
                 iamf_opts,
@@ -653,7 +638,13 @@ fn cmd_dub(
                 )));
             }
         },
-        |outcome| println!("{}", outcome.output.display()),
+        // All there is on standard output: the tracks, one a line, for a
+        // script to pick up.
+        |outcome| {
+            for output in &outcome.outputs {
+                println!("{}", output.display());
+            }
+        },
     )?;
     Ok(())
 }
@@ -861,11 +852,9 @@ fn cmd_config() -> Result<()> {
         "models:      vo {}  vf {}",
         config.models.vo, config.models.vf
     );
-    println!(
-        "encoder:     {} ({})",
-        config.encoder.code(),
-        config.encoder.describe()
-    );
+    for encoder in config.encoders.iter() {
+        println!("encoder:     {} ({})", encoder.code(), encoder.describe());
+    }
     println!("hz_opts:     {}", config.hz_opts);
     println!("iamf_opts:   {}", config.iamf_opts);
     println!(
@@ -926,9 +915,39 @@ mod tests {
     #[test]
     fn the_bed_encoder_accepts_both_spellings() {
         for name in ["iamf-lit", "iamf-bed"] {
-            let encoder = EncoderArg::from_str(name, false).unwrap();
-            assert_eq!(Encoder::from(encoder).code(), "iamf-bed");
+            let encoders = parse_encoders(name).unwrap();
+            assert_eq!(encoders.codes(), "iamf-bed");
         }
+    }
+
+    #[test]
+    fn a_run_is_asked_for_several_encoders_in_one_option() {
+        let cli = Cli::try_parse_from(["omnifrog", "dub", "film.mkv", "--encoder", "hz,iamf"]);
+        let Ok(Cli {
+            command: Command::Dub { encoder, .. },
+            ..
+        }) = cli
+        else {
+            panic!("not read as a dub");
+        };
+        assert_eq!(encoder.unwrap().codes(), "hz+iamf");
+        // One twice, or a name that is no encoder's, is refused by name.
+        let refused = |names: &str| {
+            Cli::try_parse_from(["omnifrog", "dub", "film.mkv", "--encoder", names])
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        assert!(
+            refused("hz,hz").contains("named twice"),
+            "{}",
+            refused("hz,hz")
+        );
+        assert!(
+            refused("hz,flac").contains("flac"),
+            "{}",
+            refused("hz,flac")
+        );
     }
 
     /// A step started early rides at the end of the step's own line, or is

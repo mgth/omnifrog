@@ -421,7 +421,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omnifrog-child-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mark = dir.join("exited-on-its-own");
-        let done = serde_json::to_string(&Reply::Done { output: None }).unwrap();
+        let done = serde_json::to_string(&Reply::Done {
+            outputs: Vec::new(),
+        })
+        .unwrap();
         let mut command = Command::new("sh");
         command.arg("-c").arg(format!(
             "printf '%s\n' '{done}'; sleep 0.3; : > '{}'",

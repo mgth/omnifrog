@@ -83,6 +83,12 @@ impl Tool {
         }
     }
 
+    /// Whether only an encoder runs it: a run with no stream of that
+    /// encoder's to make does without.
+    pub fn encodes(self) -> bool {
+        matches!(self, Tool::Harlettizer | Tool::Dee | Tool::Wine)
+    }
+
     fn configured(self, config: &Config) -> Option<&PathBuf> {
         let t = &config.tools;
         match self {
@@ -96,11 +102,21 @@ impl Tool {
         }
     }
 
+    /// Whether a failed answer to the version flag means the program does
+    /// not work. Wine's does: a launcher whose loader or installation is
+    /// broken starts, says so and fails. The others are only asked what
+    /// they are, and one that will not say may still do its work.
+    fn must_answer_its_version(self) -> bool {
+        self == Tool::Wine
+    }
+
     /// The argument that makes the program print its version, if it has one.
     fn version_flag(self) -> Option<&'static str> {
         match self {
-            Tool::Ffmpeg | Tool::Ffprobe | Tool::Wine => Some("-version"),
-            Tool::Mkvmerge | Tool::Harletty | Tool::Harlettizer => Some("--version"),
+            Tool::Ffmpeg | Tool::Ffprobe => Some("-version"),
+            // Wine takes a single dash for a program to run, and sets its
+            // prefix up to look for it.
+            Tool::Mkvmerge | Tool::Harletty | Tool::Harlettizer | Tool::Wine => Some("--version"),
             Tool::Dee => None,
         }
     }
@@ -122,6 +138,25 @@ pub fn require(config: &Config, tool: Tool) -> Result<PathBuf> {
     find(config, tool).ok_or_else(|| Error::ToolMissing {
         tool: tool.name().to_string(),
     })
+}
+
+/// Refuse a program that is there and cannot run: a library or an archive
+/// chosen by mistake, or a build for another system. Dee has no version to
+/// ask, so only its name is looked at.
+pub fn starts(path: &Path, tool: Tool) -> Result<()> {
+    let why = match not_a_program(path) {
+        Some(why) => why.to_string(),
+        None => match version(path, tool) {
+            Version::CannotStart(why) => format!("cannot start: {why}"),
+            Version::Failed(why) => format!("does not work: {why}"),
+            Version::Started(_) | Version::NotAsked => return Ok(()),
+        },
+    };
+    Err(Error::msg(format!(
+        "`{}`: {} — {why}",
+        tool.name(),
+        path.display()
+    )))
 }
 
 /// `<exe dir>/tools/<name>` or `<exe dir>/<name>`, with the platform's
@@ -186,16 +221,40 @@ pub enum Version {
     /// It started: the first line it printed, empty when it printed none or
     /// failed.
     Started(String),
-    /// It has no version flag, so it was not started.
+    /// It has no version flag, so it was not started; it is a file the
+    /// system would run.
     NotAsked,
     /// It could not be started at all, and why.
     CannotStart(String),
+    /// It started and failed at a question it has to answer, and what it
+    /// said of it.
+    Failed(String),
 }
 
-/// Start the program to ask its version.
+/// Why a program that is not started here could not be: on Unix, a file
+/// nobody may execute, as one copied or unpacked without the permission
+/// is. A Windows program is read by Wine, which asks no such thing of it.
+fn not_executable(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let runs = |m: std::fs::Metadata| m.permissions().mode() & 0o111 != 0;
+        if !needs_wine(path) && !std::fs::metadata(path).is_ok_and(runs) {
+            return Some("it is not executable (chmod +x)".to_string());
+        }
+    }
+    let _ = path;
+    None
+}
+
+/// Start the program to ask its version. One with no version to ask is
+/// not started, and is looked at instead.
 pub fn version(path: &Path, tool: Tool) -> Version {
     let Some(flag) = tool.version_flag() else {
-        return Version::NotAsked;
+        return match not_executable(path) {
+            Some(why) => Version::CannotStart(why),
+            None => Version::NotAsked,
+        };
     };
     let mut command = run::command(path);
     command.arg(flag).stdin(Stdio::null());
@@ -209,6 +268,14 @@ pub fn version(path: &Path, tool: Tool) -> Version {
                 .unwrap_or_default()
                 .to_string(),
         ),
+        Ok(out) if tool.must_answer_its_version() => {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said = said.lines().map(str::trim).find(|l| !l.is_empty());
+            Version::Failed(match said {
+                Some(said) => format!("`{flag}` failed ({}): {said}", out.status),
+                None => format!("`{flag}` failed ({})", out.status),
+            })
+        }
         Ok(_) => Version::Started(String::new()),
     }
 }
@@ -220,4 +287,76 @@ pub fn needs_wine(dee: &Path) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Dee has no version to ask, so nothing starts it before its encode:
+    /// a native one that nobody may execute is caught by looking at it. A
+    /// Windows one is Wine's to read, with or without the permission.
+    #[test]
+    fn a_dee_nobody_may_execute_cannot_start_unless_wine_reads_it() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-dee-bit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let (native, windows) = (dir.join("dee"), dir.join("dee.exe"));
+        for path in [&native, &windows] {
+            std::fs::write(path, "").unwrap();
+            mode(path, 0o644);
+        }
+        let Version::CannotStart(why) = version(&native, Tool::Dee) else {
+            panic!("a file nobody may execute passed for a program");
+        };
+        assert!(why.contains("not executable"), "{why}");
+        let refused = starts(&native, Tool::Dee).unwrap_err().to_string();
+        assert!(
+            refused.contains("`dee`") && refused.contains("not executable"),
+            "{refused}"
+        );
+        assert_eq!(version(&windows, Tool::Dee), Version::NotAsked);
+        mode(&native, 0o755);
+        assert_eq!(version(&native, Tool::Dee), Version::NotAsked);
+        starts(&native, Tool::Dee).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A launcher that starts and fails: a Wine whose loader is missing.
+    /// As Wine it does not work; under another tool's name the same answer
+    /// is only a version not told.
+    #[test]
+    fn a_wine_that_fails_at_its_version_does_not_work() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-wine-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wine = dir.join("wine");
+        std::fs::write(&wine, "#!/bin/sh\necho no loader >&2\nexit 127\n").unwrap();
+        std::fs::set_permissions(&wine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Version::Failed(why) = version(&wine, Tool::Wine) else {
+            panic!("a Wine that fails passed for one that works");
+        };
+        assert!(why.contains("127") && why.contains("no loader"), "{why}");
+        let refused = starts(&wine, Tool::Wine).unwrap_err().to_string();
+        assert!(
+            refused.contains("`wine`") && refused.contains("no loader"),
+            "{refused}"
+        );
+        assert_eq!(
+            version(&wine, Tool::Ffmpeg),
+            Version::Started(String::new())
+        );
+        starts(&wine, Tool::Ffmpeg).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wine_is_asked_its_version_with_two_dashes() {
+        // One dash names a program for Wine to run, in a prefix it sets up.
+        assert_eq!(Tool::Wine.version_flag(), Some("--version"));
+    }
 }
