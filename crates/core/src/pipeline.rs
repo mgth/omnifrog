@@ -264,9 +264,10 @@ fn run_logged(
     // A harlettizer that cannot write IAMF into an .mka, or not in a mode
     // asked for, is known now, not
     // after the hours of separation before the encode — and before the
-    // manifest is touched, so a refused run leaves the job as it was.
+    // manifest is touched, so a refused run leaves the job as it was. An
+    // IAMF stream that is kept asks nothing of it.
     if from.is_some_and(|from| from <= Step::Encode) {
-        for encoder in job.manifest.encoders.iter().filter(|e| e.is_iamf()) {
+        for encoder in to_encode(&job).into_iter().filter(|e| e.is_iamf()) {
             encode::require_iamf(config, encoder)?;
         }
     }
@@ -636,6 +637,23 @@ fn reusable(job: &Job, state: &EncodeState) -> bool {
         && (stream == encode::stream(job, state.encoder)
             || Some(stream) == encode::former_stream(job, state.encoder))
         && on_disk(job, state)
+}
+
+/// The encoders of the run the encode step has to run, in the run's order:
+/// those with no stream to keep. It only looks, so it can be asked before
+/// the run starts.
+fn to_encode(job: &Job) -> Vec<Encoder> {
+    let kept = |encoder| {
+        job.manifest
+            .encodes
+            .iter()
+            .any(|state| state.encoder == encoder && reusable(job, state))
+    };
+    job.manifest
+        .encoders
+        .iter()
+        .filter(|encoder| !kept(*encoder))
+        .collect()
 }
 
 /// Move the stream of `state` to where this version writes its encoder's,
@@ -1933,6 +1951,54 @@ exit 1"#,
         fakes.config.tools.harlettizer = whole;
         let (said, _) = fakes.run(&[film]);
         assert_eq!(said, ["film", "alone"]);
+    }
+
+    /// The stand-in harlettizer has no `iamf`. It is not needed to add a
+    /// TrueHD track to an IAMF stream that is there, nor to put finished
+    /// tracks in another order; it is to encode the IAMF, and the run that
+    /// is refused for it leaves the job as it was.
+    #[cfg(unix)]
+    #[test]
+    fn iamf_is_asked_of_harlettizer_only_when_it_is_to_be_encoded() {
+        let fakes = Fakes::new("iamf-kept");
+        let naming = |name: &str, encoders: &str| Options {
+            encoders: Some(encoders.parse().unwrap()),
+            ..fakes.film(name)
+        };
+        // Beside it, a film of its own that shares the encoder.
+        let last = fakes.film("last.mkv");
+        fakes.separated(&last);
+        let film = naming("film.mkv", "iamf,hz");
+        let mut job = fakes.separated(&film);
+        job.manifest.encoders = Encoder::Iamf.into();
+        record(&mut job, Encoder::Iamf);
+        let (said, result) = fakes.run(&[film, last.clone()]);
+        result.unwrap();
+        assert_eq!(
+            said,
+            [
+                "film", "open", "encode", "remux", "remux", "film", "encode", "closed", "remux"
+            ]
+        );
+        let (said, result) = fakes.run(&[naming("film.mkv", "hz,iamf")]);
+        result.unwrap();
+        assert_eq!(said, ["film", "remux", "remux"]);
+
+        fs::remove_file(encode::stream(&job, Encoder::Iamf)).unwrap();
+        let before = fs::read_to_string(job.manifest_path()).unwrap();
+        for again in [
+            naming("film.mkv", "hz,iamf"),
+            // Every stream is, when the master set is made again.
+            Options {
+                gain_db: 1.0,
+                ..naming("film.mkv", "hz,iamf")
+            },
+        ] {
+            let (_, result) = fakes.run(&[again]);
+            let why = result.unwrap_err().to_string();
+            assert!(why.contains("no `iamf` command"), "{why}");
+            assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
+        }
     }
 
     /// The interleaved audio of the master set before cannot be deleted: the
