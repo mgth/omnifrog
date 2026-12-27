@@ -619,18 +619,33 @@ fn run_logged(
     Ok(outcome)
 }
 
+/// Whether the stream of `state` is on disk. An empty file is not one.
+fn on_disk(job: &Job, state: &EncodeState) -> bool {
+    std::fs::metadata(job.dir.join(&state.stream)).is_ok_and(|m| m.len() > 0)
+}
+
+/// Whether the encode step keeps the stream of `state` rather than make it
+/// again. [`Manifest::carry_over`] decided whether the record is to be
+/// trusted; what is left is that the run names its encoder, and that it is
+/// on disk where this version writes that encoder's stream, a file no other
+/// encoder of the run writes over.
+fn reusable(job: &Job, state: &EncodeState) -> bool {
+    job.manifest.encoders.contains(state.encoder)
+        && job.dir.join(&state.stream) == encode::stream(job, state.encoder)
+        && on_disk(job, state)
+}
+
 /// The encode step: a stream from each encoder the run names, one after
 /// the other, all from the same re-voiced master set.
 ///
 /// A stream [`Manifest::carry_over`] kept — its encoder still named, handed
 /// the options it was made with — and still on disk is not made again:
 /// asking a kept job for IAMF beside its TrueHD encodes the IAMF alone.
-/// It has to be where this version writes that encoder's stream, a file no
-/// other encoder of the run writes over: a version that knew one encoder a
-/// run put Dee's stream where harlettizer's goes. Each one is recorded as
-/// soon as it is written, not when the step ends, so a run that fails at
-/// the second encoder, or is stopped during it, has the first to pick up
-/// from.
+/// [`reusable`] says which. Each one is recorded as soon as it is written,
+/// not when the step ends, so a run that fails at the second encoder, or is
+/// stopped during it, has the first to pick up from. And while an encoder
+/// writes, no record on disk points at its stream: a record stands for a
+/// whole stream only.
 fn encode_each(
     job: &mut Job,
     mut encode: impl FnMut(&Job, Encoder, Progress) -> Result<encode::Encoded>,
@@ -638,19 +653,16 @@ fn encode_each(
 ) -> Result<()> {
     let encoders = job.manifest.encoders.clone();
     let dir = job.dir.clone();
-    let own: Vec<PathBuf> = encoders
-        .iter()
-        .map(|encoder| encode::stream(job, encoder))
-        .collect();
-    let kept = |state: &EncodeState| {
-        let stream = dir.join(&state.stream);
-        encoders
-            .iter()
-            .position(|encoder| encoder == state.encoder)
-            .is_some_and(|n| own[n] == stream)
-            && std::fs::metadata(&stream).is_ok_and(|m| m.len() > 0)
-    };
-    job.manifest.encodes.retain(kept);
+    let (kept, dropped): (Vec<EncodeState>, Vec<EncodeState>) =
+        std::mem::take(&mut job.manifest.encodes)
+            .into_iter()
+            .partition(|state| reusable(job, state));
+    job.manifest.encodes = kept;
+    // On disk before an encoder writes where a record pointed: what it
+    // leaves when it fails halfway would pass for the stream recorded.
+    if !dropped.is_empty() {
+        job.save()?;
+    }
     for (n, encoder) in encoders.iter().enumerate() {
         if let Some(kept) = job.manifest.encodes.iter().find(|s| s.encoder == encoder) {
             progress(Event::message(format!(
@@ -897,7 +909,7 @@ fn gone(job: &Job, progress: Progress) -> Option<Step> {
         .manifest
         .encodes
         .iter()
-        .any(|state| !std::fs::metadata(job.dir.join(&state.stream)).is_ok_and(|m| m.len() > 0))
+        .any(|state| !on_disk(job, state))
     {
         return complain(Step::Encode, "an encoded stream is not there");
     }
@@ -1310,6 +1322,54 @@ mod tests {
         fs::remove_dir_all(&job.dir).unwrap();
     }
 
+    /// Encode with [`written`], checking as each encoder starts that no
+    /// record on disk points at the stream it is about to write. The
+    /// encoders asked, in order.
+    fn encode_checked(job: &mut Job) -> Vec<Encoder> {
+        let asked = std::cell::RefCell::new(Vec::new());
+        encode_each(
+            job,
+            |job, encoder, progress| {
+                asked.borrow_mut().push(encoder);
+                let own = encode::stream(job, encoder);
+                let saved = job.previous().0.unwrap();
+                for state in &saved.encodes {
+                    assert_ne!(job.dir.join(&state.stream), own, "{encoder:?}");
+                }
+                written(job, encoder, progress)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        asked.into_inner()
+    }
+
+    #[test]
+    fn no_record_points_at_a_stream_while_it_is_written() {
+        // Gone, empty, or recorded somewhere this version does not write.
+        for (name, stream, holds) in [
+            ("record-gone", "3.master/vf.thd", None),
+            ("record-empty", "3.master/vf.thd", Some("")),
+            ("record-elsewhere", "3.master/vf.mka", Some("stream")),
+        ] {
+            let mut job = job_encoding(name, "iamf,hz");
+            job.manifest.encodes = vec![EncodeState {
+                encoder: Encoder::Hz,
+                stream: stream.into(),
+                summary: String::new(),
+                depth: None,
+                options: None,
+            }];
+            if let Some(holds) = holds {
+                fs::write(job.dir.join(stream), holds).unwrap();
+            }
+            // What the run saves before its first step.
+            job.save().unwrap();
+            assert_eq!(encode_checked(&mut job), [Encoder::Iamf, Encoder::Hz]);
+            fs::remove_dir_all(&job.dir).unwrap();
+        }
+    }
+
     #[test]
     fn a_stream_another_encoder_would_write_over_is_not_kept() {
         // A job kept by a version that put Dee's stream at `vf.thd`, where
@@ -1661,6 +1721,22 @@ sleep 0.2
         }
     }
 
+    /// Give `job` a stream of `encoder`'s, as a run stopped at a later
+    /// encoder left it.
+    #[cfg(unix)]
+    fn record(job: &mut Job, encoder: Encoder) {
+        let stream = encode::stream(job, encoder);
+        fs::write(&stream, b"stream").unwrap();
+        job.manifest.encodes.push(EncodeState {
+            encoder,
+            stream: stream.strip_prefix(&job.dir).unwrap().to_path_buf(),
+            summary: String::new(),
+            depth: None,
+            options: Some(job.manifest.encoder_options(encoder)),
+        });
+        job.save().unwrap();
+    }
+
     /// The encoder holds the GPU for as long as it lives: it is gone before
     /// the next film, which has its separation to do, is even looked at.
     #[cfg(unix)]
@@ -1707,16 +1783,7 @@ sleep 0.2
         let films = [fakes.film("first.mkv"), fakes.film("second.mkv")];
         fakes.separated(&films[0]);
         let mut second = fakes.separated(&films[1]);
-        let stream = encode::stream(&second, Encoder::Hz);
-        fs::write(&stream, b"stream").unwrap();
-        second.manifest.encodes = vec![EncodeState {
-            encoder: Encoder::Hz,
-            stream: stream.strip_prefix(&second.dir).unwrap().to_path_buf(),
-            summary: String::new(),
-            depth: None,
-            options: Some(second.manifest.encoder_options(Encoder::Hz)),
-        }];
-        second.save().unwrap();
+        record(&mut second, Encoder::Hz);
         let (said, result) = fakes.run(&films);
         result.unwrap();
         assert_eq!(
@@ -1743,6 +1810,34 @@ sleep 0.2
                 "film", "open", "encode", "remux", "film", "closed", "extract"
             ]
         );
+    }
+
+    /// The recorded stream is gone, and the encoder that makes it again
+    /// fails halfway: what it left is not the stream the record was of.
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_stream_is_not_taken_for_the_one_recorded_before_it() {
+        let mut fakes = Fakes::new("partial-stream");
+        let film = fakes.film("film.mkv");
+        let mut job = fakes.separated(&film);
+        record(&mut job, Encoder::Hz);
+        fs::remove_file(encode::stream(&job, Encoder::Hz)).unwrap();
+        let whole = fakes.config.tools.harlettizer.replace(fakes.tools.script(
+            "harlettizer-failing",
+            r#"if [ "$2" = --help ]; then echo --mono-prefix; exit; fi
+while [ "$1" != --out ]; do shift; done
+echo partial > "$2"
+exit 1"#,
+        ));
+        let (said, result) = fakes.run(std::slice::from_ref(&film));
+        assert!(result.is_err());
+        assert_eq!(said, ["film"]);
+        let left = fs::read_to_string(encode::stream(&job, Encoder::Hz)).unwrap();
+        assert_eq!(left, "partial\n");
+        // The next run asks the encoder again rather than remux that.
+        fakes.config.tools.harlettizer = whole;
+        let (said, _) = fakes.run(&[film]);
+        assert_eq!(said, ["film", "alone"]);
     }
 
     /// The interleaved audio of the master set before cannot be deleted: the
