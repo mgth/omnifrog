@@ -37,8 +37,9 @@ pub enum Step {
     SeparateDub,
     /// The dub's voices levelled, placed, and written as a master set.
     Master,
-    /// TrueHD Atmos, by harlettizer or by Dee, or harlettizer's IAMF: one
-    /// stream for each encoder the run names.
+    /// TrueHD Atmos, by harlettizer or by Dee, or harlettizer's E-AC-3 with
+    /// joint object coding, DTS:X or IAMF: one stream for each encoder the
+    /// run names.
     Encode,
     /// An `.mka` for each track, or the full `.mkv` with them all, tagged.
     Remux,
@@ -287,6 +288,13 @@ pub struct Manifest {
     #[serde(rename = "encoder")]
     pub encoders: Encoders,
     pub hz_opts: String,
+    /// The options of `harlettizer ac3 --eac3 --joc`; absent from a
+    /// manifest written before `joc` was an encoder, which never ran it.
+    #[serde(default)]
+    pub joc_opts: String,
+    /// The options of `harlettizer dts`; absent in the same way.
+    #[serde(default)]
+    pub dts_opts: String,
     /// The options of `harlettizer iamf`; absent from a manifest written
     /// before IAMF could be asked for, which used none.
     #[serde(default)]
@@ -376,6 +384,8 @@ impl Manifest {
             inference: config.inference,
             encoders: config.encoders.clone(),
             hz_opts: config.hz_opts.clone(),
+            joc_opts: config.joc_opts.clone(),
+            dts_opts: config.dts_opts.clone(),
             iamf_opts: config.iamf_opts.clone(),
             iamf_codec: config.iamf_codec,
             iamf_bitrate: config.iamf_bitrate,
@@ -397,11 +407,14 @@ impl Manifest {
     }
 
     /// The options `encoder` is handed in this run: `hz_opts` for
-    /// harlettizer's TrueHD, the codec then `iamf_opts` for its IAMF in
-    /// either mode, none for Dee.
+    /// harlettizer's TrueHD, `joc_opts` for its E-AC-3, `dts_opts` for its
+    /// DTS:X, the codec then `iamf_opts` for its IAMF in either mode, none
+    /// for Dee.
     pub fn encoder_options(&self, encoder: Encoder) -> String {
         match encoder {
             Encoder::Hz => self.hz_opts.clone(),
+            Encoder::Joc => self.joc_opts.clone(),
+            Encoder::Dtsx => self.dts_opts.clone(),
             Encoder::Iamf | Encoder::IamfBed => {
                 self.iamf_codec
                     .options(self.iamf_bitrate, self.iamf_bits, &self.iamf_opts)
@@ -670,8 +683,12 @@ impl Job {
     /// What `encoder` puts in a name: its code, and for a lossy IAMF stream
     /// its bitrate, so it lands beside the lossless one of the same models
     /// rather than over it — by the codec it is really coded with, free
-    /// options included.
+    /// options included. A DTS stream whose layout the options change has
+    /// no DTS:X in it, and is `dts`: it lands beside the DTS:X one too.
     fn encoder_part(&self, encoder: Encoder) -> String {
+        if encoder == Encoder::Dtsx && !crate::encode::dts_is_x(&self.manifest.dts_opts) {
+            return "dts".into();
+        }
         let codec = if encoder.is_iamf() {
             self.manifest
                 .iamf_codec
@@ -871,6 +888,8 @@ pub(crate) mod tests {
             inference: Inference::default(),
             encoders: Encoder::Hz.into(),
             hz_opts: "--presentations".into(),
+            joc_opts: "--bitrate 768".into(),
+            dts_opts: String::new(),
             iamf_opts: String::new(),
             iamf_codec: IamfCodec::Flac,
             iamf_bitrate: DEFAULT_IAMF_BITRATE,
@@ -1271,6 +1290,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dts_layout_of_the_users_is_named_for_what_it_is() {
+        let config = Config {
+            work_dir: Some("/work".into()),
+            ..Config::default()
+        };
+        let mut m = manifest();
+        m.encoders = "hz,dtsx".parse().unwrap();
+        m.dts_opts = "--layout 5.1".into();
+        assert_eq!(
+            Job::new(&config, m.clone()).output_names(),
+            [
+                "Some.Film.Omnifrog-uhav-ubb7-hz.mka",
+                "Some.Film.Omnifrog-uhav-ubb7-dts.mka"
+            ]
+        );
+        m.mkv = true;
+        assert_eq!(
+            Job::new(&config, m).output_names(),
+            ["Some.Film.Omnifrog-uhav-ubb7-hz+dts.mkv"]
+        );
+    }
+
+    #[test]
     fn asking_for_another_format_too_keeps_the_stream_already_encoded() {
         // A finished TrueHD job, kept; the same run asked for IAMF as well.
         let mut previous = manifest();
@@ -1311,6 +1353,55 @@ pub(crate) mod tests {
         swapped.carry_over(&both);
         assert_eq!(swapped.resume_at(Some(&both)), Some(Step::Encode));
         assert_eq!(swapped.encodes.len(), 2);
+    }
+
+    #[test]
+    fn joc_and_dtsx_have_their_options_names_and_resume() {
+        let config = Config {
+            work_dir: Some("/work".into()),
+            ..Config::default()
+        };
+        let mut previous = manifest();
+        previous.encoders = "joc,dtsx".parse().unwrap();
+        assert_eq!(previous.encoder_options(Encoder::Joc), "--bitrate 768");
+        assert_eq!(previous.encoder_options(Encoder::Dtsx), "");
+        assert_eq!(
+            Job::new(&config, previous.clone()).output_names(),
+            [
+                "Some.Film.Omnifrog-uhav-ubb7-joc.mka",
+                "Some.Film.Omnifrog-uhav-ubb7-dtsx.mka"
+            ]
+        );
+        // Each one's options redo its own stream, and nothing of another's.
+        previous.encodes = vec![
+            encoded(Encoder::Joc, "3.master/vf.ec3"),
+            encoded(Encoder::Dtsx, "3.master/vf-dts.mka"),
+        ];
+        let mut current = previous.clone();
+        current.joc_opts = "--bitrate 640".into();
+        current.carry_over(&previous);
+        assert_eq!(current.resume_at(Some(&previous)), Some(Step::Encode));
+        assert_eq!(
+            current.encodes,
+            [encoded(Encoder::Dtsx, "3.master/vf-dts.mka")]
+        );
+        let mut current = previous.clone();
+        current.dts_opts = "--adpcm".into();
+        current.carry_over(&previous);
+        assert_eq!(current.resume_at(Some(&previous)), Some(Step::Encode));
+        assert_eq!(current.encodes, [encoded(Encoder::Joc, "3.master/vf.ec3")]);
+        // Options of encoders the run does not name change nothing.
+        let mut current = previous.clone();
+        current.hz_opts = String::new();
+        current.iamf_opts = "--codec opus".into();
+        assert_eq!(current.resume_at(Some(&previous)), None);
+        // A manifest written before they existed never ran them.
+        let mut value = serde_json::to_value(manifest()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("joc_opts");
+        object.remove("dts_opts");
+        let read: Manifest = serde_json::from_value(value).unwrap();
+        assert_eq!((read.joc_opts.as_str(), read.dts_opts.as_str()), ("", ""));
     }
 
     #[test]

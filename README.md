@@ -17,8 +17,8 @@ for the dub); the music and effects the dubbed voices still carry — the origin
 milliseconds late, heard as an echo — are cancelled and the voices put on the original's clock; they
 are levelled to the original's dialogue (BS.1770), placed as static objects, and the scene is encoded as TrueHD Atmos by harlettizer (the original's elements kept as
 they are, the voices panned onto them) or by Dee — or as IAMF by harlettizer, the voices panned
-onto the objects the same way or put on the bed — or as several of them in the same run, a track
-each; mkvmerge writes the `.mka` or the full `.mkv`,
+onto the objects the same way or put on the bed, or as its E-AC-3 with joint object coding or its
+DTS:X — or as several of them in the same run, a track each; mkvmerge writes the `.mka` or the full `.mkv`,
 with the models and every parameter of the job as Matroska tags of the track.
 
 ## Processing several files
@@ -79,7 +79,8 @@ would rather not type it:
   machine that is not ready opens on this tab.
 - **Film.** Choose or drop a file: its audio tracks, the original and the dub preselected as
   `dub` would take them (a scene only as the original, a channel track only as the dub); `.mka`
-  or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, IAMF
+  or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, E-AC-3 with
+  joint object coding, DTS:X, IAMF
   — the voices panned onto the objects, on the bed, or a track of each — with its options: a switch each, and the
   run writes a track for every one that is on; kept in the configuration, as `encoder` and
   `iamf_opts`), the voices' offset,
@@ -160,6 +161,42 @@ refused before the run starts, and `doctor` says which modes the configured one 
 the other too — or its options redoes the encode and the remux only; the options of an encoder not
 in use change nothing.
 
+### E-AC-3 with joint object coding, and DTS:X
+
+Two more encoders of harlettizer's write the formats a player meets most often after TrueHD. Neither
+is an overlay: each reads the re-voiced master set — the original's elements and the voices, objects
+among the others — and makes of the whole scene what its format carries. So neither asks the
+original to fit sixteen elements, and neither keeps the original's stream untouched.
+
+- **`joc`** (also spelled `eac3-joc`, `ac3-joc`) — E-AC-3 with joint object coding, the lossy Atmos
+  of streaming services: a 5.1 core any decoder plays, and beside it the scene's elements as
+  objects, fifteen at most — a master with more has them folded into fifteen by harlettizer's
+  clustering. Its options are `joc_opts` (or `--joc-opts "…"` on `dub`), `--bitrate 768` in a fresh
+  configuration: `--bitrate` up to 1024, `--dialnorm`. Written as `3.master/vf.ec3`, the track
+  named `Atmos Français (E-AC-3)`, the output `<film>.Omnifrog-<model codes>-joc.mka`. As every
+  AC-3 stream does, it plays 256 samples behind its source, 5 ms, and its objects 577 more.
+
+  ```
+  harlettizer ac3 <job>/3.master/vf.atmos --eac3 --joc --out <job>/3.master/vf.ec3 --progress [--mono-prefix <job>/3.master/wave] <joc_opts>
+  ```
+
+- **`dtsx`** (also `dts-x`, `dts`) — DTS-HD Master Audio with the DTS:X extension's standard
+  profile: the scene rendered to a fixed 7.1.4 and coded losslessly beside a 5.1 core. Channels,
+  not objects: the voices are where the master puts them, mixed into the speakers. harlettizer's
+  stream is checked through two decoders and not yet through a receiver's own. Its options are
+  `dts_opts` (or `--dts-opts "…"`), empty by default; `--layout 7.1` or `5.1` there writes DTS-HD
+  Master Audio without the extension, and the track is then named `DTS-HD MA Français` and its
+  output `…-dts.mka`. Written as `3.master/vf-dts.mka`, the track named `DTS:X Français`, the output
+  `<film>.Omnifrog-<model codes>-dtsx.mka`.
+
+  ```
+  harlettizer dts <job>/3.master/vf.atmos --out <job>/3.master/vf-dts.mka --progress [--mono-prefix <job>/3.master/wave] <dts_opts>
+  ```
+
+Each needs a harlettizer that has the command (`ac3` with `--joc`, `dts`); one that has not is
+refused before the run starts, and `doctor` says which it found. Auro-3D is not among them:
+harlettizer has no encoder for it.
+
 ### Several formats from one run
 
 `--encoder` takes a list, and so does `encoder` in the configuration: `--encoder hz,iamf`,
@@ -167,7 +204,7 @@ in use change nothing.
 then makes a stream with each encoder, one after the other, from the same master set — a TrueHD
 Atmos track and an IAMF one of the same scene, without the hours of separation a second run would
 spend again once the job's directory is gone. Any encoders go together, each named once:
-`hz,dee`, `iamf,iamf-bed`, all four.
+`hz,dee`, `hz,joc,dtsx`, `iamf,iamf-bed`, all six.
 
 - **`.mka`** — one file for each track, under the name a run with that encoder alone gives it:
   `<film>.Omnifrog-<model codes>-hz.mka` and `<film>.Omnifrog-<model codes>-iamf.mka`, each with
@@ -179,7 +216,7 @@ spend again once the job's directory is gone. Any encoders go together, each nam
 
 Each track carries the tags of its own encoder: its `OMNIFROG_MANIFEST` names that one as
 `encoder`, with its options and what it reported, exactly as a run with it alone would. The streams
-sit side by side in `3.master/` (`vf.thd`, `vf-dee.thd`, `vf.mka`,
+sit side by side in `3.master/` (`vf.thd`, `vf-dee.thd`, `vf.ec3`, `vf-dts.mka`, `vf.mka`,
 `vf-bed.mka`), and each is
 recorded as soon as it is written: a run that fails at the second encoder — an overlay refused,
 say — or is stopped during it keeps the first, and the next run encodes only what is missing. The
@@ -202,8 +239,9 @@ omnifrog config                       the effective configuration and where it i
 omnifrog probe FILE                   the audio tracks, and which two a run would take
 omnifrog bench-vram ELEMENT.wav       device memory and time of the separation under several settings
 omnifrog remotes                      whether each machine of `remotes` can take separation passes
-omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|iamf|iamf-bed[,…]] [--seconds N]
-                     [--gain-db X] [--hz-opts "…"] [--iamf-opts "…"] [--pairs LIST] [--no-cancel-duplicates]
+omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|joc|dtsx|iamf|iamf-bed[,…]] [--seconds N]
+                     [--gain-db X] [--hz-opts "…"] [--joc-opts "…"] [--dts-opts "…"] [--iamf-opts "…"]
+                     [--pairs LIST] [--no-cancel-duplicates]
                      [--out DIR] [--work DIR] [--restart] [--json]
                                          re-voice a film
 ```
@@ -214,7 +252,7 @@ description, commentary, hearing-impaired), the home dub before the Québec one,
 a better codec, a higher bit rate, and the container's order to break a tie.
 
 The track is written beside the film unless `--out DIR` says otherwise, as
-`<film>.Omnifrog-<model codes>-<hz|dee|iamf|iamf-bed>.mka`: one dotted segment after the film's name, so
+`<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`: one dotted segment after the film's name, so
 everything before the last dot is still the film. It carries, as tags of the track,
 `OMNIFROG_DATE`, `OMNIFROG_MODELS`, `OMNIFROG_MANIFEST` (the job's parameters and measurements,
 without a path from the machine that made it) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
@@ -234,7 +272,7 @@ A run is a job: one directory per film under the working directory, `<film>.omni
   dialogue of one of the dub's channels), and `voices.txt`, the report the placement was decided on;
 - `3.master/` — the re-voiced master set `vf.atmos` and its metadata (the original's, with one
   static object per voice), `voice_<id>.wav` (each voice at its level, its duplicates cancelled), the stream `vf.thd`
-  (`vf-dee.thd` from Dee, `vf.mka` for IAMF, `vf-bed.mka` with the voices on the bed), and the encoder's log with the exact command at its head;
+  (`vf-dee.thd` from Dee, `vf.ec3` for E-AC-3, `vf-dts.mka` for DTS:X, `vf.mka` for IAMF, `vf-bed.mka` with the voices on the bed), and the encoder's log with the exact command at its head;
 - `manifest.json`, and `omnifrog.log`: every line the runs reported, each timed from the run's
   start, with a line for each step's time once it ends (`2/6 dialogue out of the original took
   12:53`); a resumed run is added to the same file, and starts with what the steps before it took.
@@ -394,8 +432,10 @@ python: ~/venv/bin/python        # set by `setup`
 msst_dir: ~/msst                 # set by `setup`
 tools: { harletty: /opt/harletty, harlettizer: /opt/harlettizer, dee: C:\Dee\dee.exe, wine: /usr/bin/wine }
 models: { vo: gfu3, vf: kf2b }
-encoder: hz                      # hz | dee | iamf (voices panned onto the objects) | iamf-bed (voices on the bed); or several, a track each: [hz, iamf]
+encoder: hz                      # hz | dee | joc (E-AC-3 with joint object coding) | dtsx (DTS:X 7.1.4) | iamf (voices panned onto the objects) | iamf-bed (voices on the bed); or several, a track each: [hz, iamf]
 hz_opts: "--presentations"
+joc_opts: "--bitrate 768"        # `harlettizer ac3 --eac3 --joc`'s options
+dts_opts: ""                     # `harlettizer dts`'s options; empty = the DTS:X standard profile
 iamf_opts: ""                    # `harlettizer iamf`'s options, either mode; empty = FLAC, lossless
 pairs: { original: false, dub: false, centre_twice: false }
 cancel_duplicates: true          # the dub's voices on the original's clock, the original's M&E taken out of them
@@ -530,7 +570,7 @@ its GPU. During the extraction, a remote follows elements of the original too, a
 
 ffmpeg, ffprobe, mkvmerge, [harletty](https://github.com/harletty/harletty-bridge), and
 harlettizer (one whose `iamf` writes `.mka` and has `--overlay` / `--voices-to-bed` for `encoder:
-iamf` / `iamf-bed`) or Dee; Python 3.11/3.12 for `setup`. A GPU (CUDA or ROCm) for the separation, which is
+iamf` / `iamf-bed`, whose `ac3` has `--joc` for `joc`, and which has `dts` for `dtsx`) or Dee; Python 3.11/3.12 for `setup`. A GPU (CUDA or ROCm) for the separation, which is
 hours on a CPU.
 
 ## Linux

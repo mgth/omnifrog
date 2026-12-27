@@ -190,6 +190,8 @@ fn perform(request: &Request) -> Result<Vec<PathBuf>, String> {
                 encoders: dub.encoders.clone(),
                 gain_db: dub.gain_db,
                 hz_opts: None,
+                joc_opts: None,
+                dts_opts: None,
                 iamf_opts: None,
                 iamf_codec: None,
                 iamf_bitrate: None,

@@ -35,6 +35,11 @@ pub struct Options {
     /// Offset of the dub's voices against the original's dialogue.
     pub gain_db: f64,
     pub hz_opts: Option<String>,
+    /// Options of `harlettizer ac3 --eac3 --joc`, replacing the
+    /// configuration's.
+    pub joc_opts: Option<String>,
+    /// Options of `harlettizer dts`, replacing the configuration's.
+    pub dts_opts: Option<String>,
     /// Options of `harlettizer iamf`, replacing the configuration's.
     pub iamf_opts: Option<String>,
     /// The IAMF codec, replacing the configuration's.
@@ -205,6 +210,12 @@ fn run_logged(
     if let Some(hz_opts) = &options.hz_opts {
         manifest.hz_opts = hz_opts.clone();
     }
+    if let Some(joc_opts) = &options.joc_opts {
+        manifest.joc_opts = joc_opts.clone();
+    }
+    if let Some(dts_opts) = &options.dts_opts {
+        manifest.dts_opts = dts_opts.clone();
+    }
     if let Some(iamf_opts) = &options.iamf_opts {
         manifest.iamf_opts = iamf_opts.clone();
     }
@@ -262,12 +273,21 @@ fn run_logged(
         }
     }
     // A harlettizer that cannot write IAMF into an .mka, or not in a mode
-    // asked for, is known now, not
+    // asked for, or that has no joint object coding or no DTS, is known
+    // now, not
     // after the hours of separation before the encode — and before the
     // manifest is touched, so a refused run leaves the job as it was.
     if from.is_some_and(|from| from <= Step::Encode) {
-        for encoder in job.manifest.encoders.iter().filter(|e| e.is_iamf()) {
-            encode::require_iamf(config, encoder)?;
+        for encoder in job.manifest.encoders.iter() {
+            match encoder {
+                Encoder::Iamf | Encoder::IamfBed => {
+                    encode::require_iamf(config, encoder)?;
+                }
+                Encoder::Joc | Encoder::Dtsx => {
+                    encode::require_render(config, encoder)?;
+                }
+                Encoder::Hz | Encoder::Dee => {}
+            }
         }
     }
     job.save()?;
@@ -518,6 +538,10 @@ fn run_logged(
                             let options = job.manifest.encoder_options(encoder);
                             encode::iamf(config, job, &revoiced, encoder, &options, progress)
                         }
+                        Encoder::Joc | Encoder::Dtsx => {
+                            let options = job.manifest.encoder_options(encoder);
+                            encode::rendered(config, job, &revoiced, encoder, &options, progress)
+                        }
                         Encoder::Dee => {
                             let clusters = job
                                 .manifest
@@ -542,7 +566,7 @@ fn run_logged(
             Step::Remux => {
                 announce(step, progress);
                 let encoders = job.manifest.encoders.clone();
-                let names = remux::track_names(&encoders);
+                let names = remux::track_names(&encoders, &job.manifest.dts_opts);
                 let mut streams = Vec::new();
                 let mut tags = Vec::new();
                 for encoder in encoders.iter() {

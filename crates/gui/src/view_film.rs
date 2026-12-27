@@ -238,6 +238,24 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         "TrueHD Atmos by Dee, an encoder you supply, which re-clusters the \
                          whole scene",
                     );
+                    save |= format_switch(
+                        ui,
+                        encoders,
+                        &[Encoder::Joc],
+                        "E-AC-3 JOC",
+                        "E-AC-3 with joint object coding, the lossy Atmos a streaming service \
+                         carries, by harlettizer: a 5.1 core and the scene beside it as objects, \
+                         fifteen at most; its options are the configuration's joc_opts",
+                    );
+                    save |= format_switch(
+                        ui,
+                        encoders,
+                        &[Encoder::Dtsx],
+                        "DTS:X",
+                        "DTS-HD Master Audio with the DTS:X extension, by harlettizer: the scene \
+                         rendered to a fixed 7.1.4, lossless, beside a 5.1 core — channels, not \
+                         objects, and not yet heard through a receiver's own decoder",
+                    );
                     // One switch for IAMF, which starts as the overlay;
                     // what becomes of the voices is chosen under it.
                     save |= format_switch(

@@ -3,8 +3,9 @@
 //! Two shapes, both written by mkvmerge, which copies and never re-encodes:
 //!
 //! - an **`.mka`** of the new track alone — French, `Atmos Français`
-//!   (`IAMF Français` for IAMF, `IAMF Français (voices on the bed)` with the
-//!   voices on the bed), default, carrying its tags. Named `<film>.Omnifrog-<codes>.mka` and put
+//!   (`Atmos Français (E-AC-3)` for E-AC-3 with joint object coding, `DTS:X
+//!   Français` for DTS:X, `IAMF Français` for IAMF, `IAMF Français (voices on
+//!   the bed)` with the voices on the bed), default, carrying its tags. Named `<film>.Omnifrog-<codes>.mka` and put
 //!   beside the film, it is what a player loads beside the video;
 //! - a full **`.mkv`** — the source's video, the new track (default), the
 //!   original (`<format> Original`, in its language), the dub as it was
@@ -22,9 +23,11 @@
 //! track is shifted by the original's own start — in the `.mka` as in the
 //! `.mkv` — and plays against the picture exactly where the original does.
 //!
-//! **What goes in.** A TrueHD encoder writes a raw stream; harlettizer
-//! writes IAMF already in an `.mka` of one track (`A_IAMF`), since IAMF has
-//! no raw form a muxer reads. mkvmerge takes either the same way — the
+//! **What goes in.** A TrueHD encoder writes a raw stream, and so does
+//! harlettizer for E-AC-3; it writes IAMF already in an `.mka` of one track
+//! (`A_IAMF`), since IAMF has no raw form a muxer reads, and DTS:X in one
+//! too (`A_DTS`), whose last block says how much of the last frame is
+//! padding. mkvmerge takes either the same way — the
 //! first and only track of the file, numbered 0 — and copies an IAMF track's
 //! descriptors, codec delay and pre-roll as they are; the name, language,
 //! tags and shift given here replace what the encoder's file said.
@@ -49,6 +52,9 @@ use std::process::Command;
 pub fn track_name(encoder: Encoder) -> &'static str {
     match encoder {
         Encoder::Hz | Encoder::Dee => "Atmos Français",
+        // Atmos too, and not the TrueHD one it may sit beside.
+        Encoder::Joc => "Atmos Français (E-AC-3)",
+        Encoder::Dtsx => "DTS:X Français",
         Encoder::Iamf => "IAMF Français",
         Encoder::IamfBed => "IAMF Français (voices on the bed)",
     }
@@ -57,13 +63,16 @@ pub fn track_name(encoder: Encoder) -> &'static str {
 /// The names of a run's tracks, in its encoders' order: [`track_name`], and
 /// who encoded it when the two TrueHD encoders both did — two tracks of one
 /// film are not told apart by the same name.
-pub fn track_names(encoders: &Encoders) -> Vec<String> {
+pub fn track_names(encoders: &Encoders, dts_opts: &str) -> Vec<String> {
     let both = encoders.contains(Encoder::Hz) && encoders.contains(Encoder::Dee);
     encoders
         .iter()
         .map(|encoder| match encoder {
             Encoder::Hz if both => format!("{} (harlettizer)", track_name(encoder)),
             Encoder::Dee if both => format!("{} (Dee)", track_name(encoder)),
+            // A layout of the user's own is DTS-HD Master Audio without
+            // the extension, and the track does not claim it.
+            Encoder::Dtsx if !crate::encode::dts_is_x(dts_opts) => "DTS-HD MA Français".into(),
             encoder => track_name(encoder).to_string(),
         })
         .collect()
@@ -430,7 +439,7 @@ mod tests {
         original.start = 2.0;
         let mut dub = track("DTS", 6, None);
         dub.index = 3;
-        let names = track_names(&"hz,iamf".parse().unwrap());
+        let names = track_names(&"hz,iamf".parse().unwrap(), "");
         assert_eq!(names, ["Atmos Français", "IAMF Français"]);
         let tracks = [
             NewTrack {
@@ -481,14 +490,28 @@ mod tests {
     #[test]
     fn two_truehd_tracks_say_who_encoded_them() {
         assert_eq!(
-            track_names(&"hz,dee,iamf-bed".parse().unwrap()),
+            track_names(&"hz,dee,iamf-bed".parse().unwrap(), ""),
             [
                 "Atmos Français (harlettizer)",
                 "Atmos Français (Dee)",
                 "IAMF Français (voices on the bed)"
             ]
         );
-        assert_eq!(track_names(&Encoder::Dee.into()), ["Atmos Français"]);
+        assert_eq!(track_names(&Encoder::Dee.into(), ""), ["Atmos Français"]);
+        // Without the 7.1.4 there is no DTS:X to name.
+        assert_eq!(
+            track_names(&"hz,dtsx".parse().unwrap(), "--layout 7.1"),
+            ["Atmos Français", "DTS-HD MA Français"]
+        );
+        // The lossy Atmos never shares the TrueHD one's name.
+        assert_eq!(
+            track_names(&"hz,joc,dtsx".parse().unwrap(), ""),
+            [
+                "Atmos Français",
+                "Atmos Français (E-AC-3)",
+                "DTS:X Français"
+            ]
+        );
     }
 
     #[test]

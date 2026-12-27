@@ -28,6 +28,12 @@ pub const ENV_DATA: &str = "OMNIFROG_DATA";
 /// carries and as Dee always writes.
 pub const DEFAULT_HZ_OPTS: &str = "--presentations";
 
+/// The options a fresh configuration passes for E-AC-3 with joint object
+/// coding: 768 kb/s, the rate such streams are delivered at. harlettizer's
+/// own default is the 448 of a plain 5.1, which leaves the core little
+/// once the objects' payload has taken its share of each frame.
+pub const DEFAULT_JOC_OPTS: &str = "--bitrate 768";
+
 /// Kilobits a second for each channel of an Opus IAMF stream, harlettizer's
 /// own default: a 7.1.4 bed at about 720 kbit/s.
 pub const DEFAULT_IAMF_BITRATE: u32 = 64;
@@ -64,6 +70,16 @@ pub struct Config {
     /// Options passed verbatim to `harlettizer encode`, after the ones this
     /// program sets itself (`--overlay`, `--fold-depth`, `--progress`, `--out`).
     pub hz_opts: String,
+    /// Options passed verbatim to `harlettizer ac3 --eac3 --joc` (`encoder:
+    /// joc`), after the ones this program sets itself (`--out`,
+    /// `--progress`, `--mono-prefix`): `--bitrate`, `--dialnorm`.
+    pub joc_opts: String,
+    /// Options passed verbatim to `harlettizer dts` (`encoder: dtsx`), after
+    /// the ones this program sets itself (`--out`, `--progress`,
+    /// `--mono-prefix`). Empty is the DTS:X standard profile, 7.1.4;
+    /// `--layout 7.1` or `5.1` is DTS-HD Master Audio without it, and the
+    /// track is named for what it is.
+    pub dts_opts: String,
     /// Options passed verbatim to `harlettizer iamf` (`encoder: iamf` or
     /// `iamf-bed`), after the ones this program sets itself (`--objects`,
     /// `--overlay` or `--voices-to-bed`, `--out`, `--progress`,
@@ -110,6 +126,8 @@ impl Default for Config {
             inference: Inference::default(),
             encoders: Encoders::default(),
             hz_opts: DEFAULT_HZ_OPTS.to_string(),
+            joc_opts: DEFAULT_JOC_OPTS.to_string(),
+            dts_opts: String::new(),
             iamf_opts: String::new(),
             iamf_codec: IamfCodec::default(),
             iamf_bitrate: DEFAULT_IAMF_BITRATE,
@@ -424,6 +442,17 @@ pub enum Encoder {
     Hz,
     /// Dee, an encoder the user supplies, which re-clusters the whole scene.
     Dee,
+    /// harlettizer's E-AC-3 with joint object coding: the lossy Atmos a
+    /// streaming service or a television's own player carries. A 5.1 core
+    /// and the scene's elements beside it as objects — fifteen at most, a
+    /// master with more folded into them.
+    #[serde(alias = "eac3-joc", alias = "ac3-joc")]
+    Joc,
+    /// harlettizer's DTS-HD Master Audio with the DTS:X extension's standard
+    /// profile: the scene rendered to a fixed 7.1.4, lossless, beside a 5.1
+    /// core. Channels, not objects.
+    #[serde(alias = "dts-x", alias = "dts")]
+    Dtsx,
     /// harlettizer's IAMF, in Matroska: the open format browsers and
     /// televisions decode. The master's elements carried as IAMF v2.0
     /// objects, as they are, and the voices panned onto them exactly as the
@@ -442,6 +471,8 @@ impl Encoder {
         match self {
             Self::Hz => "hz",
             Self::Dee => "dee",
+            Self::Joc => "joc",
+            Self::Dtsx => "dtsx",
             Self::Iamf => "iamf",
             Self::IamfBed => "iamf-bed",
         }
@@ -452,6 +483,8 @@ impl Encoder {
         match self {
             Self::Hz => "TrueHD Atmos by harlettizer",
             Self::Dee => "TrueHD Atmos by Dee",
+            Self::Joc => "E-AC-3 with joint object coding (Atmos) by harlettizer",
+            Self::Dtsx => "DTS-HD Master Audio with DTS:X 7.1.4 by harlettizer",
             Self::Iamf => "IAMF by harlettizer, the voices panned onto the objects",
             Self::IamfBed => "IAMF by harlettizer, the voices on the bed",
         }
@@ -472,13 +505,16 @@ impl Encoder {
         Self::deserialize(name).map_err(|e| format!("encoder: {e}"))
     }
 
-    /// Where it stands among the encoders: TrueHD first, then IAMF.
+    /// Where it stands among the encoders: TrueHD first, then the other
+    /// disc and streaming formats, then IAMF.
     fn rank(self) -> u8 {
         match self {
             Self::Hz => 0,
             Self::Dee => 1,
-            Self::Iamf => 2,
-            Self::IamfBed => 3,
+            Self::Joc => 2,
+            Self::Dtsx => 3,
+            Self::Iamf => 4,
+            Self::IamfBed => 5,
         }
     }
 }
@@ -652,7 +688,7 @@ impl<'de> Deserialize<'de> for Encoders {
             type Value = Encoders;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an encoder (hz, dee, iamf, iamf-bed) or a list of them")
+                f.write_str("an encoder (hz, dee, joc, dtsx, iamf, iamf-bed) or a list of them")
             }
 
             fn visit_str<E: serde::de::Error>(
@@ -1147,17 +1183,42 @@ mod tests {
     fn a_front_end_leaves_an_order_written_by_hand() {
         // IAMF first: the film's default track, by somebody's choice.
         let mut encoders: Encoders = "iamf,hz".parse().unwrap();
-        assert!(encoders.set(Encoder::Dee, true));
-        assert_eq!(encoders.codes(), "iamf+hz+dee");
+        assert!(encoders.set(Encoder::Joc, true));
+        assert_eq!(encoders.codes(), "iamf+hz+joc");
         assert!(encoders.replace(Encoder::Iamf, Encoder::IamfBed));
-        assert_eq!(encoders.codes(), "iamf-bed+hz+dee");
+        assert_eq!(encoders.codes(), "iamf-bed+hz+joc");
         assert!(encoders.set(Encoder::Hz, false));
-        assert_eq!(encoders.codes(), "iamf-bed+dee");
+        assert_eq!(encoders.codes(), "iamf-bed+joc");
         // Nothing to put in the place of one that is not there, and no
         // encoder twice.
-        assert!(!encoders.replace(Encoder::Iamf, Encoder::Hz));
-        assert!(!encoders.replace(Encoder::Dee, Encoder::IamfBed));
-        assert_eq!(encoders.codes(), "iamf-bed+dee");
+        assert!(!encoders.replace(Encoder::Iamf, Encoder::Dee));
+        assert!(!encoders.replace(Encoder::Joc, Encoder::IamfBed));
+        assert_eq!(encoders.codes(), "iamf-bed+joc");
+    }
+
+    #[test]
+    fn joc_and_dtsx_are_encoders_with_options_of_their_own() {
+        let config: Config =
+            serde_yaml_ng::from_str("encoder: [joc, dtsx]\njoc_opts: --bitrate 640\n").unwrap();
+        assert_eq!(config.encoders.as_slice(), [Encoder::Joc, Encoder::Dtsx]);
+        assert_eq!(config.encoders.codes(), "joc+dtsx");
+        assert!(!config.encoders.any_iamf());
+        assert_eq!(config.joc_opts, "--bitrate 640");
+        assert_eq!(config.dts_opts, "");
+        let back = serde_yaml_ng::to_string(&config).unwrap();
+        assert_eq!(serde_yaml_ng::from_str::<Config>(&back).unwrap(), config);
+        // A fresh configuration codes the objects at the delivered rate.
+        assert_eq!(Config::default().joc_opts, "--bitrate 768");
+        // The longer spellings read too.
+        let spelled: Encoders = "eac3-joc,dts-x".parse().unwrap();
+        assert_eq!(spelled, config.encoders);
+        assert_eq!(Encoder::named("ac3-joc"), Ok(Encoder::Joc));
+        assert_eq!(Encoder::named("dts"), Ok(Encoder::Dtsx));
+        // Switched on from a front end, they stand between TrueHD and IAMF.
+        let mut encoders: Encoders = "hz,iamf".parse().unwrap();
+        encoders.set(Encoder::Dtsx, true);
+        encoders.set(Encoder::Joc, true);
+        assert_eq!(encoders.codes(), "hz+joc+dtsx+iamf");
     }
 
     #[test]

@@ -119,6 +119,9 @@ pub fn run(config: &Config) -> Vec<Check> {
             && let Some(harlettizer) = tools::find(config, tool)
         {
             checks.push(iamf(config, &harlettizer));
+            for encoder in [Encoder::Joc, Encoder::Dtsx] {
+                checks.push(rendering(config, &harlettizer, encoder));
+            }
         }
     }
 
@@ -319,6 +322,37 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
             Status::Warning,
             format!("{detail} — not needed by what the configuration encodes with"),
         )
+    }
+}
+
+/// Whether the harlettizer found writes what `encoder` asks for — E-AC-3
+/// with joint object coding, or DTS:X: missing when the configuration names
+/// that encoder and this harlettizer is from before it, a note otherwise.
+fn rendering(config: &Config, harlettizer: &Path, encoder: Encoder) -> Check {
+    let name = encoder.code();
+    match encode::render_help(harlettizer, encoder) {
+        Ok(_) => check(
+            name,
+            Status::Ok,
+            format!(
+                "harlettizer writes {} (encoder: {name})",
+                written_as(encoder)
+            ),
+        ),
+        Err(e) if config.encoders.contains(encoder) => check(name, Status::Missing, e.to_string()),
+        Err(e) => check(
+            name,
+            Status::Warning,
+            format!("{e} — not needed by what the configuration encodes with"),
+        ),
+    }
+}
+
+/// What a rendering encoder writes, as [`rendering`] says it.
+fn written_as(encoder: Encoder) -> &'static str {
+    match encoder {
+        Encoder::Joc => "E-AC-3 with joint object coding",
+        _ => "DTS-HD Master Audio with the DTS:X extension, 7.1.4",
     }
 }
 

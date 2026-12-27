@@ -93,8 +93,14 @@ fn published(manifest: &Manifest, encoder: Encoder) -> Result<String> {
     for state in ["done", "durations", "out_dir", "output"] {
         object.remove(state);
     }
-    if encoder != Encoder::Hz {
-        object.remove("hz_opts");
+    for (theirs, key) in [
+        (Encoder::Hz, "hz_opts"),
+        (Encoder::Joc, "joc_opts"),
+        (Encoder::Dtsx, "dts_opts"),
+    ] {
+        if encoder != theirs {
+            object.remove(key);
+        }
     }
     if !encoder.is_iamf() {
         for key in ["iamf_opts", "iamf_codec", "iamf_bitrate", "iamf_bits"] {
@@ -269,6 +275,17 @@ mod tests {
         assert_eq!(iamf["encode"]["summary"], "by iamf");
         assert_eq!(iamf["iamf_opts"], "--overlay-cost 0");
         assert!(iamf.get("hz_opts").is_none(), "{iamf}");
+        for other in ["joc_opts", "dts_opts"] {
+            assert!(hz.get(other).is_none() && iamf.get(other).is_none());
+        }
+        let joc = tag(Encoder::Joc);
+        assert_eq!(joc["encoder"], "joc");
+        assert_eq!(joc["joc_opts"], "--bitrate 768");
+        assert!(joc.get("hz_opts").is_none() && joc.get("dts_opts").is_none());
+        assert!(joc.get("encode").is_none(), "{joc}");
+        let dtsx = tag(Encoder::Dtsx);
+        assert_eq!(dtsx["dts_opts"], "");
+        assert!(dtsx.get("joc_opts").is_none() && dtsx.get("iamf_codec").is_none());
     }
 
     #[test]
