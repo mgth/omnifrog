@@ -10,6 +10,7 @@ use omnifrog_core::probe::{self, Media};
 use omnifrog_core::remote::{self, Agent, Verdict};
 use omnifrog_core::setup::{self, Device, Recommendation};
 use omnifrog_core::{pipeline, progress};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -62,8 +63,11 @@ pub struct App {
     pub config_detached: bool,
     /// The file as the window last read or wrote it.
     on_disk: Option<Config>,
-    /// The batch size being typed on the Setup tab, if one is.
-    pub batch_edit: Option<BatchEdit>,
+    /// The batch sizes being typed or dragged on the Setup tab, by device
+    /// ([`batch_size`]), and what each was before. The configuration follows
+    /// what is typed, so that whatever is clicked next has it; the file gets
+    /// only what is entered.
+    pub batch_edits: BTreeMap<usize, u32>,
     /// Whether `background` runs its work; off in the tests.
     background_work: bool,
     pub catalogue: Option<Catalogue>,
@@ -100,23 +104,12 @@ pub struct App {
     ctx: egui::Context,
 }
 
-/// A batch size while it is typed: the configuration follows what is typed,
-/// so that whatever is clicked next has it, and the file only what is
-/// entered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatchEdit {
-    /// This machine is 0, then the remotes in their order.
-    pub device: usize,
-    /// What it was, which Escape puts back.
-    pub before: u32,
-}
-
-impl BatchEdit {
-    fn value(self, config: &mut Config) -> Option<&mut u32> {
-        match self.device.checked_sub(1) {
-            None => Some(&mut config.inference.batch_size),
-            Some(n) => config.remotes.get_mut(n).map(|r| &mut r.batch_size),
-        }
+/// The batch size of a device: this machine is 0, then the remotes in their
+/// order.
+pub fn batch_size(config: &mut Config, device: usize) -> Option<&mut u32> {
+    match device.checked_sub(1) {
+        None => Some(&mut config.inference.batch_size),
+        Some(n) => config.remotes.get_mut(n).map(|r| &mut r.batch_size),
     }
 }
 
@@ -164,7 +157,7 @@ impl App {
             config_error,
             config_detached,
             on_disk,
-            batch_edit: None,
+            batch_edits: BTreeMap::new(),
             catalogue,
             device: None,
             checks: None,
@@ -306,18 +299,18 @@ impl App {
         });
     }
 
-    /// The Setup tab was left with a batch size typed and not yet entered:
-    /// it is in the configuration as typed, and `true` if that is to be
+    /// The Setup tab was left with batch sizes typed and not yet entered:
+    /// they are in the configuration as typed, and `true` if that is to be
     /// written.
-    pub fn batch_edit_left(&mut self) -> bool {
+    pub fn batch_edits_left(&mut self) -> bool {
         if self.tab == Tab::Setup {
             return false;
         }
-        let Some(edit) = self.batch_edit.take() else {
-            return false;
-        };
-        edit.value(&mut self.config)
-            .is_some_and(|value| *value != edit.before)
+        std::mem::take(&mut self.batch_edits)
+            .into_iter()
+            .any(|(device, before)| {
+                batch_size(&mut self.config, device).is_some_and(|value| *value != before)
+            })
     }
 
     /// Write the configuration, and check again what depends on it. Not
@@ -664,7 +657,7 @@ impl eframe::App for App {
                     Tab::Setup => crate::view_setup::ui(self, ui),
                 });
         });
-        if self.batch_edit_left() {
+        if self.batch_edits_left() {
             self.save_config();
         }
     }
