@@ -1,429 +1,360 @@
-//! The film tab: the file, its two tracks, the run's options, Start.
+//! The film tab: the file, its two tracks, the formats, the output; and,
+//! under them wherever the view is scrolled to, Start.
 
-use crate::app::{App, Tab};
+use crate::app::{App, DubForm, Tab};
 use crate::edit::settle;
 use crate::run::clock;
+use crate::theme::{self, icon, palette};
 use crate::view_formats;
-use egui::{Color32, RichText, Ui};
-use omnifrog_core::config::{Encoder, Encoders, Track};
-use omnifrog_core::encode::dts_is_x;
+use egui::{Align, Button, CursorIcon, Label, Layout, RichText, Sense, TextWrapMode, Ui, vec2};
+use omnifrog_core::config::{Config, Track};
+use omnifrog_core::doctor::Status;
+use omnifrog_core::probe::{AudioTrack, Media};
 use std::time::Duration;
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
-    ui.add_space(6.0);
     app.config_banner(ui);
-    if let Some(checks) = &app.checks
-        && !app.ready()
+    not_ready(app, ui);
+    if app.source.is_none() {
+        no_film(app, ui);
+        return;
+    }
+    film(app, ui);
+    let Some(Ok(media)) = &app.media else {
+        return;
+    };
+    let media = media.clone();
+    theme::card(ui, icon::WAVEFORM, "Tracks", |ui| {
+        tracks(app, ui, &media);
+    });
+    theme::columns(ui, app, formats, |app, ui| output(app, ui, &media));
+}
+
+/// What is missing before anything can run, and where to see to it.
+fn not_ready(app: &mut App, ui: &mut Ui) {
+    let Some(checks) = &app.checks else {
+        return;
+    };
+    if app.ready() {
+        return;
+    }
+    let missing = checks
+        .iter()
+        .filter(|c| c.status == Status::Missing)
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    // A missing encoder holds back only a run that has a stream to make with
+    // it, and the pipeline refuses that one before it starts.
+    let (status, what, then) = if app.can_start() {
+        (
+            Status::Warning,
+            "An encoder is not ready:",
+            " Only a run that has a stream to make with it is refused.",
+        )
+    } else {
+        (Status::Missing, "Not ready to run:", "")
+    };
+    theme::banner(ui, status.clone(), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            theme::status(ui, status);
+            ui.label(theme::title(what));
+            ui.label(format!("missing {missing}.{then}"));
+            if ui
+                .button(theme::with_icon(icon::SLIDERS_HORIZONTAL, "Open Setup"))
+                .clicked()
+            {
+                app.tab = Tab::Setup;
+            }
+        });
+    });
+}
+
+/// Ask for films and open them.
+fn choose_films(app: &mut App) {
+    if let Some(paths) = rfd::FileDialog::new()
+        .add_filter("Films", &["mkv", "mka", "m2ts", "mp4", "mk3d"])
+        .add_filter("All files", &["*"])
+        .pick_files()
     {
-        let missing = checks
-            .iter()
-            .filter(|c| c.status == omnifrog_core::doctor::Status::Missing)
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let (what, then) = if app.can_start() {
-            (
-                "⚠ An encoder is not ready:",
-                " Only a run that has a stream to make with it is refused.",
-            )
-        } else {
-            ("⚠ Not ready to run:", "")
-        };
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(Color32::from_rgb(220, 170, 60), what);
-                ui.label(format!("missing {missing}.{then}"));
-                if ui.button("Open Setup").clicked() {
-                    app.tab = Tab::Setup;
+        app.open_many(paths);
+    }
+}
+
+/// Nothing chosen yet: the two ways to choose, in the middle.
+fn no_film(app: &mut App, ui: &mut Ui) {
+    let p = palette(ui);
+    theme::card_frame(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(36.0);
+            ui.label(RichText::new(icon::FILM_STRIP).size(44.0).color(p.accent));
+            ui.add_space(4.0);
+            ui.label(theme::title("Drop a film here").size(17.0).color(p.strong));
+            ui.label(
+                RichText::new("one with a spatial track and a dubbed one, or several films")
+                    .color(p.muted),
+            );
+            ui.add_space(8.0);
+            if theme::action(ui, !app.busy(), icon::FOLDER_OPEN, "Choose films…")
+                .on_disabled_hover_text("a task is running")
+                .clicked()
+            {
+                choose_films(app);
+            }
+            ui.add_space(36.0);
+        });
+    });
+}
+
+/// The film: its name, what it holds, and the films that follow it.
+fn film(app: &mut App, ui: &mut Ui) {
+    let Some(path) = app.source.clone() else {
+        return;
+    };
+    let p = palette(ui);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    theme::card_frame(ui, |ui| {
+        let mut choose = false;
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                ui.label(RichText::new(icon::FILM_STRIP).size(17.0).color(p.accent));
+                ui.label(theme::title(name).size(15.0).color(p.strong))
+                    .on_hover_text(path.display().to_string());
+            },
+            |ui| {
+                choose = ui
+                    .add_enabled(
+                        !app.busy(),
+                        Button::new(theme::with_icon(icon::FOLDER_OPEN, "Choose films…")),
+                    )
+                    .on_hover_text("or drop files on the window")
+                    .on_disabled_hover_text("a task is running")
+                    .clicked();
+            },
+        );
+        if choose {
+            choose_films(app);
+        }
+        if app.probing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading the tracks…");
+            });
+        }
+        match &app.media {
+            Some(Ok(media)) => {
+                let folder = path.parent().unwrap_or(&path).display();
+                let line = format!("{} · {folder}", holds(media));
+                ui.add(Label::new(RichText::new(line).color(p.muted)).truncate());
+            }
+            Some(Err(error)) => {
+                theme::state(ui, Status::Missing, error);
+            }
+            None => {}
+        }
+        if !app.more.is_empty() {
+            let films = format!("{} films in order", app.more.len() + 1);
+            theme::fold(ui, egui::Id::new("films"), &films, "", |ui| {
+                for (i, path) in std::iter::once(&path).chain(&app.more).enumerate() {
+                    ui.add(Label::new(format!("{}.  {}", i + 1, path.display())).truncate());
                 }
             });
-        });
-        ui.add_space(6.0);
-    }
-
-    ui.horizontal(|ui| {
-        let busy = app.busy();
-        if ui
-            .add_enabled(!busy, egui::Button::new("Choose films…"))
-            .clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .add_filter("Films", &["mkv", "mka", "m2ts", "mp4", "mk3d"])
-                .add_filter("All files", &["*"])
-                .pick_files()
-        {
-            app.open_many(paths);
-        }
-        match &app.source {
-            Some(path) => {
-                ui.label(RichText::new(path.display().to_string()).strong());
-            }
-            None => {
-                ui.weak("or drop files on the window");
-            }
+            theme::note(
+                ui,
+                "The tracks below apply to the first film. Each later film uses automatic track \
+                 selection. Other settings apply to all films.",
+            );
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(theme::GAP - ui.spacing().item_spacing.y);
+}
 
-    if !app.more.is_empty() {
-        ui.collapsing(format!("{} films in order", app.more.len() + 1), |ui| {
-            for path in &app.more {
-                ui.label(path.display().to_string());
-            }
-        });
-        ui.label("The tracks below apply to the first film. Each later film uses automatic track selection. Other settings apply to all films.");
-    }
-    if app.probing {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Reading the tracks…");
-        });
-        return;
-    }
-    let Some(media) = &app.media else {
-        return;
-    };
-    let media = match media {
-        Ok(media) => media.clone(),
-        Err(error) => {
-            ui.colored_label(Color32::from_rgb(230, 90, 80), error);
-            return;
-        }
-    };
-
-    ui.weak(format!(
-        "{}{} audio tracks · {} subtitles · {}",
+/// What a film holds, on one line.
+fn holds(media: &Media) -> String {
+    format!(
+        "{}{} · {} · {}",
         media
             .title
             .as_deref()
             .map(|t| format!("{t} · "))
             .unwrap_or_default(),
-        media.audio.len(),
-        media.subtitles,
+        count(media.audio.len(), "audio track"),
+        count(media.subtitles, "subtitle"),
         if media.duration > 0.0 {
             clock(Duration::from_secs_f64(media.duration))
         } else {
             "duration unknown".into()
         }
-    ));
-    ui.add_space(4.0);
+    )
+}
 
-    ui.heading("Tracks");
-    ui.label(
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The tracks, each with the one part it can take: a scene is the original,
+/// a channel track is the dub. A click on a track gives it that part.
+fn tracks(app: &mut App, ui: &mut Ui, media: &Media) {
+    theme::note(
+        ui,
         "The original is the spatial track whose dialogue is replaced; the dub is the channel \
          track the new dialogue is taken from.",
     );
-    ui.add_space(4.0);
+    let p = palette(ui);
+    let chosen = [app.original, app.dub];
+    let rows: Vec<bool> = media
+        .audio
+        .iter()
+        .map(|track| chosen.contains(&Some(track.index)))
+        .collect();
     egui::Grid::new("tracks")
-        .striped(true)
-        .num_columns(4)
-        .spacing([14.0, 6.0])
+        .num_columns(8)
+        .min_col_width(20.0)
+        .spacing([14.0, 4.0])
+        .with_row_color(move |row, _| {
+            let chosen = *rows.get(row.checked_sub(1)?)?;
+            chosen.then_some(p.tint)
+        })
         .show(ui, |ui| {
-            ui.strong("Original");
-            ui.strong("Dub");
-            ui.strong("#");
-            ui.strong("Track");
+            for name in [
+                "Original", "Dub", "#", "Codec", "Channels", "Bitrate", "Language", "Track",
+            ] {
+                ui.label(RichText::new(name).small().color(p.muted));
+            }
             ui.end_row();
             for track in &media.audio {
-                let spatial = track.is_spatial();
-                ui.add_enabled_ui(spatial, |ui| {
-                    ui.radio_value(&mut app.original, Some(track.index), "")
-                        .on_disabled_hover_text("no scene in this track: nothing to re-voice");
-                });
-                ui.add_enabled_ui(!spatial, |ui| {
-                    ui.radio_value(&mut app.dub, Some(track.index), "")
-                        .on_disabled_hover_text("a scene: the dub is taken from a channel track");
-                });
-                ui.label(track.index.to_string());
-                ui.vertical(|ui| {
-                    let summary = track.summary();
-                    let text = RichText::new(summary.trim_end()).monospace();
-                    if Some(track.index) == app.original || Some(track.index) == app.dub {
-                        ui.label(text.strong());
-                    } else {
-                        ui.label(text);
-                    }
-                    if let Some(why) = &track.probe_error {
-                        ui.small(
-                            RichText::new(format!("the decoder could not read it: {why}"))
-                                .color(Color32::from_rgb(220, 170, 60)),
-                        );
-                    }
-                });
+                track_row(app, ui, track);
                 ui.end_row();
             }
         });
     if media.audio.iter().all(|t| !t.is_spatial()) {
-        ui.colored_label(
-            Color32::from_rgb(230, 90, 80),
+        theme::state(
+            ui,
+            Status::Missing,
             "No spatial track (TrueHD Atmos, E-AC-3 JOC, DTS:X, Auro-3D) in this file.",
         );
     }
+}
 
-    ui.add_space(10.0);
-    ui.heading("Output");
-    let form = &mut app.form;
-    let drawn = app.config.clone();
-    // By the tracks, not the formats: an IAMF in both codecs is two.
-    let tracks = Track::of(&drawn.encoders, &drawn.iamf_codecs, &drawn.iamf_opts).len();
-    let config = &mut app.config;
-    egui::Grid::new("options")
-        .num_columns(2)
-        .spacing([14.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("Write");
-            ui.horizontal(|ui| {
-                let (mka, mkv) = written_as(tracks);
-                ui.radio_value(&mut form.mkv, false, mka);
-                ui.add_enabled_ui(!form.trial, |ui| {
-                    ui.radio_value(&mut form.mkv, true, mkv)
-                        .on_disabled_hover_text("a trial writes an .mka to listen to");
-                });
-            });
-            ui.end_row();
-
-            ui.label("Trial");
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut form.trial, "only").changed() && form.trial {
-                    form.mkv = false;
-                }
-                ui.add_enabled(
-                    form.trial,
-                    egui::DragValue::new(&mut form.seconds)
-                        .range(10.0..=36_000.0)
-                        .speed(5.0)
-                        .suffix(" s"),
-                );
-                ui.add_enabled_ui(form.trial, |ui| {
-                    ui.label("from");
-                    let end = if media.duration > 0.0 {
-                        media.duration
-                    } else {
-                        36_000.0
-                    };
-                    ui.add(
-                        egui::DragValue::new(&mut form.start)
-                            .range(0.0..=end)
-                            .speed(1.0)
-                            .custom_formatter(|s, _| time_of_day(s))
-                            .custom_parser(parse_time),
-                    )
-                    .on_hover_text(
-                        "where in the film the trial starts, as h:mm:ss; it starts at the \
-                         original's first keyframe there, a tenth of a second later at most",
-                    );
-                    if form.start > 0.0 && ui.small_button("beginning").clicked() {
-                        form.start = 0.0;
-                    }
-                });
-            });
-            ui.end_row();
-
-            ui.label("Format");
-            ui.vertical(|ui| {
-                // A switch each, not a choice of one: the run writes a track
-                // for every format that is on, all from the one separation.
-                ui.horizontal_wrapped(|ui| {
-                    let encoders = &mut config.encoders;
-                    format_switch(
-                        ui,
-                        encoders,
-                        &[Encoder::Hz],
-                        "TrueHD · harlettizer",
-                        "TrueHD Atmos that keeps the original's elements and pans the new \
-                         voices onto them",
-                    );
-                    format_switch(
-                        ui,
-                        encoders,
-                        &[Encoder::Dee],
-                        "TrueHD · Dee",
-                        "TrueHD Atmos by Dee, an encoder you supply, which re-clusters the \
-                         whole scene",
-                    );
-                    format_switch(
-                        ui,
-                        encoders,
-                        &[Encoder::Joc],
-                        "E-AC-3 JOC",
-                        "E-AC-3 with joint object coding, the lossy Atmos a streaming service \
-                         carries, by harlettizer: a 5.1 core and the scene beside it as objects, \
-                         fifteen at most",
-                    );
-                    let (label, about) = dts_format(&config.dts_opts);
-                    format_switch(ui, encoders, &[Encoder::Dtsx], label, about);
-                    // One switch for IAMF, which starts as the overlay;
-                    // what becomes of the voices is chosen under it.
-                    format_switch(
-                        ui,
-                        encoders,
-                        &[Encoder::Iamf, Encoder::IamfBed],
-                        "IAMF",
-                        "the open format browsers and televisions decode, by harlettizer: the \
-                         master's elements as IAMF objects, no TrueHD anywhere",
-                    );
-                });
-                if tracks > 1 {
-                    ui.weak(format!(
-                        "one run, {tracks} tracks: the film is separated once and encoded as each",
-                    ));
-                }
-                view_formats::ui(ui, config);
-            });
-            ui.end_row();
-
-            ui.label("Voices");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::DragValue::new(&mut form.gain_db)
-                        .range(-12.0..=12.0)
-                        .speed(0.1)
-                        .fixed_decimals(1)
-                        .suffix(" dB"),
-                )
-                .on_hover_text("on top of the levelling against the original's dialogue");
-                ui.checkbox(&mut form.cancel_duplicates, "cancel the duplicates")
-                    .on_hover_text(
-                        "move the dub's voices onto the original's clock and take out the music \
-                         and effects they still carry",
-                    );
-            });
-            ui.end_row();
-
-            ui.label("Into");
-            ui.horizontal(|ui| {
-                match &form.out_dir {
-                    Some(dir) => {
-                        ui.label(dir.display().to_string());
-                        if ui.small_button("beside the film").clicked() {
-                            form.out_dir = None;
-                        }
-                    }
-                    None => {
-                        ui.label("beside the film");
-                    }
-                }
-                if ui.small_button("Choose…").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    form.out_dir = Some(dir);
-                }
-            });
-            ui.end_row();
-
-            ui.label("");
-            ui.checkbox(
-                &mut form.restart,
-                "start over, whatever an earlier run left",
-            )
-            .on_hover_text(
-                "otherwise a run picks up at the first step not done with these settings",
-            );
-            ui.end_row();
+fn track_row(app: &mut App, ui: &mut Ui, track: &AudioTrack) {
+    let p = palette(ui);
+    let spatial = track.is_spatial();
+    let this = Some(track.index);
+    let middle = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(8.0);
+            add(ui);
         });
+    };
+    middle(ui, &mut |ui| {
+        ui.add_enabled_ui(spatial, |ui| {
+            theme::radio(ui, &mut app.original, this, "")
+                .on_disabled_hover_text("no scene in this track: nothing to re-voice");
+        });
+    });
+    middle(ui, &mut |ui| {
+        ui.add_enabled_ui(!spatial, |ui| {
+            theme::radio(ui, &mut app.dub, this, "")
+                .on_disabled_hover_text("a scene: the dub is taken from a channel track");
+        });
+    });
+    let chosen = this == app.original || this == app.dub;
+    let color = if chosen { p.strong } else { p.text };
+    let mut clicked = false;
+    let mut cell = |ui: &mut Ui, wrap: TextWrapMode, text: RichText| {
+        clicked |= ui
+            .add(
+                Label::new(text)
+                    .wrap_mode(wrap)
+                    .selectable(false)
+                    .sense(Sense::click()),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked();
+    };
+    let whole = TextWrapMode::Extend;
+    cell(
+        ui,
+        whole,
+        RichText::new(track.index.to_string()).color(p.muted),
+    );
+    cell(ui, whole, theme::title(track.codec.name()).color(color));
+    cell(ui, whole, RichText::new(track.layout()).color(color));
+    let rate = match track.bit_rate {
+        0 => "—".to_string(),
+        rate => format!("{} kb/s", rate / 1000),
+    };
+    cell(ui, whole, RichText::new(rate).color(color));
+    let language = track.language.as_deref().unwrap_or("und");
+    cell(ui, whole, RichText::new(language).color(color));
+    // The last column takes what is left, so the row is as wide as the card.
+    let width = ui.available_width();
+    ui.vertical(|ui| {
+        ui.set_min_width(width);
+        let row = vec2(width, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            let text = RichText::new(description(track)).color(color);
+            cell(ui, TextWrapMode::Truncate, text);
+        });
+        if let Some(why) = &track.probe_error {
+            theme::state(
+                ui,
+                Status::Warning,
+                format!("the decoder could not read it: {why}"),
+            );
+        }
+    });
+    if clicked {
+        if spatial {
+            app.original = this;
+        } else {
+            app.dub = this;
+        }
+    }
+}
 
+/// What tells a track from the others, beyond its codec: the scene it
+/// carries, its title, whether it is the programme.
+fn description(track: &AudioTrack) -> String {
+    let kind = if track.is_spatial() {
+        icon::CUBE
+    } else {
+        icon::SPEAKER_HIGH
+    };
+    let mut parts = Vec::new();
+    parts.extend(track.spatial.as_ref().map(|spatial| spatial.summary()));
+    parts.extend(track.title.as_ref().map(|title| format!("« {title} »")));
+    if track.side {
+        parts.push("[side track]".into());
+    }
+    theme::with_icon(kind, &parts.join("  "))
+}
+
+fn formats(app: &mut App, ui: &mut Ui) {
+    let drawn = app.config.clone();
+    theme::card(ui, icon::STACK, "Formats", |ui| {
+        theme::note(
+            ui,
+            if track_count(&app.config) > 1 {
+                "The film is separated once, and encoded as each track that is asked for."
+            } else {
+                "The run writes a track for each format that is on."
+            },
+        );
+        view_formats::ui(ui, &mut app.config);
+    });
     if settle(ui, &mut app.edit, drawn, &mut app.config) {
         app.save_config();
     }
-
-    ui.add_space(12.0);
-    let why_not = if app.busy() {
-        Some("a task is running")
-    } else if !app.can_start() {
-        Some("the setup is not complete")
-    } else if app.original.is_none() || app.dub.is_none() {
-        Some("choose the original and the dub")
-    } else {
-        None
-    };
-    let start = ui.add_enabled(
-        why_not.is_none(),
-        egui::Button::new(RichText::new("▶  Start").size(16.0)).min_size(egui::vec2(140.0, 32.0)),
-    );
-    if let Some(why) = why_not {
-        start.on_disabled_hover_text(why);
-    } else if start.clicked() {
-        app.dub();
-    }
 }
 
-/// Which of IAMF's two modes a run writes, as the Film tab's choice shows
-/// them: one, the other, or a track of each — which a configuration may
-/// name too, and the choice must not hide.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum IamfModes {
-    Objects,
-    Bed,
-    Both,
-}
-
-impl IamfModes {
-    /// What `encoders` names; the overlay when it names no IAMF, which is
-    /// what its switch turns on.
-    pub fn of(encoders: &Encoders) -> Self {
-        match (
-            encoders.contains(Encoder::Iamf),
-            encoders.contains(Encoder::IamfBed),
-        ) {
-            (true, true) => Self::Both,
-            (false, true) => Self::Bed,
-            _ => Self::Objects,
-        }
-    }
-
-    /// Make `encoders` name these modes, each staying where it stood among
-    /// the others: one takes the other's place, a second goes in beside
-    /// the first, and the one given up goes out.
-    pub fn choose(self, encoders: &mut Encoders) {
-        match self {
-            Self::Both => {
-                encoders.set(Encoder::Iamf, true);
-                encoders.set(Encoder::IamfBed, true);
-            }
-            Self::Objects | Self::Bed => {
-                let (kept, dropped) = if self == Self::Objects {
-                    (Encoder::Iamf, Encoder::IamfBed)
-                } else {
-                    (Encoder::IamfBed, Encoder::Iamf)
-                };
-                if !encoders.replace(dropped, kept) {
-                    encoders.set(dropped, false);
-                }
-            }
-        }
-    }
-}
-
-/// A format's switch: on, the run writes a track of it. `modes` are the
-/// encoders that write it — the first is the one switched on, all of them
-/// go when it is switched off. The only format on cannot be switched off,
-/// since a run writes at least one track; whether the choice changed.
-fn format_switch(
-    ui: &mut Ui,
-    encoders: &mut Encoders,
-    modes: &[Encoder],
-    label: &str,
-    about: &str,
-) -> bool {
-    let mut on = modes.iter().any(|mode| encoders.contains(*mode));
-    let only = on && encoders.iter().all(|encoder| modes.contains(&encoder));
-    let switch = ui
-        .add_enabled(!only, egui::Checkbox::new(&mut on, label))
-        .on_hover_text(about)
-        .on_disabled_hover_text(format!(
-            "{about} — the only format chosen, and a run writes at least one track"
-        ));
-    if !switch.changed() {
-        return false;
-    }
-    if on {
-        return encoders.set(modes[0], true);
-    }
-    // Every one of them, not up to the first that was on.
-    let mut changed = false;
-    for mode in modes {
-        changed |= encoders.set(*mode, false);
-    }
-    changed
+/// How many tracks a run writes: an IAMF in both codecs is two.
+fn track_count(config: &Config) -> usize {
+    Track::of(&config.encoders, &config.iamf_codecs, &config.iamf_opts).len()
 }
 
 /// What the two choices of file say, for a run of this many tracks.
@@ -441,24 +372,187 @@ fn written_as(tracks: usize) -> (&'static str, &'static str) {
     }
 }
 
-/// The label of the DTS switch and what it says of it, for the
-/// configuration's `dts_opts`: nothing else in the window shows them, and a
-/// layout named there leaves the DTS:X extension out.
-fn dts_format(dts_opts: &str) -> (&'static str, &'static str) {
-    if dts_is_x(dts_opts) {
-        (
-            "DTS:X",
-            "DTS-HD Master Audio with the DTS:X extension, by harlettizer: the scene \
-             rendered to a fixed 7.1.4, lossless, beside a 5.1 core — channels, not \
-             objects, and not yet heard through a receiver's own decoder",
-        )
+fn output(app: &mut App, ui: &mut Ui, media: &Media) {
+    let tracks = track_count(&app.config);
+    let form = &mut app.form;
+    theme::card(ui, icon::EXPORT, "Output", |ui| {
+        theme::row_stacked(ui, "File", |ui| {
+            let (mka, mkv) = written_as(tracks);
+            theme::radio(ui, &mut form.mkv, false, mka);
+            ui.add_enabled_ui(!form.trial, |ui| {
+                theme::radio(ui, &mut form.mkv, true, mkv)
+                    .on_disabled_hover_text("a trial writes an .mka to listen to");
+            });
+        });
+        theme::row(ui, "Folder", |ui| folder(ui, form));
+        theme::row_stacked(ui, "Trial", |ui| trial(ui, form, media));
+        theme::row_stacked(ui, "Voices", |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut form.gain_db)
+                        .range(-12.0..=12.0)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" dB"),
+                )
+                .on_hover_text("on top of the levelling against the original's dialogue");
+                theme::note(ui, "louder or softer");
+            });
+            theme::checkbox(ui, &mut form.cancel_duplicates, "cancel the duplicates")
+                .on_hover_text(
+                    "move the dub's voices onto the original's clock and take out the music and \
+                     effects they still carry",
+                );
+        });
+        theme::row(ui, "Earlier run", |ui| {
+            theme::checkbox(ui, &mut form.restart, "start over, whatever it left").on_hover_text(
+                "otherwise a run picks up at the first step not done with these settings",
+            );
+        });
+    });
+}
+
+fn folder(ui: &mut Ui, form: &mut DubForm) {
+    if ui
+        .button(theme::with_icon(icon::FOLDER_OPEN, "Choose…"))
+        .clicked()
+        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+    {
+        form.out_dir = Some(dir);
+    }
+    let Some(dir) = &form.out_dir else {
+        ui.label("beside the film");
+        return;
+    };
+    let dir = dir.display().to_string();
+    if ui
+        .button(icon::ARROW_COUNTER_CLOCKWISE)
+        .on_hover_text("beside the film")
+        .clicked()
+    {
+        form.out_dir = None;
+    }
+    ui.add(Label::new(&dir).truncate()).on_hover_text(&dir);
+}
+
+/// A trial's switch, then its length and where it starts.
+fn trial(ui: &mut Ui, form: &mut DubForm, media: &Media) {
+    if theme::checkbox(ui, &mut form.trial, "only a passage, to listen to").changed() && form.trial
+    {
+        form.mkv = false;
+    }
+    ui.add_enabled_ui(form.trial, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut form.seconds)
+                    .range(10.0..=36_000.0)
+                    .speed(5.0)
+                    .suffix(" s"),
+            );
+            ui.label("from");
+            let end = if media.duration > 0.0 {
+                media.duration
+            } else {
+                36_000.0
+            };
+            ui.add(
+                egui::DragValue::new(&mut form.start)
+                    .range(0.0..=end)
+                    .speed(1.0)
+                    .custom_formatter(|s, _| time_of_day(s))
+                    .custom_parser(parse_time),
+            )
+            .on_hover_text(
+                "where in the film the trial starts, as h:mm:ss; it starts at the original's \
+                 first keyframe there, a tenth of a second later at most",
+            );
+            if form.start > 0.0
+                && ui
+                    .button(icon::ARROW_COUNTER_CLOCKWISE)
+                    .on_hover_text("from the beginning")
+                    .clicked()
+            {
+                form.start = 0.0;
+            }
+        });
+    });
+}
+
+/// Whether there is a film to start on, and so a [`start_bar`] to draw.
+pub fn can_ask(app: &App) -> bool {
+    app.source.is_some() && matches!(app.media, Some(Ok(_)))
+}
+
+/// Start, in view wherever the tab is scrolled to, beside what it will
+/// write or why it cannot.
+pub fn start_bar(app: &mut App, ui: &mut Ui) {
+    let why_not = if app.busy() {
+        Some("a task is running")
+    } else if app.checks.is_none() {
+        Some("checking the setup")
+    } else if !app.can_start() {
+        Some("the setup is not complete")
+    } else if app.original.is_none() || app.dub.is_none() {
+        Some("choose the original and the dub")
     } else {
-        (
-            "DTS-HD MA",
-            "DTS-HD Master Audio without the DTS:X extension, by harlettizer: the \
-             configuration's dts_opts name a layout that has none, and the scene is rendered \
-             to its channels, lossless; without --layout there it is DTS:X, 7.1.4",
-        )
+        None
+    };
+    let p = palette(ui);
+    let mut start = false;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 34.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            let button = theme::action(ui, why_not.is_none(), icon::PLAY, "Start");
+            start = match why_not {
+                Some(why) => {
+                    button.on_disabled_hover_text(why);
+                    false
+                }
+                None => button.clicked(),
+            };
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let writes = writes(app);
+                match why_not {
+                    // Only to wait for: nothing here to see to.
+                    Some(why) if app.busy() || app.checks.is_none() => {
+                        ui.label(RichText::new(why).color(p.muted));
+                    }
+                    Some(why) => {
+                        let why = theme::with_icon(icon::WARNING, why);
+                        ui.add(Label::new(RichText::new(why).color(p.warn)).truncate());
+                    }
+                    None => {
+                        ui.add(Label::new(RichText::new(&writes).color(p.muted)).truncate())
+                            .on_hover_text(&writes);
+                    }
+                }
+            });
+        },
+    );
+    if start {
+        app.dub();
+    }
+}
+
+/// What a run would write, in one line.
+fn writes(app: &App) -> String {
+    let form = &app.form;
+    let mut text = String::new();
+    if form.trial {
+        text += &format!("A trial of {:.0} s · ", form.seconds);
+    } else if !app.more.is_empty() {
+        text += &format!("{} films · ", app.more.len() + 1);
+    }
+    text += &view_formats::chosen(&app.config).join(", ");
+    text += if form.mkv && !form.trial {
+        " · .mkv"
+    } else {
+        " · .mka"
+    };
+    match &form.out_dir {
+        Some(dir) => text + " in " + &dir.display().to_string(),
+        None => text + " beside the film",
     }
 }
 
@@ -486,45 +580,11 @@ fn parse_time(text: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
-
-    /// Click the switch of the format `modes` write, drawn alone, and say
-    /// whether the click changed the choice.
-    fn click(encoders: &mut Encoders, modes: &[Encoder]) -> bool {
-        let ctx = egui::Context::default();
-        let mut at = Pos2::ZERO;
-        let mut changed = false;
-        let button = |at, pressed| Event::PointerButton {
-            pos: at,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        // Laid out, pointed at, pressed, released, and once more for a
-        // click that is told a frame late.
-        for step in 0..5 {
-            let events = match step {
-                1 => vec![Event::PointerMoved(at)],
-                2 => vec![button(at, true)],
-                3 => vec![button(at, false)],
-                _ => Vec::new(),
-            };
-            let input = RawInput {
-                events,
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                // Inside the box of the switch, at its left end.
-                at = ui.cursor().min + egui::vec2(8.0, 8.0);
-                changed |= format_switch(ui, encoders, modes, "IAMF", "about");
-            });
-            // No renderer takes the font atlas here.
-            output.textures_delta.clear();
-        }
-        changed
-    }
+    use omnifrog_core::doctor::Check;
+    use omnifrog_core::probe::{Codec, Spatial};
+    use std::path::PathBuf;
 
     /// The choices of file count the tracks a run writes: one format in two
     /// codecs is two, and free options that name the codec leave one.
@@ -542,66 +602,123 @@ mod tests {
         assert_eq!(offered("hz,iamf", "flac,opus", "--codec opus"), each);
     }
 
-    #[test]
-    fn a_format_is_switched_on_beside_the_one_already_chosen() {
-        let iamf = [Encoder::Iamf, Encoder::IamfBed];
-        let mut encoders = Encoders::one(Encoder::Hz);
-        assert!(click(&mut encoders, &iamf));
-        // IAMF starts as the overlay, after the TrueHD track.
-        assert_eq!(encoders.as_slice(), [Encoder::Hz, Encoder::Iamf]);
-        // Off again, whichever of its modes were on.
-        let mut encoders: Encoders = "hz,iamf,iamf-bed".parse().unwrap();
-        assert!(click(&mut encoders, &iamf));
-        assert_eq!(encoders, Encoders::one(Encoder::Hz));
+    /// What `draw` puts on a screen this wide, as its texts.
+    pub fn texts(width: f32, mut draw: impl FnMut(&mut Ui)) -> Vec<String> {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let size = vec2(width, 3000.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, &mut draw);
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    // A button without a name has an empty text, of no size.
+                    egui::Shape::Text(text) if !text.galley.text().is_empty() => {
+                        let right = shape.shape.visual_bounding_rect().right();
+                        let text = text.galley.text().to_string();
+                        assert!(right <= width, "{text:?} ends at {right} of {width}");
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("use of") && t.contains("ID")),
+            "{texts:?}"
+        );
+        texts
     }
 
+    fn track(index: u32, codec: Codec, spatial: Option<Spatial>) -> AudioTrack {
+        AudioTrack {
+            index,
+            stream: index,
+            codec,
+            profile: None,
+            channels: 6,
+            sample_rate: 48_000,
+            bit_rate: 640_000,
+            language: None,
+            title: Some("a title that goes on and on ".repeat(8)),
+            default: false,
+            start: 0.0,
+            side: index == 3,
+            spatial,
+            probe_error: (index == 3).then(|| "no such thing".into()),
+        }
+    }
+
+    /// The whole tab, from the narrowest window to a wide one: nothing runs
+    /// off its edge, no two controls share an identity, and what matters is
+    /// there.
     #[test]
-    fn the_choice_of_iamf_modes_shows_and_keeps_what_the_configuration_names() {
-        let chosen = |from: &str, modes: IamfModes| {
-            let mut encoders: Encoders = from.parse().unwrap();
-            modes.choose(&mut encoders);
-            assert_eq!(IamfModes::of(&encoders), modes, "{from}");
-            encoders.codes()
+    fn the_tab_fits_any_window() {
+        let scene = Spatial {
+            label: "TrueHD".into(),
+            kind: "atmos".into(),
+            objects: Some(13),
+            fixed: Some(1),
+            presentation: None,
+            experimental: false,
         };
-        // Both named by hand are shown as both, not as the first of them.
-        let both: Encoders = "iamf,iamf-bed".parse().unwrap();
-        assert_eq!(IamfModes::of(&both), IamfModes::Both);
-        assert_eq!(chosen("hz,iamf", IamfModes::Both), "hz+iamf+iamf-bed");
-        assert_eq!(chosen("hz,iamf,iamf-bed", IamfModes::Bed), "hz+iamf-bed");
-        assert_eq!(chosen("iamf,iamf-bed", IamfModes::Objects), "iamf");
-        // One mode for the other keeps its place: IAMF first stays first,
-        // and with it the film's default track.
-        assert_eq!(chosen("iamf,hz", IamfModes::Bed), "iamf-bed+hz");
-        assert_eq!(chosen("iamf-bed", IamfModes::Objects), "iamf");
+        for width in [760.0, 1040.0, 1900.0] {
+            let ctx = egui::Context::default();
+            let mut app = App::build(&ctx, Ok(Config::default()), None, false);
+            app.config.encoders = "hz,dee,joc,dtsx,iamf".parse().unwrap();
+            app.checks = Some(vec![Check {
+                name: "harletty".into(),
+                status: Status::Missing,
+                detail: "not found".into(),
+                encoding: false,
+            }]);
+            app.source = Some(PathBuf::from("/films/".to_string() + &"long".repeat(40)));
+            app.more = vec!["/films/second.mkv".into()];
+            app.media = Some(Ok(Media {
+                path: "/films/first.mkv".into(),
+                duration: 60.0,
+                title: None,
+                audio: vec![
+                    track(1, Codec::TrueHd, Some(scene.clone())),
+                    track(2, Codec::Ac3, None),
+                    track(3, Codec::Ac3, None),
+                ],
+                subtitles: 1,
+                video: 1,
+            }));
+            app.original = Some(1);
+            app.dub = Some(2);
+            let before = app.config.clone();
+            let texts = texts(width, |ui| {
+                theme::content(ui, |ui| super::ui(&mut app, ui));
+                start_bar(&mut app, ui);
+            });
+            assert_eq!(app.config, before);
+            for what in ["Tracks", "Formats", "Output", "missing harletty."] {
+                assert!(texts.iter().any(|t| t == what), "{what} at {width}");
+            }
+            for what in ["Start", "the setup is not complete", "2 films in order"] {
+                assert!(texts.iter().any(|t| t.contains(what)), "{what} at {width}");
+            }
+        }
     }
 
     #[test]
-    fn the_dts_switch_promises_the_extension_only_when_the_options_leave_it() {
-        for x in ["", "--layout 7.1.4", "--bits 16"] {
-            let (label, about) = dts_format(x);
-            assert_eq!(label, "DTS:X", "{x}");
-            assert!(about.contains("7.1.4"), "{about}");
+    fn a_time_is_read_as_it_is_written() {
+        assert_eq!(time_of_day(3723.0), "1:02:03");
+        for text in ["1:02:03", "62:03", "3723"] {
+            assert_eq!(parse_time(text), Some(3723.0), "{text}");
         }
-        for plain in ["--layout 7.1", "--layout=5.1"] {
-            let (label, about) = dts_format(plain);
-            assert_eq!(label, "DTS-HD MA", "{plain}");
-            assert!(about.contains("without the DTS:X extension"), "{about}");
-            assert!(about.contains("dts_opts"), "{about}");
-        }
-    }
-
-    #[test]
-    fn the_only_format_chosen_cannot_be_switched_off() {
-        let mut encoders = Encoders::one(Encoder::Hz);
-        assert!(!click(&mut encoders, &[Encoder::Hz]));
-        assert_eq!(encoders, Encoders::one(Encoder::Hz));
-        // Both modes of the one format are still one format.
-        let mut encoders: Encoders = "iamf,iamf-bed".parse().unwrap();
-        assert!(!click(&mut encoders, &[Encoder::Iamf, Encoder::IamfBed]));
-        assert_eq!(encoders.len(), 2);
-        // With another beside it, it can.
-        let mut encoders: Encoders = "hz,dee".parse().unwrap();
-        assert!(click(&mut encoders, &[Encoder::Hz]));
-        assert_eq!(encoders, Encoders::one(Encoder::Dee));
+        assert_eq!(parse_time("1:2:3:4"), None);
+        assert_eq!(parse_time("-5"), None);
     }
 }

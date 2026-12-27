@@ -3,107 +3,109 @@
 
 use crate::app::App;
 use crate::edit::settle;
-use egui::{Color32, RichText, Ui};
+use crate::theme::{self, icon, palette};
+use egui::{Button, Label, RichText, Ui};
 use omnifrog_core::config::{Config, DEFAULT_BATCH_SIZE, Engine};
-use omnifrog_core::doctor::Status;
+use omnifrog_core::doctor::{Check, Status};
 use omnifrog_core::models::Role;
 use omnifrog_core::remote::{Agent, Verdict};
 use omnifrog_core::setup::Gpu;
 use omnifrog_core::tools::{self, Tool};
 use std::path::PathBuf;
 
-const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
-const AMBER: Color32 = Color32::from_rgb(220, 170, 60);
-const RED: Color32 = Color32::from_rgb(230, 90, 80);
+/// What the checks' and the machines' names are given, so details line up.
+const NAME_WIDTH: f32 = 112.0;
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
-    ui.add_space(6.0);
     app.config_banner(ui);
-    device(app, ui);
-    batches(app, ui);
-    other_machines(app, ui);
-    ui.add_space(10.0);
     automatic(app, ui);
-    ui.add_space(12.0);
+    theme::columns(ui, app, device, |app, ui| {
+        models(app, ui);
+        folders(app, ui);
+    });
+    other_machines(app, ui);
     checks(app, ui);
-    ui.add_space(12.0);
-    models(app, ui);
-    ui.add_space(12.0);
-    folders(app, ui);
-    ui.add_space(8.0);
-    ui.weak(format!("Configuration file: {}", Config::path().display()));
+    theme::note(
+        ui,
+        format!("Configuration file: {}", Config::path().display()),
+    );
 }
 
 fn device(app: &mut App, ui: &mut Ui) {
-    ui.heading("This machine");
-    let Some((device, advice)) = app.device.clone() else {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Looking at the graphics card…");
-        });
-        return;
-    };
-    egui::Grid::new("device")
-        .num_columns(2)
-        .spacing([14.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Device");
-            ui.label(RichText::new(device.describe()).strong());
-            ui.end_row();
-            ui.label("Suits it");
-            ui.vertical(|ui| {
-                ui.label(advice.inference.describe());
-                ui.small(RichText::new(&advice.reason).weak());
-            });
-            ui.end_row();
-            ui.label("Configured");
+    theme::card(ui, icon::GRAPHICS_CARD, "This machine", |ui| {
+        let Some((device, advice)) = app.device.clone() else {
             ui.horizontal(|ui| {
-                ui.label(app.config.inference.describe());
-                if app.config.inference != advice.inference
-                    && ui
-                        .button("Use what suits the device")
-                        .on_hover_text(
-                            "an estimate from one card; `omnifrog bench-vram` measures this one",
-                        )
-                        .clicked()
-                {
-                    app.config.inference = advice.inference;
-                    app.save_config();
-                }
+                ui.spinner();
+                ui.label("Looking at the graphics card…");
             });
-            ui.end_row();
+            return;
+        };
+        let p = palette(ui);
+        theme::row(ui, "Device", |ui| {
+            ui.label(theme::title(device.describe()).color(p.strong));
         });
-    let note = match device.gpu {
-        Gpu::Cpu if cfg!(windows) => Some(
-            "No NVIDIA card: torch has no build for other cards on Windows, so the processor runs \
-             the models — many hours a film.",
-        ),
-        Gpu::Cpu => {
-            Some("No GPU torch can use: the processor runs the models — many hours a film.")
+        theme::row_stacked(ui, "Suits it", |ui| {
+            ui.horizontal_wrapped(|ui| ui.label(advice.inference.describe()));
+            theme::note(ui, &advice.reason);
+        });
+        theme::row_stacked(ui, "Configured", |ui| {
+            ui.horizontal_wrapped(|ui| ui.label(app.config.inference.describe()));
+            if app.config.inference != advice.inference
+                && ui
+                    .button(theme::with_icon(icon::CHECK, "Use what suits the device"))
+                    .on_hover_text(
+                        "an estimate from one card; `omnifrog bench-vram` measures this one",
+                    )
+                    .clicked()
+            {
+                app.config.inference = advice.inference;
+                app.save_config();
+            }
+        });
+        let note = match device.gpu {
+            Gpu::Cpu if cfg!(windows) => Some(
+                "No NVIDIA card: torch has no build for other cards on Windows, so the processor \
+                 runs the models — many hours a film.",
+            ),
+            Gpu::Cpu => {
+                Some("No GPU torch can use: the processor runs the models — many hours a film.")
+            }
+            Gpu::Mps => {
+                Some("Apple silicon: the models run through Metal (mps), a first for this program.")
+            }
+            _ => None,
+        };
+        if let Some(note) = note {
+            theme::state(ui, Status::Warning, note);
         }
-        Gpu::Mps => {
-            Some("Apple silicon: the models run through Metal (mps), a first for this program.")
+        if app.config.inference.engine == Engine::Msst {
+            theme::note(
+                ui,
+                "MSST: the least memory, about three times slower than pymss.",
+            );
         }
-        _ => None,
-    };
-    if let Some(note) = note {
-        ui.colored_label(AMBER, note);
-    }
-    if app.config.inference.engine == Engine::Msst {
-        ui.small(
-            RichText::new("MSST: the least memory, about three times slower than pymss.").weak(),
-        );
-    }
+        ui.separator();
+        batches(app, ui);
+    });
 }
 
 /// Independent values even when a remote cannot be reached at setup time.
 fn batches(app: &mut App, ui: &mut Ui) {
-    ui.add_space(10.0);
-    ui.heading("Batch size");
-    ui.weak("Model windows processed together. Use 1 to limit GPU memory, or 0 for the model’s own setting.");
+    let p = palette(ui);
+    ui.label(theme::title("Batch size").color(p.strong));
+    theme::note(
+        ui,
+        "Model windows processed together. Use 1 to limit GPU memory, or 0 for the model’s own \
+         setting.",
+    );
     let save = batch_fields(app, ui);
     if app.config.inference.batch_size > 1 || app.config.remotes.iter().any(|r| r.batch_size > 1) {
-        ui.colored_label(AMBER, "Larger batches use more VRAM and can change sample values slightly. Both models can occupy the same card.");
+        theme::state(
+            ui,
+            Status::Warning,
+            "Larger batches use more VRAM and can change sample values slightly. Both models can \
+             occupy the same card.",
+        );
     }
     if save {
         app.save_config();
@@ -114,25 +116,28 @@ fn batches(app: &mut App, ui: &mut Ui) {
 fn batch_fields(app: &mut App, ui: &mut Ui) -> bool {
     let drawn = app.config.clone();
     ui.add_enabled_ui(!app.busy() && !app.config_detached, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let config = &mut app.config;
-            batch_field(ui, "This machine", &mut config.inference.batch_size);
-            for remote in &mut config.remotes {
-                ui.separator();
-                batch_field(ui, &remote.host, &mut remote.batch_size);
-            }
-        });
+        let config = &mut app.config;
+        batch_field(ui, "This machine", &mut config.inference.batch_size);
+        for remote in &mut config.remotes {
+            batch_field(ui, &remote.host, &mut remote.batch_size);
+        }
     });
     settle(ui, &mut app.edit, drawn, &mut app.config)
 }
 
 fn batch_field(ui: &mut Ui, device: &str, value: &mut u32) {
-    ui.label(device);
-    ui.add(egui::DragValue::new(value).range(0..=u32::MAX).speed(0.1))
-        .on_hover_text("Drag or click to enter a value for this GPU.");
-    if *value != DEFAULT_BATCH_SIZE && ui.small_button("Reset to 1").clicked() {
-        *value = DEFAULT_BATCH_SIZE;
-    }
+    theme::row(ui, device, |ui| {
+        ui.add(egui::DragValue::new(value).range(0..=u32::MAX).speed(0.1))
+            .on_hover_text("Drag or click to enter a value for this GPU.");
+        if *value != DEFAULT_BATCH_SIZE
+            && ui
+                .button(icon::ARROW_COUNTER_CLOCKWISE)
+                .on_hover_text("Reset to 1")
+                .clicked()
+        {
+            *value = DEFAULT_BATCH_SIZE;
+        }
+    });
 }
 
 /// The configuration's `remotes`: each one's GPU, or why it cannot take
@@ -141,188 +146,208 @@ fn other_machines(app: &mut App, ui: &mut Ui) {
     if app.config.remotes.is_empty() {
         return;
     }
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.heading("Other machines");
-        if app.asking_remotes {
-            ui.spinner();
-        } else if ui
-            .small_button("Check again")
-            .on_hover_text("ask each one over SSH what it is")
-            .clicked()
-        {
-            app.check_remotes();
-        }
-    });
-    let Some(remotes) = app.remotes.clone() else {
-        ui.label("Asking them over SSH…");
-        return;
-    };
-    // Rows rather than a grid, as for the checks: a wrapped column of a
-    // grid gets the width of its narrowest cell.
-    for (host, verdict) in &remotes {
-        let (mark, color, detail) = match verdict {
-            Verdict::Ready { probe, busy: false } => (
-                "✔",
-                GREEN,
-                format!("{} · omnifrog {}", probe.describe(), probe.version),
-            ),
-            Verdict::Ready { probe, busy: true } => (
-                "?",
-                AMBER,
-                format!(
-                    "{} · busy now: its worker waits for the other programs there",
-                    probe.describe()
-                ),
-            ),
-            Verdict::LeftOut(why) => ("✖", RED, format!("left out: {why}")),
-            Verdict::Unreachable(why) => ("✖", RED, format!("unreachable: {why}")),
-        };
-        ui.horizontal_top(|ui| {
-            let row = ui.spacing().interact_size.y;
-            ui.add_sized(
-                [16.0, row],
-                egui::Label::new(RichText::new(mark).color(color)),
+    let mut ask = false;
+    let asking = app.asking_remotes;
+    theme::card_with(
+        ui,
+        icon::DESKTOP_TOWER,
+        "Other machines",
+        |ui| ask = again(ui, asking, "ask each one over SSH what it is"),
+        |ui| {
+            let Some(remotes) = &app.remotes else {
+                ui.label("Asking them over SSH…");
+                return;
+            };
+            for (host, verdict) in remotes {
+                let (status, detail) = match verdict {
+                    Verdict::Ready { probe, busy: false } => (
+                        Status::Ok,
+                        format!("{} · omnifrog {}", probe.describe(), probe.version),
+                    ),
+                    Verdict::Ready { probe, busy: true } => (
+                        Status::Warning,
+                        format!(
+                            "{} · busy now: its worker waits for the other programs there",
+                            probe.describe()
+                        ),
+                    ),
+                    Verdict::LeftOut(why) => (Status::Missing, format!("left out: {why}")),
+                    Verdict::Unreachable(why) => (Status::Missing, format!("unreachable: {why}")),
+                };
+                state_row(ui, status, host, &detail, 0.0, |_| ());
+            }
+            theme::note(
+                ui,
+                "They take passes beside this machine, each keeping its GPU until the step ends \
+                 (`remotes` in the configuration file).",
             );
-            ui.label(RichText::new(host).strong());
-            ui.add(egui::Label::new(detail).wrap());
-        });
-    }
-    ui.small(
-        RichText::new(
-            "They take passes beside this machine, each keeping its GPU until the step ends \
-             (`remotes` in the configuration file).",
-        )
-        .weak(),
+            if remotes
+                .iter()
+                .any(|(_, verdict)| matches!(verdict, Verdict::Unreachable(_)))
+            {
+                theme::note(
+                    ui,
+                    match app.agent {
+                        Some(Agent::None) => {
+                            "This window sees no ssh agent: SSH_AUTH_SOCK is not set where it was \
+                             started, and no agent socket is under $XDG_RUNTIME_DIR. A key with a \
+                             passphrase cannot be used without one."
+                        }
+                        Some(Agent::Known | Agent::Found(_)) | None => {
+                            "ssh has to get in with a key and no question: is the machine on, and \
+                             is the key in the agent (`ssh-add -l`; a key with a passphrase is \
+                             added once a session with `ssh-add`)?"
+                        }
+                    },
+                );
+            }
+        },
     );
-    if remotes
-        .iter()
-        .any(|(_, verdict)| matches!(verdict, Verdict::Unreachable(_)))
-    {
-        let hint = match app.agent {
-            Some(Agent::None) => {
-                "This window sees no ssh agent: SSH_AUTH_SOCK is not set where it was started, \
-                 and no agent socket is under $XDG_RUNTIME_DIR. A key with a passphrase cannot \
-                 be used without one."
-            }
-            Some(Agent::Known | Agent::Found(_)) | None => {
-                "ssh has to get in with a key and no question: is the machine on, and is the key \
-                 in the agent (`ssh-add -l`; a key with a passphrase is added once a session \
-                 with `ssh-add`)?"
-            }
-        };
-        ui.small(RichText::new(hint).weak());
+    if ask {
+        app.check_remotes();
     }
+}
+
+/// « Check again », or a spinner while it is under way; whether it was
+/// clicked.
+fn again(ui: &mut Ui, checking: bool, about: &str) -> bool {
+    if checking {
+        ui.spinner();
+        return false;
+    }
+    ui.button(theme::with_icon(icon::ARROWS_CLOCKWISE, "Check again"))
+        .on_hover_text(about)
+        .clicked()
+}
+
+/// A line of a list of states: its mark, a name, the detail, which wraps,
+/// and an action at the right end, in the `keep` points left to it. Not a
+/// grid: one gives a wrapped column the width of its narrowest cell, and a
+/// path then breaks at every slash.
+fn state_row(
+    ui: &mut Ui,
+    status: Status,
+    name: &str,
+    detail: &str,
+    keep: f32,
+    action: impl FnOnce(&mut Ui),
+) {
+    let p = palette(ui);
+    ui.horizontal_top(|ui| {
+        let row = ui.spacing().interact_size.y;
+        let centred = egui::Layout::left_to_right(egui::Align::Center);
+        let size = egui::vec2(NAME_WIDTH + 26.0, row);
+        ui.allocate_ui_with_layout(size, centred, |ui| {
+            ui.set_min_size(size);
+            theme::status(ui, status);
+            ui.add(Label::new(RichText::new(name).color(p.strong)).truncate());
+        });
+        let width = (ui.available_width() - keep).max(160.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, row),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                ui.add_space(5.0);
+                theme::note(ui, detail);
+            },
+        );
+        action(ui);
+    });
 }
 
 fn automatic(app: &mut App, ui: &mut Ui) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    let enabled = !app.busy() && app.device.is_some();
+    let needed = app.checks.is_some() && !app.ready();
+    theme::card(ui, icon::MAGIC_WAND, "Automatic setup", |ui| {
+        let gpu = app
+            .device
+            .as_ref()
+            .map(|(d, _)| d.gpu.label())
+            .unwrap_or("…");
+        ui.add(
+            Label::new(format!(
+                "Builds the Python environment with torch for {gpu} and MSST, downloads the two \
+                 models, and sizes the inference for the card. Several gigabytes; what is \
+                 already there is kept."
+            ))
+            .wrap(),
+        );
         ui.horizontal(|ui| {
-            let enabled = !app.busy() && app.device.is_some();
-            if ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(RichText::new("⚙  Set up automatically").size(15.0))
-                        .min_size(egui::vec2(200.0, 30.0)),
-                )
-                .clicked()
-            {
+            // The thing to do here as long as something is missing.
+            let set_up = if needed {
+                theme::action(ui, enabled, icon::MAGIC_WAND, "Set up automatically")
+            } else {
+                let text = theme::with_icon(icon::MAGIC_WAND, "Set up automatically");
+                ui.add_enabled(enabled, Button::new(text))
+            };
+            if set_up.clicked() {
                 app.auto_setup(false);
             }
-            ui.vertical(|ui| {
-                let gpu = app
-                    .device
-                    .as_ref()
-                    .map(|(d, _)| d.gpu.label())
-                    .unwrap_or("…");
-                ui.label(format!(
-                    "Builds the Python environment with torch for {gpu} and MSST, downloads the \
-                     two models, and sizes the inference for the card. Several gigabytes; what \
-                     is already there is kept."
-                ));
-                if ui
-                    .add_enabled(
-                        enabled,
-                        egui::Button::new("Rebuild the environment").small(),
-                    )
-                    .on_hover_text("remove the venv and MSST and install them again")
-                    .clicked()
-                {
-                    app.auto_setup(true);
-                }
-            });
+            let text = theme::with_icon(icon::ARROWS_CLOCKWISE, "Rebuild the environment");
+            if ui
+                .add_enabled(enabled, Button::new(text))
+                .on_hover_text("remove the venv and MSST and install them again")
+                .clicked()
+            {
+                app.auto_setup(true);
+            }
         });
     });
 }
 
+/// What a click in the list of checks asked for.
+#[derive(Default)]
+struct Asked {
+    browse: Option<Tool>,
+    fetch: bool,
+}
+
 fn checks(app: &mut App, ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        ui.heading("What is installed");
-        if app.checking {
-            ui.spinner();
-        } else if ui.small_button("Check again").clicked() {
-            app.recheck();
-        }
-    });
-    let Some(checks) = app.checks.clone() else {
-        return;
-    };
-    let mut browse: Option<Tool> = None;
-    let mut fetch: Option<Vec<String>> = None;
-    // Rows rather than a grid: a grid gives a wrapped column the width of
-    // its narrowest cell, and a path then breaks at every slash.
-    let busy = app.busy();
-    for check in checks.iter().filter(|c| c.name != "device") {
-        let (mark, color) = match check.status {
-            Status::Ok => ("✔", GREEN),
-            Status::Warning => ("?", AMBER),
-            Status::Missing => ("✖", RED),
-        };
-        ui.horizontal_top(|ui| {
-            let row = ui.spacing().interact_size.y;
-            ui.add_sized(
-                [16.0, row],
-                egui::Label::new(RichText::new(mark).color(color)),
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(92.0, row),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_width(92.0);
-                    ui.label(&check.name);
-                },
-            );
-            let detail = (ui.available_width() - 96.0).max(160.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(detail, row),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(detail);
-                    ui.add_space(3.0);
-                    ui.add(egui::Label::new(RichText::new(&check.detail).small()).wrap());
-                },
-            );
-            let tool = Tool::here().find(|t| t.name() == check.name);
-            if let Some(tool) = tool {
-                if ui
-                    .small_button("Choose…")
-                    .on_hover_text(format!("where {} is", tool.name()))
-                    .clicked()
-                {
-                    browse = Some(tool);
-                }
-            } else if check.name.starts_with("model")
-                && check.status != Status::Ok
-                && ui
-                    .add_enabled(!busy, egui::Button::new("Download").small())
-                    .clicked()
-            {
-                fetch = Some(app.models_to_fetch());
+    let mut recheck = false;
+    let checking = app.checking;
+    let mut asked = Asked::default();
+    theme::card_with(
+        ui,
+        icon::PACKAGE,
+        "What is installed",
+        |ui| recheck = again(ui, checking, "look for every tool again"),
+        |ui| {
+            let Some(checks) = &app.checks else {
+                return;
+            };
+            let busy = app.busy();
+            let (fine, rest): (Vec<&Check>, Vec<&Check>) = checks
+                .iter()
+                .filter(|c| c.name != "device")
+                .partition(|c| c.status == Status::Ok);
+            // What needs a look first, in full; what is fine on a line.
+            for check in rest {
+                check_row(ui, check, busy, &mut asked);
             }
-        });
+            if let Some(refused) = &app.tool_refused {
+                theme::state(ui, Status::Missing, refused);
+            }
+            where_to_get_them(ui, checks);
+            let names: Vec<&str> = fine.iter().map(|c| c.name.as_str()).collect();
+            let title = format!("{} found", fine.len());
+            theme::fold(
+                ui,
+                egui::Id::new("fine-checks"),
+                &title,
+                &names.join(", "),
+                |ui| {
+                    for check in fine {
+                        check_row(ui, check, busy, &mut asked);
+                    }
+                },
+            );
+        },
+    );
+    if recheck {
+        app.recheck();
     }
-    if let Some(tool) = browse
+    if let Some(tool) = asked.browse
         && let Some(path) = pick_program(tool)
     {
         match tools::not_a_program(&path) {
@@ -344,74 +369,103 @@ fn checks(app: &mut App, ui: &mut Ui) {
             }
         }
     }
-    if let Some(refused) = &app.tool_refused {
-        ui.colored_label(RED, refused);
+    if asked.fetch {
+        let keys = app.models_to_fetch();
+        if !keys.is_empty() {
+            app.fetch(keys);
+        }
     }
-    if let Some(keys) = fetch
-        && !keys.is_empty()
-    {
-        app.fetch(keys);
-    }
-    let missing_tools: Vec<Tool> = checks
+}
+
+fn check_row(ui: &mut Ui, check: &Check, busy: bool, asked: &mut Asked) {
+    state_row(
+        ui,
+        check.status.clone(),
+        &check.name,
+        &check.detail,
+        124.0,
+        |ui| {
+            if let Some(tool) = Tool::here().find(|t| t.name() == check.name) {
+                if ui
+                    .button(theme::with_icon(icon::FOLDER_OPEN, "Choose…"))
+                    .on_hover_text(format!("where {} is", tool.name()))
+                    .clicked()
+                {
+                    asked.browse = Some(tool);
+                }
+            } else if check.name.starts_with("model") && check.status != Status::Ok {
+                let text = theme::with_icon(icon::DOWNLOAD_SIMPLE, "Download");
+                asked.fetch |= ui.add_enabled(!busy, Button::new(text)).clicked();
+            }
+        },
+    );
+}
+
+/// Where the tools that are missing come from.
+fn where_to_get_them(ui: &mut Ui, checks: &[Check]) {
+    let missing: Vec<Tool> = checks
         .iter()
         .filter(|c| c.status == Status::Missing)
         .filter_map(|c| Tool::here().find(|t| t.name() == c.name))
         .collect();
-    if !missing_tools.is_empty() {
-        ui.add_space(4.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Where to get them").strong());
-            for tool in missing_tools {
-                ui.label(format!("{}: {}", tool.name(), where_to_get(tool)));
-            }
-            if cfg!(windows) {
-                ui.small(
-                    RichText::new(
-                        "A program in a tools folder beside omnifrog-gui.exe is found without \
-                         being chosen.",
-                    )
-                    .weak(),
-                );
-            }
-        });
+    if missing.is_empty() {
+        return;
     }
+    let p = palette(ui);
+    ui.add_space(4.0);
+    ui.label(theme::title("Where to get them").color(p.strong));
+    for tool in missing {
+        ui.label(format!("{}: {}", tool.name(), where_to_get(tool)));
+    }
+    if cfg!(windows) {
+        theme::note(
+            ui,
+            "A program in a tools folder beside omnifrog-gui.exe is found without being chosen.",
+        );
+    }
+    ui.add_space(4.0);
 }
 
 fn models(app: &mut App, ui: &mut Ui) {
-    ui.heading("Models");
     let Some(catalogue) = app.catalogue.clone() else {
-        ui.colored_label(RED, "The model catalogue could not be read.");
+        theme::card(ui, icon::BRAIN, "Models", |ui| {
+            theme::state(
+                ui,
+                Status::Missing,
+                "The model catalogue could not be read.",
+            );
+        });
         return;
     };
     let mut changed = false;
+    let mut fetch = false;
+    let to_fetch = app.models_to_fetch();
     // What is on disk is read against the configuration as it was.
     let config = app.config.clone();
-    egui::Grid::new("models")
-        .num_columns(2)
-        .spacing([14.0, 6.0])
-        .show(ui, |ui| {
-            for (label, hint, key, preferred) in [
-                (
-                    "Original",
-                    "takes the dialogue out of the original's elements",
-                    &mut app.config.models.vo,
-                    Role::Objects,
-                ),
-                (
-                    "Dub",
-                    "takes the dialogue out of the dubbed track",
-                    &mut app.config.models.vf,
-                    Role::Voices,
-                ),
-            ] {
-                ui.label(label).on_hover_text(hint);
-                let current = catalogue
-                    .get(key)
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|_| format!("{key} (not in the catalogue)"));
+    let busy = app.busy();
+    theme::card(ui, icon::BRAIN, "Models", |ui| {
+        for (label, hint, key, preferred) in [
+            (
+                "Original",
+                "takes the dialogue out of the original's elements",
+                &mut app.config.models.vo,
+                Role::Objects,
+            ),
+            (
+                "Dub",
+                "takes the dialogue out of the dubbed track",
+                &mut app.config.models.vf,
+                Role::Voices,
+            ),
+        ] {
+            let current = catalogue
+                .get(key)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|_| format!("{key} (not in the catalogue)"));
+            theme::row(ui, label, |ui| {
                 egui::ComboBox::from_id_salt(label)
-                    .width(420.0)
+                    .width(ui.available_width().min(420.0))
+                    .truncate()
                     .selected_text(current)
                     .show_ui(ui, |ui| {
                         // The models trained for this side first; the role is
@@ -422,9 +476,9 @@ fn models(app: &mut App, ui: &mut Ui) {
                         });
                         for model in list {
                             let on_disk = if model.local(&config).all_present() {
-                                "  ✔"
+                                format!("  {}", icon::CHECK)
                             } else {
-                                ""
+                                String::new()
                             };
                             let text =
                                 format!("{}  ·  {}{on_disk}", model.name, model.role.label());
@@ -438,76 +492,86 @@ fn models(app: &mut App, ui: &mut Ui) {
                                 changed = true;
                             }
                         }
-                    });
-                ui.end_row();
-            }
-        });
+                    })
+                    .response
+                    .on_hover_text(hint);
+            });
+        }
+        if !to_fetch.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                theme::state(
+                    ui,
+                    Status::Warning,
+                    format!("Not on disk: {}", to_fetch.join(", ")),
+                );
+                let text = theme::with_icon(icon::DOWNLOAD_SIMPLE, "Download");
+                fetch = ui.add_enabled(!busy, Button::new(text)).clicked();
+            });
+        }
+    });
     if changed {
         app.save_config();
     }
-    let to_fetch = app.models_to_fetch();
-    if !to_fetch.is_empty() {
-        ui.horizontal(|ui| {
-            ui.colored_label(AMBER, format!("Not on disk: {}", to_fetch.join(", ")));
-            if ui
-                .add_enabled(!app.busy(), egui::Button::new("Download"))
-                .clicked()
-            {
-                app.fetch(to_fetch);
-            }
-        });
+    if fetch {
+        app.fetch(to_fetch);
     }
 }
 
 fn folders(app: &mut App, ui: &mut Ui) {
-    ui.heading("Folders");
     let mut changed = false;
-    egui::Grid::new("folders")
-        .num_columns(3)
-        .spacing([14.0, 6.0])
-        .show(ui, |ui| {
-            let work = app.config.work_dir();
-            let models = app.config.models_dir();
-            for (label, hint, current, slot) in [
-                (
-                    "Work",
-                    "the jobs' temporaries: 30 to 45 GB a film",
-                    work,
-                    &mut app.config.work_dir,
-                ),
-                (
-                    "Models",
-                    "checkpoints and their configurations",
-                    models,
-                    &mut app.config.models_dir,
-                ),
-            ] {
-                ui.label(label).on_hover_text(hint);
-                ui.label(current.display().to_string());
+    let work = app.config.work_dir();
+    let models = app.config.models_dir();
+    theme::card(ui, icon::FOLDERS, "Folders", |ui| {
+        for (label, hint, current, slot) in [
+            (
+                "Work",
+                "the jobs' temporaries: 30 to 45 GB a film",
+                work,
+                &mut app.config.work_dir,
+            ),
+            (
+                "Models",
+                "checkpoints and their configurations",
+                models,
+                &mut app.config.models_dir,
+            ),
+        ] {
+            theme::row_stacked(ui, label, |ui| {
+                let path = current.display().to_string();
                 ui.horizontal(|ui| {
-                    if ui.small_button("Choose…").clicked()
+                    if ui
+                        .button(theme::with_icon(icon::FOLDER_OPEN, "Choose…"))
+                        .on_hover_text(hint)
+                        .clicked()
                         && let Some(dir) =
                             rfd::FileDialog::new().set_directory(&current).pick_folder()
                     {
                         *slot = Some(dir);
                         changed = true;
                     }
-                    if slot.is_some() && ui.small_button("default").clicked() {
+                    if slot.is_some()
+                        && ui
+                            .button(icon::ARROW_COUNTER_CLOCKWISE)
+                            .on_hover_text("back to the default folder")
+                            .clicked()
+                    {
                         *slot = None;
                         changed = true;
                     }
+                    ui.add(Label::new(&path).truncate())
+                        .on_hover_text(format!("{path}\n{hint}"));
                 });
-                ui.end_row();
-            }
-            ui.label("Keep");
-            ui.checkbox(
+            });
+        }
+        theme::row(ui, "Keep", |ui| {
+            changed |= theme::checkbox(
+                ui,
                 &mut app.config.keep_work,
-                "keep a job's temporaries after it succeeds",
+                "a job's temporaries after it succeeds",
             )
-            .changed()
-            .then(|| changed = true);
-            ui.end_row();
+            .changed();
         });
+    });
     if changed {
         app.save_config();
     }
@@ -566,6 +630,7 @@ fn where_to_get(tool: Tool) -> &'static str {
 mod tests {
     use super::*;
     use crate::app::Tab;
+    use crate::view_film::tests::texts;
     use egui::{Event, Key, Modifiers, RawInput};
     use omnifrog_core::config::Remote;
 
@@ -814,6 +879,46 @@ mod tests {
             window.frame(vec![button(to, false)]);
             window.frame(Vec::new());
             assert_eq!((window.sizes(), window.saves), (with(device, dragged), 1));
+        }
+    }
+
+    /// The lists of machines and of checks, from the narrowest window to a
+    /// wide one: what is wrong is said in full, what is fine is folded.
+    #[test]
+    fn what_is_wrong_is_in_view() {
+        let check = |name: &str, status, detail: &str| Check {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+            encoding: false,
+        };
+        for width in [760.0, 1040.0, 1900.0] {
+            let ctx = egui::Context::default();
+            let mut app = App::build(&ctx, Ok(Config::default()), None, false);
+            app.config.remotes = vec![Remote::new("gpu-box"), Remote::new("attic")];
+            app.remotes = Some(vec![
+                ("gpu-box".into(), Verdict::LeftOut("an old one".into())),
+                ("attic".into(), Verdict::Unreachable("no route".into())),
+            ]);
+            app.checks = Some(vec![
+                check("ffmpeg", Status::Ok, "/usr/bin/ffmpeg"),
+                check("mkvmerge", Status::Missing, &"not found ".repeat(40)),
+                check("model vo", Status::Warning, "1 to fetch"),
+            ]);
+            let texts = texts(width, |ui| {
+                theme::content(ui, |ui| {
+                    batches(&mut app, ui);
+                    other_machines(&mut app, ui);
+                    checks(&mut app, ui);
+                });
+            });
+            for what in ["unreachable: no route", "left out: an old one", "mkvmerge"] {
+                assert!(texts.iter().any(|t| t == what), "{what} at {width}");
+            }
+            for what in ["Choose…", "Download", "1 found", "ssh has to get in"] {
+                assert!(texts.iter().any(|t| t.contains(what)), "{what} at {width}");
+            }
+            assert!(!texts.iter().any(|t| t == "/usr/bin/ffmpeg"));
         }
     }
 }

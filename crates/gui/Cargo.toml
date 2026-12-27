@@ -27,6 +27,8 @@ eframe = { version = "0.36.2", default-features = false, features = [
     "accesskit",
 ] }
 egui = "0.36.2"
+# Phosphor's icons as a font (MIT); its versions follow egui's.
+egui-phosphor = { version = "0.14", default-features = false, features = ["regular"] }
 rfd = "0.16"
 
 # A cancelled run stops with everything it started: the worker leads a

@@ -3,7 +3,9 @@
 
 use crate::child::{Heard, Running};
 use crate::task::{Reply, Request};
-use egui::{Color32, RichText, Ui};
+use crate::theme::{self, icon, palette};
+use egui::{Label, RichText, Ui};
+use omnifrog_core::doctor::Status;
 use omnifrog_core::job::Step;
 use omnifrog_core::progress::{self, Event, Unit};
 use std::collections::VecDeque;
@@ -341,152 +343,173 @@ impl Run {
             .map(|(_, f)| f.value.unwrap_or(0.0))
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.strong(&self.title);
-            let elapsed = match &self.ending {
-                Some((_, took)) => *took,
-                None => self.started.elapsed(),
-            };
-            ui.weak(clock(elapsed));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.active() {
-                    let label = if self.stopping { "Stopping…" } else { "Stop" };
-                    if ui
-                        .add_enabled(!self.stopping, egui::Button::new(label))
-                        .on_hover_text("Stop the worker and everything it started; a run picks up where it was next time")
-                        .clicked()
-                    {
-                        self.stop();
-                    }
-                }
-            });
-        });
-
+    /// The panel; whether the user put an ended task away.
+    pub fn ui(&mut self, ui: &mut Ui) -> bool {
+        let dismissed = self.head(ui);
         if self.kind == Kind::Dub {
             self.steps_ui(ui);
         }
-
-        if let Some(f) = &self.fraction {
-            let mut bar =
-                egui::ProgressBar::new(f.value.unwrap_or(0.0) as f32).text(match f.value {
-                    Some(v) => {
-                        let mut t = format!("{} · {:.0} %", f.text, v * 100.0);
-                        if let Some(left) = time_left(f, v) {
-                            t.push_str(&format!(" · about {} left", clock(left)));
-                        }
-                        t
+        self.bars(ui);
+        self.outcome(ui);
+        let count = match self.log.len() {
+            0 => String::new(),
+            n => format!("{n} lines"),
+        };
+        theme::fold(ui, egui::Id::new("run-log"), "Log", &count, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height().max(120.0))
+                .stick_to_bottom(true)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        ui.label(RichText::new(line).monospace().size(11.5));
                     }
-                    None => f.text.clone(),
                 });
-            if f.value.is_none() {
-                bar = bar.animate(true);
-            }
-            ui.add(bar);
-        } else if self.active() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(self.log.back().map(String::as_str).unwrap_or("starting…"));
+        });
+        dismissed
+    }
+
+    /// What runs, for how long, and the button that ends it or, once it
+    /// has ended, puts it away.
+    fn head(&mut self, ui: &mut Ui) -> bool {
+        let p = palette(ui);
+        let elapsed = match &self.ending {
+            Some((_, took)) => *took,
+            None => self.started.elapsed(),
+        };
+        let (mut stop, mut dismissed) = (false, false);
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                match &self.ending {
+                    None => ui.add(egui::Spinner::new().size(16.0).color(p.accent)),
+                    Some((Ending::Done(_), _)) => theme::status(ui, Status::Ok),
+                    Some((Ending::Failed(_), _)) => theme::status(ui, Status::Missing),
+                    Some((Ending::Stopped, _)) => theme::status(ui, Status::Warning),
+                };
+                ui.label(theme::title(&self.title).size(14.5).color(p.strong));
+            },
+            |ui| {
+                if self.active() {
+                    let label = if self.stopping { "Stopping…" } else { "Stop" };
+                    stop = ui
+                        .add_enabled(
+                            !self.stopping,
+                            egui::Button::new(theme::with_icon(icon::STOP, label)),
+                        )
+                        .on_hover_text(
+                            "Stop the worker and everything it started; a run picks up where it \
+                             was next time",
+                        )
+                        .clicked();
+                } else {
+                    dismissed = ui
+                        .add(egui::Button::new(icon::X).frame(false))
+                        .on_hover_text("close this panel")
+                        .clicked();
+                }
+                ui.label(RichText::new(clock(elapsed)).color(p.muted))
+                    .on_hover_text("the time it has taken");
+            },
+        );
+        if stop {
+            self.stop();
+        }
+        dismissed
+    }
+
+    fn bars(&self, ui: &mut Ui) {
+        let p = palette(ui);
+        if let Some(f) = &self.fraction {
+            let far = f.value.map_or(String::new(), |v| {
+                let mut far = format!("{:.0} %", v * 100.0);
+                if let Some(left) = time_left(f, v) {
+                    far.push_str(&format!(" · about {} left", clock(left)));
+                }
+                far
             });
+            theme::progress(ui, &f.text, &far, f.value);
+        } else if self.active() {
+            let last = self.log.back().map_or("starting…", String::as_str);
+            ui.add(Label::new(RichText::new(last).color(p.muted)).truncate());
         }
         // Each step started early, as a bar of its own under the step's:
         // the work goes on side by side, and so do the bars.
         for (of, f) in &self.ahead {
             let now = self.step.map_or(1, |now| now + 1);
-            let text = match f.value {
-                Some(v) => format!("{}. {} · {:.0} %", of + 1, f.text, v * 100.0),
-                None => format!("{}. {}", of + 1, f.text),
-            };
-            let mut bar = egui::ProgressBar::new(f.value.unwrap_or(0.0) as f32).text(text);
-            if f.value.is_none() {
-                bar = bar.animate(true);
-            }
-            ui.add(bar).on_hover_text(format!(
-                "step {} started while step {now} runs: it keeps pace with it, and carries on \
-                 as its own step from where it got to",
-                of + 1
-            ));
+            let far = f
+                .value
+                .map_or(String::new(), |v| format!("{:.0} %", v * 100.0));
+            theme::progress(ui, &format!("{}. {}", of + 1, f.text), &far, f.value).on_hover_text(
+                format!(
+                    "step {} started while step {now} runs: it keeps pace with it, and carries \
+                     on as its own step from where it got to",
+                    of + 1
+                ),
+            );
         }
         if let (Some(overall), true) = (self.overall(), self.active()) {
-            ui.add(
-                egui::ProgressBar::new(overall as f32)
-                    .desired_height(6.0)
-                    .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.6)),
-            )
-            .on_hover_text(format!(
+            let far = format!("{:.0} %", overall * 100.0);
+            theme::progress(ui, "The whole run", &far, Some(overall)).on_hover_text(format!(
                 "the whole run, about {:.0} % (the separations weigh the most)",
                 overall * 100.0
             ));
         }
+    }
 
+    /// How it ended, with the tracks it wrote.
+    fn outcome(&self, ui: &mut Ui) {
         match &self.ending {
             Some((Ending::Done(outputs), _)) => {
-                // The first track beside the tick, as one always was; the
-                // others of a run that wrote several, each on its line.
-                let track = |ui: &mut Ui, output: &PathBuf| {
-                    ui.label(output.display().to_string());
-                    if ui.small_button("Show in folder").clicked() {
-                        reveal(output);
-                    }
-                };
-                ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(90, 190, 110), "✔ Done");
-                    if let Some(output) = outputs.first() {
-                        track(ui, output);
-                    }
-                });
-                for output in outputs.iter().skip(1) {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::from_rgb(90, 190, 110), "✔");
-                        track(ui, output);
-                    });
+                if outputs.is_empty() {
+                    theme::state(ui, Status::Ok, "Done");
+                }
+                for output in outputs {
+                    let path = output.display().to_string();
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| {
+                            theme::status(ui, Status::Ok).on_hover_text("Done");
+                            ui.label(&path).on_hover_text(&path);
+                        },
+                        |ui| {
+                            let show = theme::with_icon(icon::FOLDER_OPEN, "Show in folder");
+                            if ui.button(show).clicked() {
+                                reveal(output);
+                            }
+                        },
+                    );
                 }
             }
             Some((Ending::Failed(error), _)) => {
-                ui.colored_label(Color32::from_rgb(230, 90, 80), format!("✖ {error}"));
+                ui.label(RichText::new(error).color(palette(ui).error));
             }
             Some((Ending::Stopped, _)) => {
-                ui.colored_label(
-                    Color32::from_rgb(220, 170, 60),
-                    "Stopped. Starting the same run again picks up at the step it was in.",
+                ui.label(
+                    RichText::new(
+                        "Stopped. Starting the same run again picks up at the step it was in.",
+                    )
+                    .color(palette(ui).warn),
                 );
             }
             None => {}
         }
-
-        egui::CollapsingHeader::new("Log")
-            .id_salt("run-log")
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(ui.available_height().max(120.0))
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.label(RichText::new(line).monospace().size(11.5));
-                        }
-                    });
-            });
     }
 
     fn steps_ui(&self, ui: &mut Ui) {
+        let p = palette(ui);
         ui.horizontal_wrapped(|ui| {
             for (i, step) in Step::ALL.iter().enumerate() {
                 let (mark, color) = match (self.step, self.first_step) {
                     _ if matches!(self.ending, Some((Ending::Done(_), _))) => {
-                        ("✔", Color32::from_rgb(90, 190, 110))
+                        (icon::CHECK_CIRCLE, p.ok)
                     }
-                    (_, Some(first)) if i < first => ("✔", ui.visuals().weak_text_color()),
-                    (Some(now), _) if i < now => ("✔", Color32::from_rgb(90, 190, 110)),
-                    (Some(now), _) if i == now && self.active() => {
-                        ("▶", ui.visuals().selection.stroke.color)
-                    }
-                    (Some(now), _) if i == now => ("✖", Color32::from_rgb(230, 90, 80)),
-                    _ if self.active() && self.early(i).is_some() => {
-                        ("▶", ui.visuals().selection.stroke.color)
-                    }
-                    _ => ("○", ui.visuals().weak_text_color()),
+                    (_, Some(first)) if i < first => (icon::CHECK_CIRCLE, p.muted),
+                    (Some(now), _) if i < now => (icon::CHECK_CIRCLE, p.ok),
+                    (Some(now), _) if i == now && self.active() => (icon::PLAY, p.accent),
+                    (Some(now), _) if i == now => (icon::X_CIRCLE, p.error),
+                    _ if self.active() && self.early(i).is_some() => (icon::PLAY, p.accent),
+                    _ => (icon::CIRCLE, p.muted),
                 };
                 let mut text = format!("{mark} {}. {}", i + 1, step.label());
                 if let Some(took) = self.time_of(i) {
@@ -494,12 +517,14 @@ impl Run {
                 } else if let (Some(early), true) = (self.early(i), self.active()) {
                     text.push_str(&format!(" · {:.0} %", early * 100.0));
                 }
+                let small = 12.5;
                 let label = if Some(i) == self.step && self.active() {
-                    RichText::new(text).color(color).strong()
+                    theme::title(text).size(small).color(color)
                 } else {
-                    RichText::new(text).color(color)
+                    RichText::new(text).size(small).color(color)
                 };
-                let response = ui.label(label);
+                // A step stays whole on its line.
+                let response = ui.add(Label::new(label).extend());
                 if Some(i) == self.step && self.active() {
                     response.on_hover_text(format!(
                         "in this step for {}",
@@ -523,7 +548,7 @@ impl Run {
                     });
                 }
                 if i + 1 < Step::ALL.len() {
-                    ui.weak("›");
+                    ui.label(RichText::new(icon::CARET_RIGHT).size(11.0).color(p.muted));
                 }
             }
         });
@@ -716,6 +741,7 @@ mod tests {
     #[test]
     fn the_panel_draws_in_every_state() {
         let ctx = egui::Context::default();
+        theme::install(&ctx);
         let mut runs = vec![Run::new(Kind::Dub, "film"), Run::new(Kind::Setup, "setup")];
         runs[0].event(took(1, 893.4, true));
         runs[0].event(step(2));
@@ -736,7 +762,9 @@ mod tests {
         failed.finish(Ending::Failed("no network".into()), Instant::now());
         runs.push(failed);
         for run in &mut runs {
-            let mut output = ctx.run_ui(Default::default(), |ui| run.ui(ui));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                run.ui(ui);
+            });
             // No renderer takes the font atlas here.
             output.textures_delta.clear();
         }

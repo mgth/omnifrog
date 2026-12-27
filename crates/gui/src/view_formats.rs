@@ -1,16 +1,19 @@
-//! The settings of the formats a run writes, a block for each that is on.
+//! The formats a run writes: a row for each, with its switch, what it is
+//! set to, and its settings once unfolded.
 //!
 //! Except for IAMF's codecs and Dee's elements, which the configuration has
 //! keys for, a control here *is* an option of the encoder: it reads the flag
 //! in the format's free options (`joc_opts`, `dts_opts`, …) and writes it
-//! back there. The field at the end of each block shows the same options, so
-//! what has no control can be typed, and neither ever hides the other.
+//! back there. The field folded at the end of each format's settings shows
+//! the same options, so what has no control can be typed, and neither ever
+//! hides the other: a folded format says how many options it has that no
+//! control shows.
 
-use crate::view_film::IamfModes;
-use egui::{Color32, Ui};
+use crate::theme::{self, palette};
+use egui::{CursorIcon, Id, Label, RichText, Sense, Ui};
 use omnifrog_core::config::{
-    Config, DEE_ELEMENTS, Encoder, IAMF_BITS, IamfCodec, has_switch, names_codec, option_value,
-    set_option, set_switch,
+    Config, DEE_ELEMENTS, Encoder, Encoders, IAMF_BITS, IamfCodec, has_switch, names_codec,
+    option_value, set_option, set_switch,
 };
 use omnifrog_core::encode::{dts_is_x, split};
 use std::ops::RangeInclusive;
@@ -39,72 +42,371 @@ const GPU: Choices = &[
 const GPU_ABOUT: &str =
     "what the encoder computes on; the GPU needs a harlettizer built for it (--gpu)";
 
-/// The settings of every format that is on.
-pub fn ui(ui: &mut Ui, config: &mut Config) {
-    let encoders = config.encoders.clone();
-    let mut iamf = false;
-    for encoder in encoders.iter() {
-        // One block for IAMF, whichever of its modes are on.
-        if encoder.is_iamf() && std::mem::replace(&mut iamf, true) {
-            continue;
+const DTS_LAYOUTS: Choices = &[
+    (None, "7.1.4, DTS:X"),
+    (Some("7.1"), "7.1, DTS-HD MA"),
+    (Some("5.1"), "5.1, DTS-HD MA"),
+];
+
+const DTS_BITS: Choices = &[(None, "24 bits"), (Some("16"), "16 bits")];
+
+const DTS_X: &str = "DTS-HD Master Audio with the DTS:X extension, by harlettizer: the scene \
+                     rendered to a fixed 7.1.4, lossless, beside a 5.1 core — channels, not \
+                     objects, and not yet heard through a receiver's own decoder";
+
+/// A format as the window shows it.
+struct Format {
+    /// The encoders that write it: the first is the one switched on.
+    modes: &'static [Encoder],
+    name: &'static str,
+    /// What it is, in a few words, while it is off.
+    brief: &'static str,
+    about: &'static str,
+}
+
+const FORMATS: [Format; 5] = [
+    Format {
+        modes: &[Encoder::Hz],
+        name: "TrueHD · harlettizer",
+        brief: "Atmos, lossless, on the original's elements",
+        about: "TrueHD Atmos that keeps the original's elements and pans the new voices onto them",
+    },
+    Format {
+        modes: &[Encoder::Dee],
+        name: "TrueHD · Dee",
+        brief: "Atmos, lossless, the scene re-clustered",
+        about: "TrueHD Atmos by Dee, an encoder you supply, which re-clusters the whole scene",
+    },
+    Format {
+        modes: &[Encoder::Joc],
+        name: "E-AC-3 JOC",
+        brief: "the lossy Atmos of streaming services",
+        about: "E-AC-3 with joint object coding, the lossy Atmos a streaming service carries, by \
+                harlettizer: a 5.1 core and the scene beside it as objects, fifteen at most",
+    },
+    Format {
+        modes: &[Encoder::Dtsx],
+        name: "DTS:X",
+        brief: "lossless channels, 7.1.4",
+        about: DTS_X,
+    },
+    // One row for IAMF, which starts as the overlay; what becomes of the
+    // voices is chosen in its settings.
+    Format {
+        modes: &[Encoder::Iamf, Encoder::IamfBed],
+        name: "IAMF",
+        brief: "open, for browsers and televisions",
+        about: "the open format browsers and televisions decode, by harlettizer: the master's \
+                elements as IAMF objects, no TrueHD anywhere",
+    },
+];
+
+impl Format {
+    fn is_on(&self, encoders: &Encoders) -> bool {
+        self.modes.iter().any(|mode| encoders.contains(*mode))
+    }
+
+    /// Its name and what it is, as the configuration has it: a layout in
+    /// the DTS options may leave the extension out.
+    fn said(&self, config: &Config) -> (&'static str, &'static str) {
+        match self.modes[0] {
+            Encoder::Dtsx => dts_format(&config.dts_opts),
+            _ => (self.name, self.about),
         }
-        // An identity for each block: two of them have a menu of one flag.
-        ui.push_id(name(encoder), |ui| {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(name(encoder));
-                match encoder {
-                    Encoder::Hz => truehd(ui, &mut config.hz_opts),
-                    Encoder::Dee => dee(ui, &mut config.dee_elements),
-                    Encoder::Joc => joc(ui, &mut config.joc_opts),
-                    Encoder::Dtsx => dts(ui, &mut config.dts_opts),
-                    Encoder::Iamf | Encoder::IamfBed => iamf_block(ui, config),
-                };
-            });
-        });
+    }
+
+    /// Where its settings' fold is remembered.
+    fn fold(&self) -> Id {
+        Id::new(("format", self.name))
     }
 }
 
-fn name(encoder: Encoder) -> &'static str {
-    match encoder {
-        Encoder::Hz => "TrueHD · harlettizer",
-        Encoder::Dee => "TrueHD · Dee",
-        Encoder::Joc => "E-AC-3 JOC",
-        Encoder::Dtsx => "DTS",
-        Encoder::Iamf | Encoder::IamfBed => "IAMF",
+/// The names of the formats that are on, in their tracks' order.
+pub fn chosen(config: &Config) -> Vec<&'static str> {
+    FORMATS
+        .iter()
+        .filter(|format| format.is_on(&config.encoders))
+        .map(|format| format.said(config).0)
+        .collect()
+}
+
+/// Every format, a row each.
+pub fn ui(ui: &mut Ui, config: &mut Config) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for (i, format) in FORMATS.iter().enumerate() {
+        if i > 0 {
+            line(ui);
+        }
+        // An identity for each format: two of them have a menu of one flag.
+        ui.push_id(format.name, |ui| format_row(ui, format, config));
+    }
+}
+
+/// A rule between two formats, close to both.
+fn line(ui: &mut Ui) {
+    ui.add(egui::Separator::default().spacing(3.0));
+}
+
+/// A format: its switch, a line of what it is set to, and its settings when
+/// that line or the caret was clicked.
+fn format_row(ui: &mut Ui, format: &Format, config: &mut Config) {
+    let p = palette(ui);
+    let fold = format.fold();
+    let mut toggled = false;
+    let was_on = format.is_on(&config.encoders);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    egui::Sides::new().height(24.0).show(
+        ui,
+        |ui| {
+            let (name, about) = format.said(config);
+            format_switch(ui, &mut config.encoders, format.modes, name, about);
+        },
+        |ui| {
+            if was_on {
+                let open = theme::is_open(ui.ctx(), fold);
+                toggled |= ui
+                    .add(egui::Button::new(theme::caret(open)).frame(false))
+                    .on_hover_text(if open {
+                        "fold the settings"
+                    } else {
+                        "the settings of this format"
+                    })
+                    .clicked();
+            }
+        },
+    );
+    let on = format.is_on(&config.encoders);
+    // As high as its small text, not as a control, and under the name.
+    let height = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 16.0);
+    ui.horizontal(|ui| {
+        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+        if !on {
+            let brief = RichText::new(format.brief).small().color(p.muted);
+            ui.add(Label::new(brief).truncate().selectable(false));
+            return;
+        }
+        let (text, color) = match summary(format.modes[0], config) {
+            Ok(text) => (text, p.text),
+            Err(why) => (
+                theme::with_icon(theme::icon::WARNING, &format!("options: {why}")),
+                p.error,
+            ),
+        };
+        toggled |= ui
+            .add(
+                Label::new(RichText::new(text).small().color(color))
+                    .truncate()
+                    .selectable(false)
+                    .sense(Sense::click()),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked();
+    });
+    ui.spacing_mut().interact_size.y = height;
+    let open = theme::is_open(ui.ctx(), fold) != toggled;
+    if toggled {
+        theme::set_open(ui.ctx(), fold, open);
+    }
+    if on && open {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.add_space(3.0);
+        ui.indent("settings", |ui| {
+            match format.modes[0] {
+                Encoder::Hz => truehd(ui, &mut config.hz_opts),
+                Encoder::Dee => dee(ui, &mut config.dee_elements),
+                Encoder::Joc => joc(ui, &mut config.joc_opts),
+                Encoder::Dtsx => dts(ui, &mut config.dts_opts),
+                Encoder::Iamf | Encoder::IamfBed => iamf(ui, config),
+            };
+        });
+        ui.add_space(4.0);
+    }
+}
+
+/// A format's switch: on, the run writes a track of it. `modes` are the
+/// encoders that write it — the first is the one switched on, all of them
+/// go when it is switched off. The only format on cannot be switched off,
+/// since a run writes at least one track; whether the choice changed.
+fn format_switch(
+    ui: &mut Ui,
+    encoders: &mut Encoders,
+    modes: &[Encoder],
+    label: &str,
+    about: &str,
+) -> bool {
+    let mut on = modes.iter().any(|mode| encoders.contains(*mode));
+    let only = on && encoders.iter().all(|encoder| modes.contains(&encoder));
+    // The only one on is what the run writes: it cannot be switched off, but
+    // it should not look as if it were.
+    let faded = std::mem::replace(&mut ui.visuals_mut().disabled_alpha, 0.8);
+    let switch = ui
+        .add_enabled_ui(!only, |ui| {
+            let name = if on {
+                theme::title(label)
+            } else {
+                RichText::new(label)
+            };
+            theme::checkbox(ui, &mut on, name)
+        })
+        .inner
+        .on_hover_text(about)
+        .on_disabled_hover_text(format!(
+            "{about} — the only format chosen, and a run writes at least one track"
+        ));
+    ui.visuals_mut().disabled_alpha = faded;
+    if !switch.changed() {
+        return false;
+    }
+    if on {
+        return encoders.set(modes[0], true);
+    }
+    // Every one of them, not up to the first that was on.
+    let mut changed = false;
+    for mode in modes {
+        changed |= encoders.set(*mode, false);
+    }
+    changed
+}
+
+/// What a format is set to, in the words of its menus, for its folded row:
+/// what decides the file first, then what differs from the usual, then how
+/// many options it has that no control shows. An error when its options do
+/// not read, which would stop the run.
+fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
+    let gpu = |options: &str| match option_value(options, "--gpu") {
+        Some(gpu) => format!("GPU ({gpu})"),
+        None => "CPU".to_string(),
+    };
+    let rate = |options: &str, choices: Choices| {
+        let shown = shown(options, "--bitrate", choices);
+        if shown.parse::<f64>().is_ok() {
+            format!("{shown} kbit/s")
+        } else {
+            shown
+        }
+    };
+    let dialogue =
+        |options: &str| option_value(options, "--dialnorm").map(|l| format!("dialogue {l} dB"));
+    let drc = |options: &str, choices: Choices| {
+        option_value(options, "--drc")
+            .map(|_| format!("range: {}", shown(options, "--drc", choices)))
+    };
+    let mut parts = Vec::new();
+    let (options, known): (&str, &[&str]) = match encoder {
+        Encoder::Hz => {
+            let options = config.hz_opts.as_str();
+            parts.push("lossless".to_string());
+            match effort(options) {
+                "" => {}
+                flag => parts.push(format!("{} search", effort_label(flag))),
+            }
+            if has_switch(options, "--presentations") {
+                parts.push("2.0, 5.1 and 7.1 folds".into());
+            }
+            parts.extend(drc(options, HZ_DRC));
+            parts.push(gpu(options));
+            let known = &["--presentations", "--fast", "--thorough", "--drc", "--gpu"];
+            (options, known)
+        }
+        Encoder::Dee => {
+            let elements = elements_label(config.dee_elements);
+            parts.extend(["lossless".to_string(), format!("elements: {elements}")]);
+            ("", &[])
+        }
+        Encoder::Joc => {
+            let options = config.joc_opts.as_str();
+            parts.push(rate(options, JOC_RATES));
+            parts.extend(dialogue(options));
+            parts.push(gpu(options));
+            (options, &["--bitrate", "--dialnorm", "--gpu"])
+        }
+        Encoder::Dtsx => {
+            let options = config.dts_opts.as_str();
+            parts.push(shown(options, "--layout", DTS_LAYOUTS));
+            parts.push(shown(options, "--bits", DTS_BITS));
+            parts.push(gpu(options));
+            (options, &["--layout", "--bits", "--gpu"])
+        }
+        Encoder::Iamf | Encoder::IamfBed => {
+            let options = config.iamf_opts.as_str();
+            if names_codec(options) {
+                parts.push("codec set in the options".into());
+            } else {
+                let codecs = config.iamf_codecs.iter().map(|codec| match codec {
+                    IamfCodec::Flac => format!("FLAC, {}", bits_label(config.iamf_bits)),
+                    IamfCodec::Opus => format!("Opus, {} kbit/s a channel", config.iamf_bitrate),
+                    IamfCodec::Lpcm => codec.label().to_string(),
+                });
+                parts.push(codecs.collect::<Vec<_>>().join(" + "));
+            }
+            let on = |mode| config.encoders.contains(mode);
+            parts.push(
+                match (on(Encoder::Iamf), on(Encoder::IamfBed)) {
+                    (true, true) => "voices on the objects, and on the bed",
+                    (false, true) => "voices on the bed",
+                    _ => "voices on the objects",
+                }
+                .into(),
+            );
+            if option_value(options, "--headphones").is_some() {
+                parts.push(shown(options, "--headphones", HEADPHONES));
+            }
+            (options, &["--headphones", "--codec", "--bitrate", "--bits"])
+        }
+    };
+    let words = split(options).map_err(|why| why.to_string())?;
+    let others = words
+        .iter()
+        .filter(|word| word.starts_with("--"))
+        .filter(|word| !known.contains(&word.split('=').next().unwrap_or(word)))
+        .count();
+    match others {
+        0 => {}
+        1 => parts.push("+ 1 option".into()),
+        n => parts.push(format!("+ {n} options")),
+    }
+    Ok(parts.join(" · "))
+}
+
+const HZ_DRC: Choices = &[(None, "measured"), (Some("off"), "not stated")];
+
+const HEADPHONES: Choices = &[
+    (None, "stereo fold"),
+    (Some("binaural"), "binaural rendering"),
+];
+
+/// The flag of the search asked for, empty for the normal one.
+fn effort(options: &str) -> &'static str {
+    match (
+        has_switch(options, "--fast"),
+        has_switch(options, "--thorough"),
+    ) {
+        (true, false) => "--fast",
+        (false, true) => "--thorough",
+        _ => "",
+    }
+}
+
+fn effort_label(effort: &str) -> &'static str {
+    match effort {
+        "--fast" => "fast",
+        "--thorough" => "thorough",
+        _ => "normal",
     }
 }
 
 fn truehd(ui: &mut Ui, options: &mut String) {
-    ui.horizontal_wrapped(|ui| {
-        switch(
-            ui,
-            options,
-            "--presentations",
-            "2.0, 5.1 and 7.1 folds",
-            "a decoder that stops before the objects plays a real fold of them",
-        );
-        ui.label("Search");
-        let before = match (
-            has_switch(options, "--fast"),
-            has_switch(options, "--thorough"),
-        ) {
-            (true, false) => "--fast",
-            (false, true) => "--thorough",
-            _ => "",
-        };
+    theme::row(ui, "Search", |ui| {
+        let before = effort(options);
         let mut effort = before;
         let mut picked = false;
-        let label = |effort: &str| match effort {
-            "--fast" => "fast",
-            "--thorough" => "thorough",
-            _ => "normal",
-        };
         egui::ComboBox::from_id_salt("hz-effort")
-            .selected_text(label(effort))
+            .width(theme::MENU_WIDTH)
+            .selected_text(effort_label(effort))
             .show_ui(ui, |ui| {
                 for choice in ["--fast", "", "--thorough"] {
                     picked |= ui
-                        .selectable_value(&mut effort, choice, label(choice))
+                        .selectable_value(&mut effort, choice, effort_label(choice))
                         .clicked();
                 }
             })
@@ -118,15 +420,24 @@ fn truehd(ui: &mut Ui, options: &mut String) {
                 set_switch(options, flag, effort == flag);
             }
         }
-        menu(
+    });
+    menu(
+        ui,
+        options,
+        "Dynamic range",
+        "--drc",
+        HZ_DRC,
+        "what a decoder set to a night mode goes by; the sound that is coded is the same",
+    );
+    menu(ui, options, "Runs on", "--gpu", GPU, GPU_ABOUT);
+    theme::row(ui, "Folds", |ui| {
+        switch(
             ui,
             options,
-            "Dynamic range",
-            "--drc",
-            &[(None, "measured"), (Some("off"), "not stated")],
-            "what a decoder set to a night mode goes by; the sound that is coded is the same",
+            "--presentations",
+            "2.0, 5.1 and 7.1",
+            "a decoder that stops before the objects plays a real fold of them",
         );
-        menu(ui, options, "On", "--gpu", GPU, GPU_ABOUT);
     });
     free(
         ui,
@@ -136,18 +447,21 @@ fn truehd(ui: &mut Ui, options: &mut String) {
     )
 }
 
-fn dee(ui: &mut Ui, elements: &mut Option<u32>) {
-    let label = |elements: Option<u32>| match elements {
+fn elements_label(elements: Option<u32>) -> String {
+    match elements {
         None => "as many as the original".to_string(),
         Some(n) => n.to_string(),
-    };
-    ui.horizontal(|ui| {
-        ui.label("Elements");
+    }
+}
+
+fn dee(ui: &mut Ui, elements: &mut Option<u32>) {
+    theme::row(ui, "Elements", |ui| {
         egui::ComboBox::from_id_salt("dee-elements")
-            .selected_text(label(*elements))
+            .width(theme::MENU_WIDTH)
+            .selected_text(elements_label(*elements))
             .show_ui(ui, |ui| {
                 for choice in std::iter::once(None).chain(DEE_ELEMENTS.map(Some)) {
-                    ui.selectable_value(elements, choice, label(choice));
+                    ui.selectable_value(elements, choice, elements_label(choice));
                 }
             })
             .response
@@ -159,26 +473,23 @@ fn dee(ui: &mut Ui, elements: &mut Option<u32>) {
 }
 
 fn joc(ui: &mut Ui, options: &mut String) {
-    ui.horizontal_wrapped(|ui| {
-        menu(
-            ui,
-            options,
-            "Bitrate",
-            "--bitrate",
-            JOC_RATES,
-            "of the whole track, the 5.1 core and the objects; streaming services use 768 at \
-             most. Any other rate up to 1024 goes in the options. Other than 768, the file is \
-             named for it, …-joc-640.mka",
-        );
-        level(
-            ui,
-            options,
-            "state a dialogue level",
-            "by which a decoder sets how loud it plays; not stated, it is −31, which turns \
-             nothing down",
-        );
-        menu(ui, options, "On", "--gpu", GPU, GPU_ABOUT);
-    });
+    menu(
+        ui,
+        options,
+        "Bitrate",
+        "--bitrate",
+        JOC_RATES,
+        "of the whole track, the 5.1 core and the objects; streaming services use 768 at most. \
+         Any other rate up to 1024 goes in the options. Other than 768, the file is named for \
+         it, …-joc-640.mka",
+    );
+    level(
+        ui,
+        options,
+        "by which a decoder sets how loud it plays; not stated, it is −31, which turns nothing \
+         down",
+    );
+    menu(ui, options, "Runs on", "--gpu", GPU, GPU_ABOUT);
     free(
         ui,
         options,
@@ -188,92 +499,69 @@ fn joc(ui: &mut Ui, options: &mut String) {
 }
 
 fn dts(ui: &mut Ui, options: &mut String) {
-    ui.horizontal_wrapped(|ui| {
-        let speakers = menu(
+    let speakers = menu(
+        ui,
+        options,
+        "Speakers",
+        "--layout",
+        DTS_LAYOUTS,
+        "what the scene is rendered to; without the heights it is DTS-HD Master Audio and no \
+         DTS:X",
+    );
+    let x = dts_is_x(options);
+    if speakers && x {
+        // The heights need all 24 bits; 16 would be refused.
+        set_option(options, "--bits", None);
+    }
+    ui.add_enabled_ui(!x, |ui| {
+        menu(
             ui,
             options,
-            "Speakers",
-            "--layout",
-            &[
-                (None, "7.1.4, DTS:X"),
-                (Some("7.1"), "7.1, DTS-HD MA"),
-                (Some("5.1"), "5.1, DTS-HD MA"),
-            ],
-            "what the scene is rendered to; without the heights it is DTS-HD Master Audio and \
-             no DTS:X",
+            "Depth",
+            "--bits",
+            DTS_BITS,
+            "of the lossless layer; 7.1.4 is 24 bits",
         );
-        let x = dts_is_x(options);
-        if speakers && x {
-            // The heights need all 24 bits; 16 would be refused.
-            set_option(options, "--bits", None);
-        }
-        ui.add_enabled_ui(!x, |ui| {
-            menu(
-                ui,
-                options,
-                "Depth",
-                "--bits",
-                &[(None, "24 bits"), (Some("16"), "16 bits")],
-                "of the lossless layer; 7.1.4 is 24 bits",
-            );
-        });
-        menu(ui, options, "On", "--gpu", GPU, GPU_ABOUT);
     });
+    menu(ui, options, "Runs on", "--gpu", GPU, GPU_ABOUT);
     free(ui, options, "harlettizer dts", "--adpcm, --core-residual")
 }
 
-fn iamf_block(ui: &mut Ui, config: &mut Config) {
-    ui.horizontal_wrapped(|ui| {
-        let before = IamfModes::of(&config.encoders);
-        let mut modes = before;
-        ui.label("Voices");
-        ui.radio_value(&mut modes, IamfModes::Objects, "panned onto the objects")
-            .on_hover_text(
-                "the same objects as the TrueHD overlay, the voices projected onto them the same \
-                 way, under the same guards",
-            );
-        ui.radio_value(&mut modes, IamfModes::Bed, "on the bed")
-            .on_hover_text(
-                "the voices put on the fixed bed, the original's other objects left independent; \
-                 written beside the other, as …-iamf-bed.mka",
-            );
-        ui.radio_value(&mut modes, IamfModes::Both, "both")
-            .on_hover_text("a track of each, from the same run");
-        if modes != before {
-            modes.choose(&mut config.encoders);
-        }
-    });
+fn iamf(ui: &mut Ui, config: &mut Config) {
     // Options that say what to code with say it for the one track there is.
     let free_codec = names_codec(&config.iamf_opts);
     ui.add_enabled_ui(!free_codec, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Codec");
-            codec_switch(
-                ui,
-                config,
-                IamfCodec::Flac,
-                "lossless, about half the size of the samples",
-            );
-            ui.add_enabled_ui(config.iamf_codecs.contains(IamfCodec::Flac), |ui| {
-                egui::ComboBox::from_id_salt("flac-bits")
-                    .selected_text(bits_label(config.iamf_bits))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut config.iamf_bits, None, bits_label(None))
+        theme::row_stacked(ui, "Codecs", |ui| {
+            ui.horizontal(|ui| {
+                codec_switch(
+                    ui,
+                    config,
+                    IamfCodec::Flac,
+                    "lossless, about half the size of the samples",
+                );
+                ui.add_enabled_ui(config.iamf_codecs.contains(IamfCodec::Flac), |ui| {
+                    egui::ComboBox::from_id_salt("flac-bits")
+                        .width(150.0)
+                        .selected_text(bits_label(config.iamf_bits))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut config.iamf_bits, None, bits_label(None))
                             .on_hover_text(
                                 "measured on the original: 16 for a master at 16 bits or fewer, \
                                  24 otherwise; FLAC drops the bits no sample sets",
                             );
-                        for bits in IAMF_BITS {
-                            ui.selectable_value(
-                                &mut config.iamf_bits,
-                                Some(bits),
-                                bits_label(Some(bits)),
-                            );
-                        }
-                    })
-                    .response
-                    .on_disabled_hover_text("FLAC only: Opus has no depth");
+                            for bits in IAMF_BITS {
+                                ui.selectable_value(
+                                    &mut config.iamf_bits,
+                                    Some(bits),
+                                    bits_label(Some(bits)),
+                                );
+                            }
+                        })
+                        .response
+                        .on_disabled_hover_text("FLAC only: Opus has no depth");
+                });
             });
+            ui.horizontal(|ui| {
             codec_switch(
                 ui,
                 config,
@@ -283,40 +571,60 @@ fn iamf_block(ui: &mut Ui, config: &mut Config) {
             );
             let bitrate = config.iamf_bitrate;
             ui.add_enabled(
-                config.iamf_codecs.contains(IamfCodec::Opus),
-                egui::DragValue::new(&mut config.iamf_bitrate)
-                    .range(holding(6..=256, bitrate))
-                    .speed(1.0)
-                    .suffix(" kbit/s a channel"),
-            )
-            .on_hover_text(
-                "a coupled pair is coded at twice it and the LFE at a quarter: 64 puts a \
+                    config.iamf_codecs.contains(IamfCodec::Opus),
+                    egui::DragValue::new(&mut config.iamf_bitrate)
+                        .range(holding(6..=256, bitrate))
+                        .speed(1.0)
+                        .suffix(" kbit/s a channel"),
+                )
+                .on_hover_text(
+                    "a coupled pair is coded at twice it and the LFE at a quarter: 64 puts a \
                      7.1.4 bed at about 720 kbit/s; YouTube's IAMF runs at about 46",
-            )
-            .on_disabled_hover_text("Opus only: FLAC is lossless");
+                )
+                .on_disabled_hover_text("Opus only: FLAC is lossless");
+            });
         });
     });
     if free_codec {
-        ui.weak(
+        theme::note(
+            ui,
             "the options below say what to code with (--codec, --bitrate or --bits): one track, \
              whatever is chosen above",
         );
     } else if config.iamf_codecs.only().is_none() {
-        ui.weak("a track in each codec");
+        theme::note(ui, "a track in each codec");
     }
-    ui.horizontal_wrapped(|ui| {
-        menu(
+    theme::row_stacked(ui, "Voices", |ui| {
+        let before = IamfModes::of(&config.encoders);
+        let mut modes = before;
+        theme::radio(
             ui,
-            &mut config.iamf_opts,
-            "Headphones",
-            "--headphones",
-            &[
-                (None, "stereo fold"),
-                (Some("binaural"), "binaural rendering"),
-            ],
-            "what a decoder playing to headphones does with the bed",
+            &mut modes,
+            IamfModes::Objects,
+            "panned onto the objects",
+        )
+        .on_hover_text(
+            "the same objects as the TrueHD overlay, the voices projected onto them the same way, \
+             under the same guards",
         );
+        theme::radio(ui, &mut modes, IamfModes::Bed, "on the bed").on_hover_text(
+            "the voices put on the fixed bed, the original's other objects left independent; \
+             written beside the other, as …-iamf-bed.mka",
+        );
+        theme::radio(ui, &mut modes, IamfModes::Both, "both")
+            .on_hover_text("a track of each, from the same run");
+        if modes != before {
+            modes.choose(&mut config.encoders);
+        }
     });
+    menu(
+        ui,
+        &mut config.iamf_opts,
+        "Headphones",
+        "--headphones",
+        HEADPHONES,
+        "what a decoder playing to headphones does with the bed",
+    );
     free(
         ui,
         &mut config.iamf_opts,
@@ -332,10 +640,12 @@ fn codec_switch(ui: &mut Ui, config: &mut Config, codec: IamfCodec, about: &str)
     let codecs = &mut config.iamf_codecs;
     let mut on = codecs.contains(codec);
     let switch = ui
-        .add_enabled(
-            codecs.only() != Some(codec),
-            egui::Checkbox::new(&mut on, codec.label()),
-        )
+        .add_enabled_ui(codecs.only() != Some(codec), |ui| {
+            // Both as wide, so what each is set to lines up.
+            ui.set_min_width(58.0);
+            theme::checkbox(ui, &mut on, codec.label())
+        })
+        .inner
         .on_hover_text(about)
         .on_disabled_hover_text(format!("{about} — the only codec chosen"));
     if switch.changed() {
@@ -351,9 +661,20 @@ fn bits_label(bits: Option<u32>) -> String {
     }
 }
 
-/// A menu of an option's values; whether one was chosen, be it the one
-/// shown: the default takes out a flag left without its value too. A value
-/// typed by hand that is not among them is shown as it is.
+/// What a menu shows for an option: its choice's name, or the value typed
+/// by hand that is not among them, as it is.
+fn shown(options: &str, flag: &str, choices: Choices) -> String {
+    let value = option_value(options, flag);
+    choices
+        .iter()
+        .find(|(choice, _)| *choice == value.as_deref())
+        .map(|(_, name)| name.to_string())
+        .or(value)
+        .unwrap_or_default()
+}
+
+/// A row with a menu of an option's values; whether one was chosen, be it the
+/// one shown: the default takes out a flag left without its value too.
 fn menu(
     ui: &mut Ui,
     options: &mut String,
@@ -362,27 +683,22 @@ fn menu(
     choices: Choices,
     about: &str,
 ) -> bool {
-    let before = option_value(options, flag);
-    let mut chosen = before.clone();
+    let mut chosen = option_value(options, flag);
     let mut picked = false;
-    let shown = choices
-        .iter()
-        .find(|(value, _)| *value == before.as_deref())
-        .map(|(_, name)| name.to_string())
-        .or(before.clone())
-        .unwrap_or_default();
-    ui.label(label);
-    egui::ComboBox::from_id_salt(flag)
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
-            for (value, name) in choices {
-                picked |= ui
-                    .selectable_value(&mut chosen, value.map(str::to_string), *name)
-                    .clicked();
-            }
-        })
-        .response
-        .on_hover_text(about);
+    theme::row(ui, label, |ui| {
+        egui::ComboBox::from_id_salt(flag)
+            .width(theme::MENU_WIDTH)
+            .selected_text(shown(options, flag, choices))
+            .show_ui(ui, |ui| {
+                for (value, name) in choices {
+                    picked |= ui
+                        .selectable_value(&mut chosen, value.map(str::to_string), *name)
+                        .clicked();
+                }
+            })
+            .response
+            .on_hover_text(about);
+    });
     if picked {
         set_option(options, flag, chosen.as_deref());
     }
@@ -392,7 +708,10 @@ fn menu(
 /// The switch of a flag that takes no value.
 fn switch(ui: &mut Ui, options: &mut String, flag: &str, label: &str, about: &str) {
     let mut on = has_switch(options, flag);
-    if ui.checkbox(&mut on, label).on_hover_text(about).changed() {
+    let changed = theme::checkbox(ui, &mut on, label)
+        .on_hover_text(about)
+        .changed();
+    if changed {
         set_switch(options, flag, on);
     }
 }
@@ -413,56 +732,154 @@ fn holding<T: PartialOrd + Copy>(range: RangeInclusive<T>, value: T) -> RangeInc
 }
 
 /// `--dialnorm`, left out until it is switched on.
-fn level(ui: &mut Ui, options: &mut String, label: &str, about: &str) {
+fn level(ui: &mut Ui, options: &mut String, about: &str) {
     const FLAG: &str = "--dialnorm";
     /// Where a dialogue level stated by hand starts from: a film's.
     const USUAL: &str = "-27";
-    let stated = option_value(options, FLAG);
-    let mut on = stated.is_some();
-    if ui.checkbox(&mut on, label).on_hover_text(about).changed() {
-        set_option(options, FLAG, on.then_some(USUAL));
-    }
-    let stated = option_value(options, FLAG).and_then(|v| v.parse::<f64>().ok());
-    if let Some(mut value) = stated.filter(|value| value.is_finite()) {
-        let range = holding(-31.0..=-1.0, value);
-        let drag = ui.add(
-            egui::DragValue::new(&mut value)
-                .range(range)
-                .speed(0.2)
-                .max_decimals(0)
-                // As it is typed: rounded here, it would be when left.
-                .custom_formatter(|value, _| value.to_string())
-                .suffix(" dB"),
-        );
-        if drag.changed() {
-            set_option(options, FLAG, Some(&format!("{value:.0}")));
+    let mut on = option_value(options, FLAG).is_some();
+    theme::row(ui, "Dialogue level", |ui| {
+        if theme::checkbox(ui, &mut on, "stated")
+            .on_hover_text(about)
+            .changed()
+        {
+            set_option(options, FLAG, on.then_some(USUAL));
         }
+        let stated = option_value(options, FLAG).and_then(|v| v.parse::<f64>().ok());
+        if let Some(mut value) = stated.filter(|value| value.is_finite()) {
+            let range = holding(-31.0..=-1.0, value);
+            let drag = ui.add(
+                egui::DragValue::new(&mut value)
+                    .range(range)
+                    .speed(0.2)
+                    .max_decimals(0)
+                    // As it is typed: rounded here, it would be when left.
+                    .custom_formatter(|value, _| value.to_string())
+                    .suffix(" dB"),
+            );
+            if drag.changed() {
+                set_option(options, FLAG, Some(&format!("{value:.0}")));
+            }
+        }
+    });
+}
+
+/// The options as they are handed over, to read and to complete: folded,
+/// with what they are beside, unless they do not read.
+fn free(ui: &mut Ui, options: &mut String, command: &str, more: &str) {
+    let id = free_fold(command);
+    let error = split(options).err().map(|why| why.to_string());
+    if error.is_some() {
+        theme::set_open(ui.ctx(), id, true);
+    }
+    let preview = options.clone();
+    theme::fold(ui, id, "Options", &preview, |ui| {
+        let field = egui::TextEdit::singleline(options)
+            .id_salt(command)
+            .font(egui::TextStyle::Monospace)
+            .hint_text("the encoder's defaults")
+            .margin(egui::vec2(8.0, 5.0))
+            .desired_width(f32::INFINITY);
+        ui.add(field);
+        theme::note(
+            ui,
+            format!(
+                "Passed to `{command}` as they are; the controls above write theirs here. Also: \
+                 {more}."
+            ),
+        );
+    });
+    if let Some(why) = error {
+        ui.colored_label(palette(ui).error, why);
     }
 }
 
-/// The options as they are handed over, to read and to complete.
-fn free(ui: &mut Ui, options: &mut String, command: &str, more: &str) {
-    ui.horizontal(|ui| {
-        ui.label("Options");
-        ui.add(
-            egui::TextEdit::singleline(options)
-                .id_salt(command)
-                .hint_text("the encoder's defaults")
-                .desired_width(360.0),
+/// Where the fold of a command's options is remembered.
+fn free_fold(command: &str) -> Id {
+    Id::new(("options", command))
+}
+
+/// The label of the DTS switch and what it says of it, for the
+/// configuration's `dts_opts`: a layout named
+/// there leaves the DTS:X extension out.
+fn dts_format(dts_opts: &str) -> (&'static str, &'static str) {
+    if dts_is_x(dts_opts) {
+        ("DTS:X", DTS_X)
+    } else {
+        (
+            "DTS-HD MA",
+            "DTS-HD Master Audio without the DTS:X extension, by harlettizer: the \
+             configuration's dts_opts name a layout that has none, and the scene is rendered \
+             to its channels, lossless; without --layout there it is DTS:X, 7.1.4",
         )
-        .on_hover_text(format!(
-            "passed to `{command}` as they are; the controls above write theirs here. Also: \
-                 {more}"
-        ))
-    });
-    if let Err(why) = split(options) {
-        ui.colored_label(Color32::from_rgb(230, 90, 80), why.to_string());
+    }
+}
+
+/// Which of IAMF's two modes a run writes, as the Film tab's choice shows
+/// them: one, the other, or a track of each — which a configuration may
+/// name too, and the choice must not hide.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum IamfModes {
+    Objects,
+    Bed,
+    Both,
+}
+
+impl IamfModes {
+    /// What `encoders` names; the overlay when it names no IAMF, which is
+    /// what its switch turns on.
+    fn of(encoders: &Encoders) -> Self {
+        match (
+            encoders.contains(Encoder::Iamf),
+            encoders.contains(Encoder::IamfBed),
+        ) {
+            (true, true) => Self::Both,
+            (false, true) => Self::Bed,
+            _ => Self::Objects,
+        }
+    }
+
+    /// Make `encoders` name these modes, each staying where it stood among
+    /// the others: one takes the other's place, a second goes in beside
+    /// the first, and the one given up goes out.
+    fn choose(self, encoders: &mut Encoders) {
+        match self {
+            Self::Both => {
+                encoders.set(Encoder::Iamf, true);
+                encoders.set(Encoder::IamfBed, true);
+            }
+            Self::Objects | Self::Bed => {
+                let (kept, dropped) = if self == Self::Objects {
+                    (Encoder::Iamf, Encoder::IamfBed)
+                } else {
+                    (Encoder::IamfBed, Encoder::Iamf)
+                };
+                if !encoders.replace(dropped, kept) {
+                    encoders.set(dropped, false);
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    /// Unfold every setting and every field of options.
+    fn unfold(ctx: &egui::Context) {
+        for format in &FORMATS {
+            theme::set_open(ctx, format.fold(), true);
+        }
+        for command in [
+            "harlettizer encode",
+            "harlettizer ac3 --eac3 --joc",
+            "harlettizer dts",
+            "harlettizer iamf",
+        ] {
+            theme::set_open(ctx, free_fold(command), true);
+        }
+    }
 
     /// Every block drawn at once, several frames: no two controls share an
     /// identity (egui paints a warning over those that do), and drawing
@@ -478,12 +895,14 @@ mod tests {
         };
         let before = config.clone();
         let ctx = egui::Context::default();
+        theme::install(&ctx);
+        unfold(&ctx);
         let mut texts = Vec::new();
         for _ in 0..3 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1000.0, 2000.0),
+                    egui::vec2(600.0, 3000.0),
                 )),
                 ..Default::default()
             };
@@ -504,6 +923,12 @@ mod tests {
         assert_eq!(shown("IAMF"), 1);
         assert_eq!(shown("700"), 1);
         assert_eq!(shown("a track in each codec"), 1);
+        // Every one of them was there to be drawn: a field of options each.
+        let fields = texts
+            .iter()
+            .filter(|text| text.starts_with("Passed to"))
+            .count();
+        assert_eq!(fields, 4, "{texts:?}");
         assert!(
             !texts.iter().any(|text| text.contains("ID clash")
                 || text.contains("use of widget ID")
@@ -616,6 +1041,8 @@ mod tests {
             };
             let before = config.clone();
             let ctx = egui::Context::default();
+            theme::install(&ctx);
+            unfold(&ctx);
             let frame = |config: &mut Config, events| {
                 let input = egui::RawInput {
                     events,
@@ -675,6 +1102,8 @@ mod tests {
             joc_opts: "--dialnorm -2".into(),
             ..Config::default()
         };
+        theme::install(&ctx);
+        unfold(&ctx);
         let mut edit = None;
         let mut frame = |config: &mut Config, events| {
             let mut saved = false;
@@ -737,5 +1166,156 @@ mod tests {
         }
         // Four fields of options, a bitrate and a dialogue level.
         assert_eq!(fields.len(), 6);
+    }
+
+    /// A folded format says what decides its file, and what no control
+    /// shows; options that do not read are said rather than hidden.
+    #[test]
+    fn a_folded_format_says_what_it_is_set_to() {
+        let mut config = Config {
+            encoders: "hz,joc,iamf".parse().unwrap(),
+            iamf_codecs: "flac,opus".parse().unwrap(),
+            iamf_bitrate: 96,
+            hz_opts: "--thorough --gpu hip --fold-depth 3 --curves=x".into(),
+            joc_opts: "--bitrate 700 --dialnorm -24".into(),
+            dts_opts: "--layout 7.1 --bits 16".into(),
+            ..Config::default()
+        };
+        let said = |config: &Config, encoder| summary(encoder, config).unwrap();
+        assert_eq!(
+            said(&config, Encoder::Hz),
+            "lossless · thorough search · GPU (hip) · + 2 options"
+        );
+        assert_eq!(
+            said(&config, Encoder::Joc),
+            "700 kbit/s · dialogue -24 dB · CPU"
+        );
+        assert_eq!(
+            said(&config, Encoder::Dtsx),
+            "7.1, DTS-HD MA · 16 bits · CPU"
+        );
+        assert_eq!(
+            said(&config, Encoder::Iamf),
+            "FLAC, the source's depth + Opus, 96 kbit/s a channel · voices on the objects"
+        );
+        config.iamf_opts = "--codec opus --bitrate 48".into();
+        assert_eq!(
+            said(&config, Encoder::Iamf),
+            "codec set in the options · voices on the objects"
+        );
+        config.joc_opts = "--bitrate '700".into();
+        assert!(summary(Encoder::Joc, &config).is_err());
+    }
+
+    #[test]
+    fn every_encoder_has_its_row() {
+        for encoder in "hz,dee,joc,dtsx,iamf,iamf-bed"
+            .parse::<Encoders>()
+            .unwrap()
+            .iter()
+        {
+            let rows = FORMATS.iter().filter(|f| f.modes.contains(&encoder));
+            assert_eq!(rows.count(), 1, "{encoder:?}");
+        }
+    }
+
+    /// Click the switch of the format `modes` write, drawn alone, and say
+    /// whether the click changed the choice.
+    fn click(encoders: &mut Encoders, modes: &[Encoder]) -> bool {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut at = Pos2::ZERO;
+        let mut changed = false;
+        let button = |at, pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Laid out, pointed at, pressed, released, and once more for a
+        // click that is told a frame late.
+        for step in 0..5 {
+            let events = match step {
+                1 => vec![Event::PointerMoved(at)],
+                2 => vec![button(at, true)],
+                3 => vec![button(at, false)],
+                _ => Vec::new(),
+            };
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                // Inside the box of the switch, at its left end.
+                at = ui.cursor().min + egui::vec2(8.0, 8.0);
+                changed |= format_switch(ui, encoders, modes, "IAMF", "about");
+            });
+            // No renderer takes the font atlas here.
+            output.textures_delta.clear();
+        }
+        changed
+    }
+
+    #[test]
+    fn a_format_is_switched_on_beside_the_one_already_chosen() {
+        let iamf = [Encoder::Iamf, Encoder::IamfBed];
+        let mut encoders = Encoders::one(Encoder::Hz);
+        assert!(click(&mut encoders, &iamf));
+        // IAMF starts as the overlay, after the TrueHD track.
+        assert_eq!(encoders.as_slice(), [Encoder::Hz, Encoder::Iamf]);
+        // Off again, whichever of its modes were on.
+        let mut encoders: Encoders = "hz,iamf,iamf-bed".parse().unwrap();
+        assert!(click(&mut encoders, &iamf));
+        assert_eq!(encoders, Encoders::one(Encoder::Hz));
+    }
+
+    #[test]
+    fn the_only_format_chosen_cannot_be_switched_off() {
+        let mut encoders = Encoders::one(Encoder::Hz);
+        assert!(!click(&mut encoders, &[Encoder::Hz]));
+        assert_eq!(encoders, Encoders::one(Encoder::Hz));
+        // Both modes of the one format are still one format.
+        let mut encoders: Encoders = "iamf,iamf-bed".parse().unwrap();
+        assert!(!click(&mut encoders, &[Encoder::Iamf, Encoder::IamfBed]));
+        assert_eq!(encoders.len(), 2);
+        // With another beside it, it can.
+        let mut encoders: Encoders = "hz,dee".parse().unwrap();
+        assert!(click(&mut encoders, &[Encoder::Hz]));
+        assert_eq!(encoders, Encoders::one(Encoder::Dee));
+    }
+
+    #[test]
+    fn the_choice_of_iamf_modes_shows_and_keeps_what_the_configuration_names() {
+        let chosen = |from: &str, modes: IamfModes| {
+            let mut encoders: Encoders = from.parse().unwrap();
+            modes.choose(&mut encoders);
+            assert_eq!(IamfModes::of(&encoders), modes, "{from}");
+            encoders.codes()
+        };
+        // Both named by hand are shown as both, not as the first of them.
+        let both: Encoders = "iamf,iamf-bed".parse().unwrap();
+        assert_eq!(IamfModes::of(&both), IamfModes::Both);
+        assert_eq!(chosen("hz,iamf", IamfModes::Both), "hz+iamf+iamf-bed");
+        assert_eq!(chosen("hz,iamf,iamf-bed", IamfModes::Bed), "hz+iamf-bed");
+        assert_eq!(chosen("iamf,iamf-bed", IamfModes::Objects), "iamf");
+        // One mode for the other keeps its place: IAMF first stays first,
+        // and with it the film's default track.
+        assert_eq!(chosen("iamf,hz", IamfModes::Bed), "iamf-bed+hz");
+        assert_eq!(chosen("iamf-bed", IamfModes::Objects), "iamf");
+    }
+
+    #[test]
+    fn the_dts_switch_promises_the_extension_only_when_the_options_leave_it() {
+        for x in ["", "--layout 7.1.4", "--bits 16"] {
+            let (label, about) = dts_format(x);
+            assert_eq!(label, "DTS:X", "{x}");
+            assert!(about.contains("7.1.4"), "{about}");
+        }
+        for plain in ["--layout 7.1", "--layout=5.1"] {
+            let (label, about) = dts_format(plain);
+            assert_eq!(label, "DTS-HD MA", "{plain}");
+            assert!(about.contains("without the DTS:X extension"), "{about}");
+            assert!(about.contains("dts_opts"), "{about}");
+        }
     }
 }

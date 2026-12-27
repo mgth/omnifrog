@@ -13,6 +13,7 @@ mod child;
 mod edit;
 mod run;
 mod task;
+mod theme;
 mod view_film;
 mod view_formats;
 mod view_setup;
@@ -27,7 +28,7 @@ fn main() -> std::process::ExitCode {
     let film = first.map(std::path::PathBuf::from).filter(|p| p.is_file());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 780.0])
+            .with_inner_size([1040.0, 820.0])
             .with_min_inner_size([760.0, 560.0])
             .with_title("omnifrog")
             .with_drag_and_drop(true),
@@ -36,7 +37,10 @@ fn main() -> std::process::ExitCode {
     match eframe::run_native(
         "omnifrog",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, film)))),
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(&cc.egui_ctx, film)))
+        }),
     ) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

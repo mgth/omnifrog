@@ -3,7 +3,8 @@
 use crate::edit::Edit;
 use crate::run::{Kind, Run};
 use crate::task::{self, Request};
-use egui::Ui;
+use crate::theme::{self, icon, palette};
+use egui::{Button, RichText, Ui};
 use omnifrog_core::config::{Config, Inference};
 use omnifrog_core::doctor::{self, Check, Status};
 use omnifrog_core::models::Catalogue;
@@ -379,24 +380,22 @@ impl App {
         let Some(error) = &self.config_error else {
             return;
         };
-        ui.colored_label(
-            egui::Color32::from_rgb(230, 90, 80),
-            format!("Configuration: {error}"),
-        );
-        if self.config_detached {
-            let mut reload = false;
-            ui.horizontal_wrapped(|ui| {
+        let mut reload = false;
+        theme::banner(ui, Status::Missing, |ui| {
+            theme::state(ui, Status::Missing, format!("Configuration: {error}"));
+            if self.config_detached {
                 ui.label(format!(
-                    "Nothing is saved or run until this window reads {} again \
-                     (fix it first if it does not read; what was changed here \
-                     since is dropped):",
+                    "Nothing is saved or run until this window reads {} again (fix it first if \
+                     it does not read; what was changed here since is dropped).",
                     Config::path().display()
                 ));
-                reload = ui.button("Reload").clicked();
-            });
-            if reload {
-                self.reload_config();
+                reload = ui
+                    .button(theme::with_icon(icon::ARROWS_CLOCKWISE, "Reload"))
+                    .clicked();
             }
+        });
+        if reload {
+            self.reload_config();
         }
     }
 
@@ -565,17 +564,22 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("omnifrog");
-            ui.add_space(12.0);
-            ui.selectable_value(&mut self.tab, Tab::Film, "Film");
-            let setup_label = if self.checks.is_some() && !self.ready() {
-                "Setup ⚠"
-            } else {
-                "Setup"
-            };
-            ui.selectable_value(&mut self.tab, Tab::Setup, setup_label);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let p = palette(ui);
+        let incomplete = self.checks.is_some() && !self.ready();
+        let mut tab = self.tab;
+        egui::Sides::new().height(30.0).show(
+            ui,
+            |ui| {
+                ui.label(theme::title("omnifrog").size(18.0).color(p.strong));
+                ui.add_space(10.0);
+                tab_button(ui, &mut tab, Tab::Film, icon::FILM_STRIP, "Film");
+                tab_button(ui, &mut tab, Tab::Setup, icon::SLIDERS_HORIZONTAL, "Setup");
+                if incomplete {
+                    ui.label(RichText::new(icon::WARNING).size(16.0).color(p.warn))
+                        .on_hover_text("the setup is not complete");
+                }
+            },
+            |ui| {
                 // Right to left: the other machines come after this one.
                 let ready = self.remotes_ready();
                 if !ready.is_empty() {
@@ -588,15 +592,35 @@ impl App {
                         1 => "+ 1 other machine".to_string(),
                         n => format!("+ {n} other machines"),
                     };
+                    let label = theme::with_icon(icon::DESKTOP_TOWER, &label);
                     ui.weak(label).on_hover_text(hover);
+                    ui.add_space(6.0);
                 }
                 if let Some((device, _)) = &self.device {
-                    ui.weak(device.describe());
+                    let device = theme::with_icon(icon::GRAPHICS_CARD, &device.describe());
+                    ui.add(egui::Label::new(RichText::new(&device).color(p.muted)).truncate())
+                        .on_hover_text("what the models run on here");
                 } else {
                     ui.spinner();
                 }
-            });
-        });
+            },
+        );
+        self.tab = tab;
+    }
+}
+
+fn tab_button(ui: &mut Ui, current: &mut Tab, tab: Tab, icon: &str, name: &str) {
+    let on = *current == tab;
+    let p = palette(ui);
+    let text = theme::with_icon(icon, name);
+    let text = if on {
+        theme::title(text).color(p.accent)
+    } else {
+        RichText::new(text)
+    };
+    let button = Button::selectable(on, text).min_size(egui::vec2(84.0, 30.0));
+    if ui.add(button).clicked() {
+        *current = tab;
     }
 }
 
@@ -617,21 +641,24 @@ impl eframe::App for App {
             self.open_many(dropped);
         }
 
-        egui::Panel::top("top-bar").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.top_bar(ui);
-            ui.add_space(2.0);
-        });
+        egui::Panel::top("top-bar")
+            .frame(theme::bar(ui))
+            .show(ui, |ui| self.top_bar(ui));
+        // Start at the very bottom, so that it stays where it is when a run
+        // opens its panel above it.
+        if self.tab == Tab::Film && crate::view_film::can_ask(self) {
+            egui::Panel::bottom("start")
+                .frame(theme::bar(ui))
+                .show(ui, |ui| crate::view_film::start_bar(self, ui));
+        }
+        let mut dismissed = false;
         if let Some(run) = &mut self.run {
             egui::Panel::bottom("run")
                 .resizable(true)
-                .default_size(170.0)
+                .default_size(190.0)
                 .min_size(90.0)
-                .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    run.ui(ui);
-                    ui.add_space(4.0);
-                });
+                .frame(theme::bar(ui))
+                .show(ui, |ui| dismissed = run.ui(ui));
             // Time moves while the worker is quiet: the clock and the
             // estimate have to be redrawn anyway.
             if run.active() {
@@ -639,14 +666,25 @@ impl eframe::App for App {
                     .request_repaint_after(std::time::Duration::from_millis(500));
             }
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| match self.tab {
-                    Tab::Film => crate::view_film::ui(self, ui),
-                    Tab::Setup => crate::view_setup::ui(self, ui),
-                });
-        });
+        if dismissed {
+            self.run = None;
+        }
+        egui::CentralPanel::default()
+            .frame(theme::page(ui))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(match self.tab {
+                        Tab::Film => "film",
+                        Tab::Setup => "setup",
+                    })
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        theme::content(ui, |ui| match self.tab {
+                            Tab::Film => crate::view_film::ui(self, ui),
+                            Tab::Setup => crate::view_setup::ui(self, ui),
+                        });
+                    });
+            });
         if self.edit_left(tab, ui.ctx()) {
             self.save_config();
         }

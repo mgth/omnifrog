@@ -55,12 +55,12 @@ process.
    `omnifrog-gui`.
 3. **Setup.** On a machine that is not ready the window opens on this tab. It names the graphics
    card, lists what is installed and what is missing, with where to get a missing tool and a
-   *Choose…* for one that is not on `PATH`. *⚙ Set up automatically* builds the Python
+   *Choose…* for one that is not on `PATH`. *Set up automatically* builds the Python
    environment for the card and downloads the two separation models.
-4. **Film.** *Choose a film…*, or drop one on the window: the original and the dubbed track are
-   preselected. Choose the output and the format, then *▶ Start*. The run shows its six steps and
-   the time left; *Stop* ends it, and the next run of the same film picks up at the step it was
-   in. Once it is done, *Show in folder* opens where the track went.
+4. **Film.** *Choose films…*, or drop one on the window: the original and the dubbed track are
+   preselected. Choose the formats and the output, then *Start*, always in view at the bottom. The
+   run shows its six steps and the time left; *Stop* ends it, and the next run of the same film
+   picks up at the step it was in. Once it is done, *Show in folder* opens where the track went.
 
 The same from a command line is `omnifrog doctor`, `omnifrog setup` and `omnifrog dub film.mkv`,
 see [Commands](#commands).
@@ -75,27 +75,34 @@ would rather not type it:
   suit it: the largest pymss block the memory holds (600 s is about 15 GB), one window per batch,
   MSST below 4 GB. *Set up automatically* writes those settings (unless the configuration
   already has its own), builds the Python environment for that device (the same as `setup`) and
-  downloads the two models. It lists what `doctor` lists, with a *Choose…* for every tool and
-  where to get a missing one, the two models, and the work and model folders. A first launch on a
-  machine that is not ready opens on this tab. A missing encoder does not hold *Start* back:
-  only a run that has a stream to make with it is refused, before anything of it starts.
+  downloads the two models. It lists what `doctor` lists — what is missing first, what was found
+  folded on one line — with a *Choose…* for every tool and where to get a missing one, the two
+  models, and the work and model folders. A first launch on a machine that is not ready opens on
+  this tab. A missing encoder does not hold *Start* back: only a run that has a stream to make
+  with it is refused, before anything of it starts.
 - **Film.** Choose or drop a file: its audio tracks, the original and the dub preselected as
   `dub` would take them (a scene only as the original, a channel track only as the dub); `.mka`
   or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, E-AC-3
   with joint object coding, DTS:X, IAMF — the voices panned onto the objects or on the bed, or a
   track of each): a switch each, and the run writes a track for every one that is on; kept in the
-  configuration, as `encoder`. Each format that is on has a block of settings: the bitrate of
-  E-AC-3, IAMF's codecs, what TrueHD, DTS:X and the rest may be asked for. A control there writes
-  its option into the format's own `…_opts`, shown at the end of the block, where any other option
-  can be typed. Then the voices' offset, the duplicates, where the track goes, start over.
+  configuration, as `encoder`. Each format that is on says under its name what it is set to (its
+  bitrate, its codecs, what it runs on), and unfolds its settings with a click. A control there
+  writes its option into the format's own `…_opts`; *Options*, folded at the end of the settings,
+  shows them and takes any other. An option no control shows is counted under the format's name.
+  Then the voices' offset, the duplicates, where the track goes, start over.
   `omnifrog-gui FILM.mkv` opens with it.
-- **Progress.** The six steps, each with the time it took once it is done (those an earlier run
-  did are marked as such, with the time that run recorded), the current step's bar with an estimate
-  of the time left, a bar of its own for a step already under way beside it (the separation of the
-  original during the extraction, also marked ▶ in the steps), the whole run's bar weighted by what
-  each step costs, the elapsed time and the log. The times are the worker's: a window that was not on screen when the run ended still shows
-  how long the run took, not how long it was left unwatched. *Stop* ends the run with everything it started; the next run of the
-  same film picks up at the step it was in.
+- **Progress.** The six steps, each with the time it took once it is done (those an earlier run did
+  are marked as such, with the time that run recorded), the current step's bar with an estimate of
+  the time left, a bar of its own for a step already under way beside it (the separation of the
+  original during the extraction, also marked as under way in the steps), the whole run's bar
+  weighted by what each step costs, the elapsed time and the log. The times are the worker's: a
+  window that was not on screen when the run ended still shows how long the run took, not how long
+  it was left unwatched. *Stop* ends the run with everything it started; the next run of the same
+  film picks up at the step it was in.
+
+The window follows the system's light or dark theme. Its text is Adwaita Sans, cut down to the
+Latin, Greek and Cyrillic letters (SIL Open Font License, in `crates/gui/assets/fonts`), and its
+icons are Phosphor's (MIT), from the `egui-phosphor` crate.
 
 The long work — the setup, the downloads, a run — is done by a second copy of the program
 (`omnifrog-gui --worker`, one JSON request on its standard input, one reply per line on its
@@ -704,7 +711,7 @@ it. `.github/workflows/packages.yml` builds and tests it with the Linux AppImage
    there is no Wine on Windows. Each is looked for in the configuration, then in a `tools\` folder
    beside `omnifrog.exe`, then on `PATH`.
 4. **Omnifrog**, from the Start menu: its *Setup* tab says what steps 1 to 3 left missing, and
-   *⚙ Set up automatically* builds the venv (torch 2.10 for CUDA 12.8 and MSST, a few gigabytes)
+   *Set up automatically* builds the venv (torch 2.10 for CUDA 12.8 and MSST, a few gigabytes)
    and downloads the models. Then a film, as in [Getting started](#getting-started). From a
    command line, the same is:
 
