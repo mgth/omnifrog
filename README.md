@@ -257,7 +257,8 @@ The track is written beside the film unless `--out DIR` says otherwise, as
 `<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`: one dotted segment after the film's name, so
 everything before the last dot is still the film. It carries, as tags of the track,
 `OMNIFROG_DATE`, `OMNIFROG_MODELS`, `OMNIFROG_MANIFEST` (the job's parameters and measurements,
-without a path from the machine that made it) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
+without a path from the machine that made it: a path given in an encoder's options is there as its
+file name alone) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
 attachments, the new track (default), the original, and the dub as it was. With several encoders
 there is an `.mka` for each, or all their tracks in the one `.mkv` ([above](#several-formats-from-one-run)). A source whose audio
 starts after its picture — a disc remux can start it two seconds in — has the new track shifted by

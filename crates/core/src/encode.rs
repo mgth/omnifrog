@@ -1290,6 +1290,23 @@ pub fn split(text: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Words as an option string [`split`] reads back as the same words. It
+/// knows no escape, so a word that holds both quotes is written in pieces,
+/// each between the quotes it does not hold.
+pub(crate) fn join(words: &[String]) -> String {
+    let quote = |word: &String| {
+        if !word.is_empty() && !word.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        {
+            return word.clone();
+        }
+        word.split('"')
+            .map(|piece| format!("\"{piece}\""))
+            .collect::<Vec<_>>()
+            .join("'\"'")
+    };
+    words.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1733,6 +1750,22 @@ mod tests {
              2012-byte 5.1 core; lossless layer 5847 kb/s; the limiter acted in 3 blocks"
         );
         assert_eq!(render_summary(&[]), "");
+    }
+
+    #[test]
+    fn joined_words_split_into_the_same_words() {
+        let words = [
+            "--config=my settings.yaml",
+            "",
+            "it's",
+            r#"a "b" 'c'"#,
+            "\"",
+            r"a\b",
+            "plain",
+        ]
+        .map(String::from);
+        assert_eq!(split(&join(&words)).unwrap(), words);
+        assert_eq!(join(&split("--bitrate  768").unwrap()), "--bitrate 768");
     }
 
     #[test]
