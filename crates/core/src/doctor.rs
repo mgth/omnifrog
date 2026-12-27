@@ -260,13 +260,14 @@ fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
     if let Some(why) = tools::not_a_program(&found) {
         return broken(why.to_string());
     }
-    // Asking costs a start of the program: 15 s for Wine, which boots its
-    // prefix — not worth it for a tool nothing uses.
+    // Asking costs a start of the program — not worth it for a tool
+    // nothing uses.
     if !needed {
         return check(Status::Ok, found.display().to_string());
     }
     match tools::version(&found, tool) {
         tools::Version::CannotStart(why) => broken(format!("cannot start: {why}")),
+        tools::Version::Failed(why) => broken(format!("does not work: {why}")),
         tools::Version::Started(version) if !version.is_empty() => {
             check(Status::Ok, format!("{version} — {}", found.display()))
         }
@@ -475,6 +476,25 @@ mod tests {
             assert!(check.encoding, "{}", check.name);
         }
         assert!(can_start(&checks));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Wine that starts and fails is no Wine to run Dee with: missing,
+    /// with what it said.
+    #[cfg(unix)]
+    #[test]
+    fn a_wine_that_starts_and_fails_is_reported_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("wine-fails");
+        let wine = dir.join("wine");
+        std::fs::write(&wine, "#!/bin/sh\necho no loader >&2\nexit 127\n").unwrap();
+        std::fs::set_permissions(&wine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = Config::default();
+        config.tools.wine = Some(wine);
+        let check = tool_check(&config, Tool::Wine, true);
+        assert_eq!(check.status, Status::Missing, "{}", check.detail);
+        assert!(check.detail.contains("no loader"), "{}", check.detail);
+        assert!(check.encoding);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
