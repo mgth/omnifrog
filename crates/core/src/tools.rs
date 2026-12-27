@@ -134,9 +134,25 @@ pub fn find(config: &Config, tool: Tool) -> Option<PathBuf> {
     on_path(tool.name())
 }
 
+/// The program, or why there is none: a path the configuration names and
+/// that leads to no file is said to be that, since it is the one place
+/// looked at — not passed off as a tool nobody configured.
 pub fn require(config: &Config, tool: Tool) -> Result<PathBuf> {
-    find(config, tool).ok_or_else(|| Error::ToolMissing {
-        tool: tool.name().to_string(),
+    if let Some(found) = find(config, tool) {
+        return Ok(found);
+    }
+    let tool_name = tool.name().to_string();
+    Err(match tool.configured(config).map(|path| expand(path)) {
+        Some(path) => Error::ToolNotThere {
+            tool: tool_name,
+            what: if path.exists() {
+                "is not a file"
+            } else {
+                "does not exist"
+            },
+            path,
+        },
+        None => Error::ToolMissing { tool: tool_name },
     })
 }
 
@@ -287,6 +303,37 @@ pub fn needs_wine(dee: &Path) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+#[cfg(test)]
+mod missing {
+    use super::*;
+
+    /// A path the configuration names and that leads nowhere, or to a
+    /// directory, is reported as that path and what is wrong with it; only
+    /// a tool no path was given for is "not configured".
+    #[test]
+    fn a_configured_path_that_is_no_file_is_said_to_be_that() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-tool-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = dir.join("gone");
+        let mut config = Config::default();
+        for (path, what) in [
+            (&gone, "which does not exist"),
+            (&dir, "which is not a file"),
+        ] {
+            config.tools.dee = Some(path.clone());
+            let why = require(&config, Tool::Dee).unwrap_err().to_string();
+            assert!(why.contains("`dee` is configured as"), "{why}");
+            assert!(why.contains(&path.display().to_string()), "{why}");
+            assert!(why.ends_with(what), "{why}");
+            assert!(!why.contains("not configured"), "{why}");
+        }
+        let nowhere = Error::ToolMissing { tool: "dee".into() }.to_string();
+        assert!(nowhere.contains("is not configured"), "{nowhere}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(test, unix))]

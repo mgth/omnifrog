@@ -74,6 +74,12 @@ pub enum Error {
     Download { url: String, detail: String },
     #[error("`{tool}` is not configured, not beside the program and not on PATH")]
     ToolMissing { tool: String },
+    #[error("`{tool}` is configured as {}, which {what}", path.display())]
+    ToolNotThere {
+        tool: String,
+        path: PathBuf,
+        what: &'static str,
+    },
     #[error("{program} failed ({status}): {detail}")]
     Command {
         program: String,
