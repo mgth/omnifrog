@@ -740,7 +740,7 @@ fn encode_each(
             progress(Event::message(format!(
                 "kept {}: {}, encoded by an earlier run with these options",
                 dir.join(&kept.stream).display(),
-                encoder.describe()
+                encode::described(encoder, &job.manifest.dts_opts)
             )));
             continue;
         }
@@ -749,7 +749,7 @@ fn encode_each(
                 "track {}/{}: {}",
                 n + 1,
                 encoders.len(),
-                encoder.describe()
+                encode::described(encoder, &job.manifest.dts_opts)
             )));
         }
         let made = to_encode.iter().take_while(|e| **e != encoder).count();
@@ -1315,6 +1315,34 @@ mod tests {
             ]
         );
         fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_dts_track_is_announced_as_what_its_options_make_it() {
+        for (options, expected) in [
+            ("", "DTS-HD Master Audio with DTS:X 7.1.4 by harlettizer"),
+            ("--layout 7.1", "DTS-HD Master Audio 7.1 by harlettizer"),
+        ] {
+            let mut job = job_encoding("announced", "hz,dtsx");
+            job.manifest.dts_opts = options.into();
+            // The run that makes it, then one that finds it made.
+            for announced in ["track 2/2: ", "kept "] {
+                let said = std::sync::Mutex::new(Vec::new());
+                encode_each(&mut job, written, &|event| {
+                    if let Event::Message { text } = event {
+                        said.lock().unwrap().push(text);
+                    }
+                })
+                .unwrap();
+                let said = said.into_inner().unwrap();
+                let line = said
+                    .iter()
+                    .find(|line| line.starts_with(announced) && line.contains("DTS"))
+                    .unwrap_or_else(|| panic!("no {announced}line: {said:?}"));
+                assert!(line.contains(expected), "{line}");
+            }
+            fs::remove_dir_all(&job.dir).unwrap();
+        }
     }
 
     #[test]

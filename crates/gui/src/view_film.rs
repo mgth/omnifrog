@@ -4,6 +4,7 @@ use crate::app::{App, Tab};
 use crate::run::clock;
 use egui::{Color32, RichText, Ui};
 use omnifrog_core::config::{Encoder, Encoders, IAMF_BITS, IamfCodec};
+use omnifrog_core::encode::dts_is_x;
 use std::time::Duration;
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
@@ -255,15 +256,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                          carries, by harlettizer: a 5.1 core and the scene beside it as objects, \
                          fifteen at most; its options are the configuration's joc_opts",
                     );
-                    save |= format_switch(
-                        ui,
-                        encoders,
-                        &[Encoder::Dtsx],
-                        "DTS:X",
-                        "DTS-HD Master Audio with the DTS:X extension, by harlettizer: the scene \
-                         rendered to a fixed 7.1.4, lossless, beside a 5.1 core — channels, not \
-                         objects, and not yet heard through a receiver's own decoder",
-                    );
+                    let (label, about) = dts_format(&config.dts_opts);
+                    save |= format_switch(ui, encoders, &[Encoder::Dtsx], label, about);
                     // One switch for IAMF, which starts as the overlay;
                     // what becomes of the voices is chosen under it.
                     save |= format_switch(
@@ -532,6 +526,27 @@ fn format_switch(
     changed
 }
 
+/// The label of the DTS switch and what it says of it, for the
+/// configuration's `dts_opts`: nothing else in the window shows them, and a
+/// layout named there leaves the DTS:X extension out.
+fn dts_format(dts_opts: &str) -> (&'static str, &'static str) {
+    if dts_is_x(dts_opts) {
+        (
+            "DTS:X",
+            "DTS-HD Master Audio with the DTS:X extension, by harlettizer: the scene \
+             rendered to a fixed 7.1.4, lossless, beside a 5.1 core — channels, not \
+             objects, and not yet heard through a receiver's own decoder",
+        )
+    } else {
+        (
+            "DTS-HD MA",
+            "DTS-HD Master Audio without the DTS:X extension, by harlettizer: the \
+             configuration's dts_opts name a layout that has none, and the scene is rendered \
+             to its channels, lossless; without --layout there it is DTS:X, 7.1.4",
+        )
+    }
+}
+
 /// What the FLAC depth menu says for a choice.
 fn bits_label(bits: Option<u32>) -> String {
     match bits {
@@ -635,6 +650,21 @@ mod tests {
         // and with it the film's default track.
         assert_eq!(chosen("iamf,hz", IamfModes::Bed), "iamf-bed+hz");
         assert_eq!(chosen("iamf-bed", IamfModes::Objects), "iamf");
+    }
+
+    #[test]
+    fn the_dts_switch_promises_the_extension_only_when_the_options_leave_it() {
+        for x in ["", "--layout 7.1.4", "--bits 16"] {
+            let (label, about) = dts_format(x);
+            assert_eq!(label, "DTS:X", "{x}");
+            assert!(about.contains("7.1.4"), "{about}");
+        }
+        for plain in ["--layout 7.1", "--layout=5.1"] {
+            let (label, about) = dts_format(plain);
+            assert_eq!(label, "DTS-HD MA", "{plain}");
+            assert!(about.contains("without the DTS:X extension"), "{about}");
+            assert!(about.contains("dts_opts"), "{about}");
+        }
     }
 
     #[test]

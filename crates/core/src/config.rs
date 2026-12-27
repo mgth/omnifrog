@@ -478,7 +478,9 @@ impl Encoder {
         }
     }
 
-    /// What the encoder writes, as a person names it.
+    /// What the encoder writes, as a person names it: what it is in
+    /// general, its options left alone. What a run or a configuration writes
+    /// with it is [`crate::encode::described`], which knows them.
     pub fn describe(self) -> &'static str {
         match self {
             Self::Hz => "TrueHD Atmos by harlettizer",

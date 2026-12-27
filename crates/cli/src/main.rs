@@ -862,8 +862,8 @@ fn cmd_config() -> Result<()> {
         "models:      vo {}  vf {}",
         config.models.vo, config.models.vf
     );
-    for encoder in config.encoders.iter() {
-        println!("encoder:     {} ({})", encoder.code(), encoder.describe());
+    for line in encoder_lines(&config) {
+        println!("{line}");
     }
     println!("hz_opts:     {}", config.hz_opts);
     println!("joc_opts:    {}", config.joc_opts);
@@ -891,6 +891,22 @@ fn cmd_config() -> Result<()> {
     println!("inference:   {}", config.inference.describe());
     println!("keep_work:   {}", config.keep_work);
     Ok(())
+}
+
+/// The encoders of the configuration, a line each: what each one writes
+/// with the options configured.
+fn encoder_lines(config: &Config) -> Vec<String> {
+    config
+        .encoders
+        .iter()
+        .map(|encoder| {
+            format!(
+                "encoder:     {} ({})",
+                encoder.code(),
+                omnifrog_core::encode::described(encoder, &config.dts_opts)
+            )
+        })
+        .collect()
 }
 
 /// `--pairs original,dub`: which separations hand the models two elements.
@@ -958,6 +974,26 @@ mod tests {
         assert_eq!(encoder.unwrap().codes(), "hz+joc+dtsx");
         assert_eq!(joc_opts.as_deref(), Some("--bitrate 640"));
         assert_eq!(dts_opts.as_deref(), Some("--adpcm"));
+    }
+
+    #[test]
+    fn the_configuration_says_what_its_dts_options_make() {
+        let mut config = Config {
+            encoders: parse_encoders("hz,dtsx").unwrap(),
+            ..Config::default()
+        };
+        assert_eq!(
+            encoder_lines(&config),
+            [
+                "encoder:     hz (TrueHD Atmos by harlettizer)",
+                "encoder:     dtsx (DTS-HD Master Audio with DTS:X 7.1.4 by harlettizer)"
+            ]
+        );
+        config.dts_opts = "--layout=5.1".into();
+        assert_eq!(
+            encoder_lines(&config)[1],
+            "encoder:     dtsx (DTS-HD Master Audio 5.1 by harlettizer)"
+        );
     }
 
     #[test]

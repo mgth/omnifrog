@@ -161,6 +161,12 @@ fn render(encoder: Encoder) -> Option<(&'static str, &'static [&'static str], &'
 /// are DTS-HD Master Audio and nothing more. Options that cannot be split
 /// name no layout; the encode refuses them itself.
 pub fn dts_is_x(options: &str) -> bool {
+    dts_layout(options).is_none()
+}
+
+/// The layout `harlettizer dts` handed these options renders to in place of
+/// the DTS:X profile's 7.1.4; `None` when it writes that profile.
+fn dts_layout(options: &str) -> Option<String> {
     let options = split(options).unwrap_or_default();
     let mut layout = None;
     let mut words = options.iter();
@@ -171,7 +177,21 @@ pub fn dts_is_x(options: &str) -> bool {
             layout = Some(value);
         }
     }
-    layout.is_none_or(|layout| layout == "7.1.4")
+    layout
+        .filter(|layout| *layout != "7.1.4")
+        .map(str::to_string)
+}
+
+/// What `encoder` writes in a run with these `dts_opts`, as a person names
+/// it: [`Encoder::describe`], unless the options ask `dtsx` for a layout
+/// without the extension.
+pub fn described(encoder: Encoder, dts_opts: &str) -> String {
+    match dts_layout(dts_opts) {
+        Some(layout) if encoder == Encoder::Dtsx => {
+            format!("DTS-HD Master Audio {layout} by harlettizer")
+        }
+        _ => encoder.describe().to_string(),
+    }
 }
 
 /// What `harlettizer ac3 --help` or `dts --help` says, or why this
@@ -1750,6 +1770,29 @@ mod tests {
              2012-byte 5.1 core; lossless layer 5847 kb/s; the limiter acted in 3 blocks"
         );
         assert_eq!(render_summary(&[]), "");
+    }
+
+    #[test]
+    fn an_encoder_is_described_as_its_options_make_it() {
+        for x in ["", "--layout 7.1.4", "--layout=7.1.4 --bits 16"] {
+            let said = described(Encoder::Dtsx, x);
+            assert_eq!(said, Encoder::Dtsx.describe(), "{x}");
+            assert!(said.contains("DTS:X 7.1.4"), "{said}");
+        }
+        for (plain, layout) in [
+            ("--layout 7.1", "7.1"),
+            ("--layout=5.1", "5.1"),
+            ("--bits 16 --layout '5.1'", "5.1"),
+        ] {
+            assert_eq!(
+                described(Encoder::Dtsx, plain),
+                format!("DTS-HD Master Audio {layout} by harlettizer")
+            );
+            // Those options are no other encoder's.
+            for other in [Encoder::Hz, Encoder::Joc, Encoder::Iamf] {
+                assert_eq!(described(other, plain), other.describe());
+            }
+        }
     }
 
     #[test]
