@@ -1589,9 +1589,11 @@ mod tests {
                 Path::new("harlettizer"),
                 Path::new("/job/3.master/vf.atmos"),
                 encoder,
-                &Path::new("/job/3.master").join(match encoder {
-                    Encoder::Joc => "vf.ec3",
-                    _ => "vf-dts.mka",
+                // Written whole: a path joined here would take the
+                // separator of the system the test runs on.
+                Path::new(match encoder {
+                    Encoder::Joc => "/job/3.master/vf.ec3",
+                    _ => "/job/3.master/vf-dts.mka",
                 }),
                 audio,
                 &split(options).unwrap(),
