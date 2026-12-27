@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use omnifrog_core::config::{Config, Encoders, IamfCodec, Pairs};
+use omnifrog_core::config::{Config, DEE_ELEMENTS, Encoders, IamfCodec, IamfCodecs, Pairs};
 use omnifrog_core::doctor::{self, Status};
 use omnifrog_core::job::Step;
 use omnifrog_core::models::{self, Catalogue};
@@ -87,6 +87,9 @@ enum Command {
         /// Options passed on to `harlettizer encode`, replacing the configuration's: --hz-opts "--presentations --overlay-cost 0"
         #[arg(long, allow_hyphen_values = true)]
         hz_opts: Option<String>,
+        /// How many elements Dee re-clusters the scene into with --encoder dee, replacing the configuration's: 12, 14 or 16 (otherwise by what the original has)
+        #[arg(long, value_parser = parse_dee_elements)]
+        dee_elements: Option<u32>,
         /// Options passed on to `harlettizer ac3 --eac3 --joc` with --encoder joc, replacing the configuration's: --joc-opts "--bitrate 640"
         #[arg(long, allow_hyphen_values = true)]
         joc_opts: Option<String>,
@@ -96,9 +99,9 @@ enum Command {
         /// Options passed on to `harlettizer iamf` with --encoder iamf or iamf-bed, replacing the configuration's: --iamf-opts "--codec opus --bitrate 48"; empty = harlettizer's defaults (FLAC, lossless)
         #[arg(long, allow_hyphen_values = true)]
         iamf_opts: Option<String>,
-        /// The IAMF codec, replacing the configuration's: flac, lossless, or opus, lossy (a harlettizer built with its opus feature)
-        #[arg(long, value_enum)]
-        iamf_codec: Option<IamfCodecArg>,
+        /// The IAMF codec, replacing the configuration's: flac, lossless, or opus, lossy (a harlettizer built with its opus feature); flac,opus writes a track of each
+        #[arg(long, value_name = "flac|opus|flac,opus")]
+        iamf_codec: Option<IamfCodecs>,
         /// Opus only: kilobits a second for each channel, replacing the configuration's (64 puts a 7.1.4 bed at about 720 kbit/s)
         #[arg(long, value_parser = clap::value_parser!(u32).range(6..=256))]
         iamf_bitrate: Option<u32>,
@@ -250,19 +253,11 @@ fn parse_time(s: &str) -> Result<f64, String> {
     Ok(seconds)
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum IamfCodecArg {
-    Flac,
-    Opus,
-}
-
-impl From<IamfCodecArg> for IamfCodec {
-    fn from(c: IamfCodecArg) -> Self {
-        match c {
-            IamfCodecArg::Flac => IamfCodec::Flac,
-            IamfCodecArg::Opus => IamfCodec::Opus,
-        }
-    }
+fn parse_dee_elements(text: &str) -> Result<u32, String> {
+    text.parse()
+        .ok()
+        .filter(|n| DEE_ELEMENTS.contains(n))
+        .ok_or_else(|| "12, 14 or 16".to_string())
 }
 
 /// Progress on stderr: messages as lines, fractions as one line rewritten
@@ -517,6 +512,7 @@ fn main() -> Result<()> {
             start,
             gain_db,
             hz_opts,
+            dee_elements,
             joc_opts,
             dts_opts,
             iamf_opts,
@@ -544,10 +540,11 @@ fn main() -> Result<()> {
                 encoders: encoder,
                 gain_db,
                 hz_opts,
+                dee_elements,
                 joc_opts,
                 dts_opts,
                 iamf_opts,
-                iamf_codec: iamf_codec.map(Into::into),
+                iamf_codecs: iamf_codec,
                 iamf_bitrate,
                 iamf_bits: iamf_bits.map(|b| b.0),
                 pairs,
@@ -886,19 +883,26 @@ fn cmd_config() -> Result<()> {
         println!("{line}");
     }
     println!("hz_opts:     {}", config.hz_opts);
+    println!(
+        "dee_elements: {}",
+        match config.dee_elements {
+            Some(elements) => format!("{elements} elements"),
+            None => "as many elements as the original has".to_string(),
+        }
+    );
     println!("joc_opts:    {}", config.joc_opts);
     println!("dts_opts:    {}", config.dts_opts);
     println!("iamf_opts:   {}", config.iamf_opts);
-    println!(
-        "iamf_codec:  {}",
-        match config.iamf_codec {
-            IamfCodec::Opus => format!("opus, {} kbit/s a channel", config.iamf_bitrate),
-            IamfCodec::Flac => match config.iamf_bits {
-                Some(bits) => format!("flac, {bits} bits"),
-                None => "flac, at the original's depth".to_string(),
-            },
-        }
-    );
+    let codec = |codec| match codec {
+        IamfCodec::Opus => format!("opus, {} kbit/s a channel", config.iamf_bitrate),
+        IamfCodec::Flac => match config.iamf_bits {
+            Some(bits) => format!("flac, {bits} bits"),
+            None => "flac, at the original's depth".to_string(),
+        },
+    };
+    for iamf in config.iamf_codecs.iter() {
+        println!("iamf_codec:  {}", codec(iamf));
+    }
     println!("pairs:       {}", config.pairs.describe());
     println!(
         "duplicates:  {}",

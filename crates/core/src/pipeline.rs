@@ -5,7 +5,7 @@
 //! steps, the choice of tracks and the decision of where to pick up all
 //! live here rather than in a front end.
 
-use crate::config::{Config, Encoder, Encoders, IamfCodec, Pairs};
+use crate::config::{Config, Encoder, Encoders, IamfCodecs, Pairs, Track};
 use crate::job::{EncodeState, Job, Manifest, MasterState, SeparateState, Step};
 use crate::master::{MasterSet, Revoiced, Trajectories};
 use crate::models::Catalogue;
@@ -35,6 +35,9 @@ pub struct Options {
     /// Offset of the dub's voices against the original's dialogue.
     pub gain_db: f64,
     pub hz_opts: Option<String>,
+    /// How many elements Dee makes of the scene, replacing the
+    /// configuration's.
+    pub dee_elements: Option<u32>,
     /// Options of `harlettizer ac3 --eac3 --joc`, replacing the
     /// configuration's.
     pub joc_opts: Option<String>,
@@ -42,8 +45,8 @@ pub struct Options {
     pub dts_opts: Option<String>,
     /// Options of `harlettizer iamf`, replacing the configuration's.
     pub iamf_opts: Option<String>,
-    /// The IAMF codec, replacing the configuration's.
-    pub iamf_codec: Option<IamfCodec>,
+    /// The IAMF codec, or both, replacing the configuration's.
+    pub iamf_codecs: Option<IamfCodecs>,
     /// Opus kilobits a second for each channel, replacing the configuration's.
     pub iamf_bitrate: Option<u32>,
     /// FLAC's depth, replacing the configuration's: `Some(None)` is the
@@ -210,6 +213,9 @@ fn run_logged(
     if let Some(hz_opts) = &options.hz_opts {
         manifest.hz_opts = hz_opts.clone();
     }
+    if let Some(elements) = options.dee_elements {
+        manifest.dee_elements = Some(elements);
+    }
     if let Some(joc_opts) = &options.joc_opts {
         manifest.joc_opts = joc_opts.clone();
     }
@@ -219,8 +225,8 @@ fn run_logged(
     if let Some(iamf_opts) = &options.iamf_opts {
         manifest.iamf_opts = iamf_opts.clone();
     }
-    if let Some(codec) = options.iamf_codec {
-        manifest.iamf_codec = codec;
+    if let Some(codecs) = &options.iamf_codecs {
+        manifest.iamf_codecs = codecs.clone();
     }
     if let Some(bitrate) = options.iamf_bitrate {
         manifest.iamf_bitrate = bitrate;
@@ -279,8 +285,13 @@ fn run_logged(
     // is kept needs nothing of its encoder. The window counts on this to
     // refuse what its own checks let start.
     if from.is_some_and(|from| from <= Step::Encode) {
-        for encoder in to_encode(&job) {
-            encode::require(config, encoder)?;
+        let mut asked = Vec::new();
+        for track in to_encode(&job) {
+            // An IAMF in both codecs is one encoder.
+            if !asked.contains(&track.encoder) {
+                encode::require(config, track.encoder)?;
+                asked.push(track.encoder);
+            }
         }
     }
     job.save()?;
@@ -499,16 +510,16 @@ fn run_logged(
                 // TrueHD goes at once when that stream is kept: the other
                 // encoders have no use for it, and a film after this one
                 // that does opens another.
-                if !to_encode(&job).contains(&Encoder::Hz)
+                if !to_encode(&job).contains(&Encoder::Hz.into())
                     && let Some(series) = &mut series
                 {
                     series.batch.release();
                 }
                 let encoded = encode_each(
                     &mut job,
-                    |job, encoder, progress| match encoder {
+                    |job, track, progress| match track.encoder {
                         Encoder::Hz => {
-                            let options = job.manifest.encoder_options(encoder);
+                            let options = job.manifest.encoder_options(track);
                             let encoded = encode::harlettizer_in(
                                 config,
                                 job,
@@ -527,19 +538,19 @@ fn run_logged(
                             encoded
                         }
                         Encoder::Iamf | Encoder::IamfBed => {
-                            let options = job.manifest.encoder_options(encoder);
-                            encode::iamf(config, job, &revoiced, encoder, &options, progress)
+                            let options = job.manifest.encoder_options(track);
+                            encode::iamf(config, job, &revoiced, track, &options, progress)
                         }
-                        Encoder::Joc | Encoder::Dtsx => {
-                            let options = job.manifest.encoder_options(encoder);
+                        encoder @ (Encoder::Joc | Encoder::Dtsx) => {
+                            let options = job.manifest.encoder_options(track);
                             encode::rendered(config, job, &revoiced, encoder, &options, progress)
                         }
                         Encoder::Dee => {
                             let clusters = job
                                 .manifest
-                                .extract
-                                .as_ref()
-                                .map(|e| e.elements.len())
+                                .dee_elements
+                                .map(|elements| elements as usize)
+                                .or(job.manifest.extract.as_ref().map(|e| e.elements.len()))
                                 .unwrap_or(16);
                             encode::dee(config, job, &revoiced, clusters, progress)
                         }
@@ -556,31 +567,29 @@ fn run_logged(
             }
             Step::Remux => {
                 announce(step, progress);
-                let encoders = job.manifest.encoders.clone();
-                let names = remux::track_names(&encoders, &job.manifest.dts_opts);
+                let made = job.manifest.tracks();
+                let names = remux::track_names(&made, &job.manifest.dts_opts);
                 let mut streams = Vec::new();
                 let mut tags = Vec::new();
-                for encoder in encoders.iter() {
+                for track in &made {
                     let state = job
                         .manifest
                         .encodes
                         .iter()
-                        .find(|state| state.encoder == encoder)
+                        .find(|state| state.track() == *track)
                         .ok_or_else(|| {
                             Error::msg(format!(
                                 "the encode recorded no stream for {}",
-                                encoder.code()
+                                track.code()
                             ))
                         })?;
                     streams.push(job.dir.join(&state.stream));
                     // Each track says what it is itself: its own encoder.
-                    let path = job
-                        .master_dir()
-                        .join(format!("tags-{}.xml", encoder.code()));
-                    crate::tags::write(&job.manifest, encoder, &catalogue, &path)?;
+                    let path = job.master_dir().join(format!("tags-{}.xml", track.code()));
+                    crate::tags::write(&job.manifest, *track, &catalogue, &path)?;
                     tags.push(path);
                 }
-                let tracks: Vec<remux::NewTrack> = (0..encoders.len())
+                let tracks: Vec<remux::NewTrack> = (0..made.len())
                     .map(|n| remux::NewTrack {
                         stream: &streams[n],
                         name: &names[n],
@@ -641,41 +650,39 @@ fn on_disk(job: &Job, state: &EncodeState) -> bool {
 
 /// Whether the encode step keeps the stream of `state` rather than make it
 /// again. [`Manifest::carry_over`] decided whether the record is to be
-/// trusted; what is left is that the run names its encoder, and that it is
-/// on disk where this version writes that encoder's stream, a file no other
-/// encoder of the run writes over — or where an earlier version did, for
+/// trusted; what is left is that the run writes its track, and that it is
+/// on disk where this version writes that track's stream, a file no other
+/// track of the run writes over — or where an earlier version did, for
 /// the step to move there. Nothing is touched here.
 fn reusable(job: &Job, state: &EncodeState) -> bool {
-    let stream = job.dir.join(&state.stream);
-    job.manifest.encoders.contains(state.encoder)
-        && (stream == encode::stream(job, state.encoder)
-            || Some(stream) == encode::former_stream(job, state.encoder))
+    let (stream, track) = (job.dir.join(&state.stream), state.track());
+    job.manifest.tracks().contains(&track)
+        && (stream == encode::stream(job, track)
+            || Some(stream) == encode::former_stream(job, track))
         && on_disk(job, state)
 }
 
-/// The encoders of the run the encode step has to run, in the run's order:
+/// The tracks of the run the encode step has to encode, in the run's order:
 /// those with no stream to keep. It only looks, so it can be asked before
 /// the run starts.
-fn to_encode(job: &Job) -> Vec<Encoder> {
-    let kept = |encoder| {
+fn to_encode(job: &Job) -> Vec<Track> {
+    let kept = |track: &Track| {
         job.manifest
             .encodes
             .iter()
-            .any(|state| state.encoder == encoder && reusable(job, state))
+            .any(|state| state.track() == *track && reusable(job, state))
     };
-    job.manifest
-        .encoders
-        .iter()
-        .filter(|encoder| !kept(*encoder))
-        .collect()
+    let mut tracks = job.manifest.tracks();
+    tracks.retain(|track| !kept(track));
+    tracks
 }
 
-/// Move the stream of `state` to where this version writes its encoder's,
-/// if it is not there: where it is may be another encoder's to write.
+/// Move the stream of `state` to where this version writes its track's,
+/// if it is not there: where it is may be another track's to write.
 fn settle(job: &Job, state: &mut EncodeState) -> Result<()> {
     let (from, to) = (
         job.dir.join(&state.stream),
-        encode::stream(job, state.encoder),
+        encode::stream(job, state.track()),
     );
     if from != to {
         std::fs::rename(&from, &to).map_err(|e| Error::io(&from, e))?;
@@ -684,8 +691,9 @@ fn settle(job: &Job, state: &mut EncodeState) -> Result<()> {
     Ok(())
 }
 
-/// The encode step: a stream from each encoder the run names, one after
-/// the other, all from the same re-voiced master set.
+/// The encode step: a stream for each track of the run — each encoder it
+/// names, and for IAMF each codec — one after the other, all from the same
+/// re-voiced master set.
 ///
 /// A stream [`Manifest::carry_over`] kept — its encoder still named, handed
 /// the options it was made with — and still on disk is not made again:
@@ -697,10 +705,10 @@ fn settle(job: &Job, state: &mut EncodeState) -> Result<()> {
 /// whole stream only.
 fn encode_each(
     job: &mut Job,
-    mut encode: impl FnMut(&Job, Encoder, Progress) -> Result<encode::Encoded>,
+    mut encode: impl FnMut(&Job, Track, Progress) -> Result<encode::Encoded>,
     progress: Progress,
 ) -> Result<()> {
-    let encoders = job.manifest.encoders.clone();
+    let tracks = job.manifest.tracks();
     let dir = job.dir.clone();
     let recorded = job.manifest.encodes.clone();
     let mut kept = Vec::new();
@@ -713,7 +721,7 @@ fn encode_each(
             Ok(()) => kept.push(state),
             Err(why) => progress(Event::message(format!(
                 "{why} — the stream could not be moved, so {} encodes it again",
-                state.encoder.code()
+                state.track().describe()
             ))),
         }
     }
@@ -725,33 +733,34 @@ fn encode_each(
     }
     // The step's bar is the streams it makes: a kept one is no part of it.
     let to_encode = to_encode(job);
-    for (n, encoder) in encoders.iter().enumerate() {
-        if let Some(kept) = job.manifest.encodes.iter().find(|s| s.encoder == encoder) {
+    for (n, track) in tracks.iter().copied().enumerate() {
+        if let Some(kept) = job.manifest.encodes.iter().find(|s| s.track() == track) {
             progress(Event::message(format!(
                 "kept {}: {}, encoded by an earlier run with these options",
                 dir.join(&kept.stream).display(),
-                encode::described(encoder, &job.manifest.dts_opts)
+                encode::described(track, &job.manifest.dts_opts)
             )));
             continue;
         }
-        if encoders.len() > 1 {
+        if tracks.len() > 1 {
             progress(Event::message(format!(
                 "track {}/{}: {}",
                 n + 1,
-                encoders.len(),
-                encode::described(encoder, &job.manifest.dts_opts)
+                tracks.len(),
+                encode::described(track, &job.manifest.dts_opts)
             )));
         }
-        let made = to_encode.iter().take_while(|e| **e != encoder).count();
+        let made = to_encode.iter().take_while(|t| **t != track).count();
         let part = |event| progress(share(event, "encoding", made, to_encode.len()));
-        let encoded = encode(job, encoder, &part)?;
+        let encoded = encode(job, track, &part)?;
         progress(Event::message(format!(
             "wrote {}: {}",
             encoded.stream.display(),
             encoded.summary
         )));
         job.manifest.encodes.push(EncodeState {
-            encoder,
+            encoder: track.encoder,
+            codec: track.codec,
             stream: encoded
                 .stream
                 .strip_prefix(&dir)
@@ -759,12 +768,12 @@ fn encode_each(
                 .to_path_buf(),
             summary: encoded.summary,
             depth: encoded.depth,
-            options: Some(job.manifest.encoder_options(encoder)),
+            options: Some(job.manifest.encoder_options(track)),
         });
         job.save()?;
     }
-    // In the encoders' order, whichever was made first.
-    let rank = |state: &EncodeState| encoders.iter().position(|e| e == state.encoder);
+    // In the tracks' order, whichever was made first.
+    let rank = |state: &EncodeState| tracks.iter().position(|t| *t == state.track());
     job.manifest.encodes.sort_by_key(rank);
     Ok(())
 }
@@ -1131,6 +1140,7 @@ mod tests {
         assert!(check_series(&config, &[options("first.mkv"), options("second.mkv")]).is_ok());
     }
 
+    use crate::config::IamfCodec;
     use crate::job::tests::manifest;
     use crate::runlog::FILE_NAME;
     use std::fs;
@@ -1251,14 +1261,14 @@ mod tests {
     }
 
     /// An encoder that writes its stream and says how far it got.
-    fn written(job: &Job, encoder: Encoder, progress: Progress) -> Result<encode::Encoded> {
-        let stream = encode::stream(job, encoder);
-        fs::write(&stream, encoder.code()).unwrap();
+    fn written(job: &Job, track: Track, progress: Progress) -> Result<encode::Encoded> {
+        let stream = encode::stream(job, track);
+        fs::write(&stream, track.code()).unwrap();
         progress(Event::ratio("encoding", 0.5));
         Ok(encode::Encoded {
             stream,
             log: job.master_dir().join("log"),
-            summary: format!("by {}", encoder.code()),
+            summary: format!("by {}", track.code()),
             depth: None,
         })
     }
@@ -1271,9 +1281,9 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         encode_each(
             &mut job,
-            |job, encoder, progress| {
-                asked.borrow_mut().push(encoder);
-                written(job, encoder, progress)
+            |job, track, progress| {
+                asked.borrow_mut().push(track.encoder);
+                written(job, track, progress)
             },
             &progress,
         )
@@ -1338,13 +1348,88 @@ mod tests {
     }
 
     #[test]
+    fn both_iamf_codecs_are_encoded_side_by_side() {
+        let mut job = job_encoding("codecs", "iamf");
+        job.manifest.iamf_codecs = "flac,opus".parse().unwrap();
+        encode_each(&mut job, written, &|_| {}).unwrap();
+        let streams: Vec<&Path> = job
+            .manifest
+            .encodes
+            .iter()
+            .map(|state| state.stream.as_path())
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                Path::new("3.master/vf.mka"),
+                Path::new("3.master/vf-opus.mka")
+            ]
+        );
+        assert_eq!(gone(&job, &|_| {}), None);
+        // The Opus one lost is the only one made again.
+        fs::remove_file(job.dir.join("3.master/vf-opus.mka")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        encode_each(
+            &mut job,
+            |job, track, progress| {
+                asked.borrow_mut().push(track.code());
+                written(job, track, progress)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), ["iamf-opus"]);
+        fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    /// A run had one IAMF codec, and its Opus stream where the FLAC one is
+    /// now written: asked for both, it keeps the Opus one, moved out of the
+    /// way before the FLAC one is encoded.
+    #[test]
+    fn an_opus_stream_from_a_run_of_one_codec_makes_way_for_the_flac_one() {
+        let mut job = job_encoding("one-codec", "iamf");
+        let mut previous = job.manifest.clone();
+        previous.iamf_codecs = IamfCodec::Opus.into();
+        previous.done = Step::Encode.number();
+        let options = previous.encoder_options(previous.tracks()[0]);
+        fs::write(job.dir.join("3.master/vf.mka"), b"opus").unwrap();
+        previous.encodes = vec![EncodeState {
+            encoder: Encoder::Iamf,
+            codec: None,
+            stream: "3.master/vf.mka".into(),
+            summary: "made then".into(),
+            depth: None,
+            options: Some(options),
+        }];
+        job.manifest.iamf_codecs = "flac,opus".parse().unwrap();
+        job.manifest.carry_over(&previous);
+        let asked = std::cell::RefCell::new(Vec::new());
+        encode_each(
+            &mut job,
+            |job, track, progress| {
+                asked.borrow_mut().push(track.code());
+                written(job, track, progress)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), ["iamf"]);
+        assert_eq!(
+            fs::read(job.dir.join("3.master/vf-opus.mka")).unwrap(),
+            b"opus"
+        );
+        assert_ne!(fs::read(job.dir.join("3.master/vf.mka")).unwrap(), b"opus");
+        fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
     fn a_failed_second_encode_keeps_the_first_for_the_next_run() {
         let mut job = job_encoding("second-fails", "hz,iamf");
         let failed = encode_each(
             &mut job,
-            |job, encoder, progress| match encoder {
+            |job, track, progress| match track.encoder {
                 Encoder::Iamf => Err(Error::msg("harlettizer refused the overlay")),
-                encoder => written(job, encoder, progress),
+                _ => written(job, track, progress),
             },
             &|_| {},
         );
@@ -1367,9 +1452,9 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         encode_each(
             &mut next,
-            |job, encoder, progress| {
-                asked.borrow_mut().push(encoder);
-                written(job, encoder, progress)
+            |job, track, progress| {
+                asked.borrow_mut().push(track.encoder);
+                written(job, track, progress)
             },
             &|_| {},
         )
@@ -1385,6 +1470,7 @@ mod tests {
         let mut job = job_encoding("gone-stream", "iamf,hz");
         let state = |encoder: Encoder, stream: &str| EncodeState {
             encoder,
+            codec: None,
             stream: stream.into(),
             summary: String::new(),
             depth: None,
@@ -1400,9 +1486,9 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         encode_each(
             &mut job,
-            |job, encoder, progress| {
-                asked.borrow_mut().push(encoder);
-                written(job, encoder, progress)
+            |job, track, progress| {
+                asked.borrow_mut().push(track.encoder);
+                written(job, track, progress)
             },
             &|_| {},
         )
@@ -1422,14 +1508,14 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         encode_each(
             job,
-            |job, encoder, progress| {
-                asked.borrow_mut().push(encoder);
-                let own = encode::stream(job, encoder);
+            |job, track, progress| {
+                asked.borrow_mut().push(track.encoder);
+                let own = encode::stream(job, track);
                 let saved = job.previous().0.unwrap();
                 for state in &saved.encodes {
-                    assert_ne!(job.dir.join(&state.stream), own, "{encoder:?}");
+                    assert_ne!(job.dir.join(&state.stream), own, "{track:?}");
                 }
-                written(job, encoder, progress)
+                written(job, track, progress)
             },
             &|_| {},
         )
@@ -1448,6 +1534,7 @@ mod tests {
             let mut job = job_encoding(name, "iamf,hz");
             job.manifest.encodes = vec![EncodeState {
                 encoder: Encoder::Hz,
+                codec: None,
                 stream: stream.into(),
                 summary: String::new(),
                 depth: None,
@@ -1472,6 +1559,7 @@ mod tests {
         previous.done = Step::Remux.number();
         previous.encodes = vec![EncodeState {
             encoder: Encoder::Dee,
+            codec: None,
             stream: "3.master/vf.thd".into(),
             summary: String::new(),
             depth: None,
@@ -1557,13 +1645,13 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         encode_each(
             &mut job,
-            |job, encoder, progress| {
+            |job, track, progress| {
                 if asked.borrow().is_empty() {
                     assert!(job.previous().0.unwrap().encodes.is_empty());
                     fs::remove_dir_all(&taken).unwrap();
                 }
-                asked.borrow_mut().push(encoder);
-                written(job, encoder, progress)
+                asked.borrow_mut().push(track.encoder);
+                written(job, track, progress)
             },
             &|_| {},
         )
@@ -1584,6 +1672,7 @@ mod tests {
             fs::write(&stream, b"stream").unwrap();
             job.manifest.encodes = vec![EncodeState {
                 encoder: kept,
+                codec: kept.is_iamf().then_some(IamfCodec::Flac),
                 stream: stream.strip_prefix(&job.dir).unwrap().to_path_buf(),
                 summary: String::new(),
                 depth: None,
@@ -1936,14 +2025,18 @@ sleep 0.2
     /// encoder left it.
     #[cfg(unix)]
     fn record(job: &mut Job, encoder: Encoder) {
-        let stream = encode::stream(job, encoder);
+        let mut tracks = job.manifest.tracks();
+        tracks.retain(|track| track.encoder == encoder);
+        let track = tracks.first().copied().unwrap_or(encoder.into());
+        let stream = encode::stream(job, track);
         fs::write(&stream, b"stream").unwrap();
         job.manifest.encodes.push(EncodeState {
             encoder,
+            codec: track.codec,
             stream: stream.strip_prefix(&job.dir).unwrap().to_path_buf(),
             summary: String::new(),
             depth: None,
-            options: Some(job.manifest.encoder_options(encoder)),
+            options: Some(job.manifest.encoder_options(track)),
         });
         job.save().unwrap();
     }

@@ -61,7 +61,7 @@
 mod batch;
 pub(crate) use batch::Batch;
 
-use crate::config::{Config, Encoder, IamfCodec, iamf_bits_for, names_codec};
+use crate::config::{Config, Encoder, IamfCodec, Track, iamf_bits_for};
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
 use crate::progress::{Event, Progress};
@@ -112,24 +112,35 @@ pub fn overlay_fits(elements: usize) -> Result<()> {
 /// The stream's path inside `3.master/`: a raw TrueHD stream, or the `.mka`
 /// harlettizer writes IAMF into. Each encoder has a name of its own —
 /// `vf-dee.thd` for Dee, `vf-bed.mka` with the voices on the bed — so the
-/// streams of a run that names several sit beside one another.
-pub fn stream(job: &Job, encoder: Encoder) -> PathBuf {
-    let name = match encoder {
+/// streams of a run that names several sit beside one another; so has the
+/// Opus IAMF, `vf-opus.mka`, beside the FLAC one.
+pub fn stream(job: &Job, track: impl Into<Track>) -> PathBuf {
+    let track = track.into();
+    let opus = match track.codec {
+        Some(IamfCodec::Opus) => "-opus",
+        _ => "",
+    };
+    let name = match track.encoder {
         Encoder::Hz => format!("{REVOICED}.thd"),
         Encoder::Dee => format!("{REVOICED}-dee.thd"),
         Encoder::Joc => format!("{REVOICED}.ec3"),
         Encoder::Dtsx => format!("{REVOICED}-dts.mka"),
-        Encoder::Iamf => format!("{REVOICED}.mka"),
-        Encoder::IamfBed => format!("{REVOICED}-bed.mka"),
+        Encoder::Iamf => format!("{REVOICED}{opus}.mka"),
+        Encoder::IamfBed => format!("{REVOICED}-bed{opus}.mka"),
     };
     job.master_dir().join(name)
 }
 
-/// Where 0.1.0, which knew one encoder a run, wrote the stream of `encoder`
-/// when it is not where [`stream`] says: Dee's was at `vf.thd`, now
-/// harlettizer's alone. A job it finished still records it there.
-pub(crate) fn former_stream(job: &Job, encoder: Encoder) -> Option<PathBuf> {
-    (encoder == Encoder::Dee).then(|| stream(job, Encoder::Hz))
+/// Where an earlier version wrote the stream of `track` when it is not where
+/// [`stream`] says: 0.1.0, which knew one encoder a run, had Dee's at
+/// `vf.thd`, now harlettizer's alone; and an Opus IAMF was where the FLAC one
+/// is while a run had one codec. A job it finished still records it there.
+pub(crate) fn former_stream(job: &Job, track: Track) -> Option<PathBuf> {
+    match (track.encoder, track.codec) {
+        (Encoder::Dee, _) => Some(stream(job, Encoder::Hz)),
+        (encoder, Some(IamfCodec::Opus)) => Some(stream(job, encoder)),
+        _ => None,
+    }
 }
 
 /// The option of `harlettizer iamf` that says what becomes of the voices:
@@ -185,12 +196,13 @@ fn dts_layout(options: &str) -> Option<String> {
 /// What `encoder` writes in a run with these `dts_opts`, as a person names
 /// it: [`Encoder::describe`], unless the options ask `dtsx` for a layout
 /// without the extension.
-pub fn described(encoder: Encoder, dts_opts: &str) -> String {
+pub fn described(track: impl Into<Track>, dts_opts: &str) -> String {
+    let track = track.into();
     match dts_layout(dts_opts) {
-        Some(layout) if encoder == Encoder::Dtsx => {
+        Some(layout) if track.encoder == Encoder::Dtsx => {
             format!("DTS-HD Master Audio {layout} by harlettizer")
         }
-        _ => encoder.describe().to_string(),
+        _ => track.describe(),
     }
 }
 
@@ -435,15 +447,11 @@ fn fold_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> 
 }
 
 /// The depth a FLAC stream is coded at when nothing chose it: from the
-/// original's, as measured on its waveforms. `None` when the codec is not
-/// FLAC, when a depth was chosen (it is among `options` then), or when the
-/// original cannot tell — harlettizer then codes 24.
-fn flac_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> {
-    let manifest = &job.manifest;
-    if manifest.iamf_codec != IamfCodec::Flac
-        || manifest.iamf_bits.is_some()
-        || names_codec(&options.join(" "))
-    {
+/// original's, as measured on its waveforms. `None` when the track's codec
+/// is not FLAC, when a depth was chosen (it is among the options then), or
+/// when the original cannot tell — harlettizer then codes 24.
+fn flac_depth(job: &Job, track: Track, progress: Progress) -> Option<u32> {
+    if track.codec != Some(IamfCodec::Flac) || job.manifest.iamf_bits.is_some() {
         return None;
     }
     match depth::measured(&job.extract_dir()) {
@@ -472,23 +480,24 @@ pub fn iamf(
     config: &Config,
     job: &Job,
     revoiced: &Revoiced,
-    encoder: Encoder,
+    track: Track,
     iamf_opts: &str,
     progress: Progress,
 ) -> Result<Encoded> {
+    let encoder = track.encoder;
     let program = tools::require(config, Tool::Harlettizer)?;
     let help = iamf_help(&program)?;
     iamf_mode(&program, &help, encoder)?;
     let options = split(iamf_opts)?;
-    let out = stream(job, encoder);
+    let out = stream(job, track);
     let log = job
         .master_dir()
-        .join(format!("harlettizer_{}_{REVOICED}.log", encoder.code()));
+        .join(format!("harlettizer_{}_{REVOICED}.log", track.code()));
     let depth = match encoder {
         Encoder::Iamf => fold_depth(job, &options, progress),
         _ => None,
     };
-    let flac_bits = flac_depth(job, &options, progress);
+    let flac_bits = flac_depth(job, track, progress);
     let options: Vec<String> = depth
         .map(|bits| vec!["--fold-depth".to_string(), bits.to_string()])
         .unwrap_or_default()
@@ -822,8 +831,8 @@ fn wrote(out: &Path) -> Result<()> {
 }
 
 /// Encode with Dee: the whole scene re-clustered into `clusters` elements
-/// — twelve, fourteen or sixteen, the nearest at or above what the
-/// original carried.
+/// — twelve, fourteen or sixteen, the nearest at or above the count given:
+/// the one chosen, or what the original carried.
 pub fn dee(
     config: &Config,
     job: &Job,

@@ -1,7 +1,8 @@
 //! The setup tab: the device and what suits it, what is installed, the
 //! two models, the folders — and one button that does all of it.
 
-use crate::app::{App, batch_size};
+use crate::app::App;
+use crate::edit::settle;
 use egui::{Color32, RichText, Ui};
 use omnifrog_core::config::{Config, DEFAULT_BATCH_SIZE, Engine};
 use omnifrog_core::doctor::Status;
@@ -9,7 +10,6 @@ use omnifrog_core::models::Role;
 use omnifrog_core::remote::{Agent, Verdict};
 use omnifrog_core::setup::Gpu;
 use omnifrog_core::tools::{self, Tool};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
@@ -112,55 +112,27 @@ fn batches(app: &mut App, ui: &mut Ui) {
 
 /// The fields of [`batches`]; whether one was changed for good.
 fn batch_fields(app: &mut App, ui: &mut Ui) -> bool {
-    let mut save = false;
+    let drawn = app.config.clone();
     ui.add_enabled_ui(!app.busy() && !app.config_detached, |ui| {
         ui.horizontal_wrapped(|ui| {
-            for device in 0..=app.config.remotes.len() {
-                if device > 0 {
-                    ui.separator();
-                }
-                let label = match device {
-                    0 => "This machine",
-                    n => &app.config.remotes[n - 1].host,
-                };
-                ui.label(label);
-                let Some(value) = batch_size(&mut app.config, device) else {
-                    continue;
-                };
-                save |= batch_field(ui, &mut app.batch_edits, device, value);
-                if *value != DEFAULT_BATCH_SIZE && ui.small_button("Reset to 1").clicked() {
-                    *value = DEFAULT_BATCH_SIZE;
-                    save = true;
-                }
+            let config = &mut app.config;
+            batch_field(ui, "This machine", &mut config.inference.batch_size);
+            for remote in &mut config.remotes {
+                ui.separator();
+                batch_field(ui, &remote.host, &mut remote.batch_size);
             }
         });
     });
-    save
+    settle(ui, &mut app.edit, drawn, &mut app.config)
 }
 
-/// One batch size, dragged, typed or set by an accessibility tool. `true`
-/// once it is changed for good: not at each digit or step, nor for one
-/// Escape took back.
-fn batch_field(
-    ui: &mut Ui,
-    edits: &mut BTreeMap<usize, u32>,
-    device: usize,
-    value: &mut u32,
-) -> bool {
-    let drawn = *value;
-    let edit = ui
-        .add(egui::DragValue::new(value).range(0..=u32::MAX).speed(0.1))
+fn batch_field(ui: &mut Ui, device: &str, value: &mut u32) {
+    ui.label(device);
+    ui.add(egui::DragValue::new(value).range(0..=u32::MAX).speed(0.1))
         .on_hover_text("Drag or click to enter a value for this GPU.");
-    if edit.has_focus() || edit.dragged() {
-        edits.entry(device).or_insert(drawn);
-        return false;
+    if *value != DEFAULT_BATCH_SIZE && ui.small_button("Reset to 1").clicked() {
+        *value = DEFAULT_BATCH_SIZE;
     }
-    let edited = edits.remove(&device);
-    let before = edited.unwrap_or(drawn);
-    if edited.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        *value = before;
-    }
-    *value != before
 }
 
 /// The configuration's `remotes`: each one's GPU, or why it cannot take
@@ -632,7 +604,7 @@ mod tests {
                 if app.tab == Tab::Setup {
                     *saves += u32::from(batch_fields(app, ui));
                 }
-                *saves += u32::from(app.batch_edits_left());
+                *saves += u32::from(app.edit_left(Tab::Setup));
             });
             // No renderer takes the font atlas here.
             output.textures_delta.clear();

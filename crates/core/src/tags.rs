@@ -21,7 +21,7 @@
 //! - `OMNIFROG_TOOL` — this program and its version, so a track says which
 //!   of the two tools made it.
 
-use crate::config::{Encoder, IamfCodec};
+use crate::config::{Encoder, IamfCodec, Track};
 use crate::encode::{join, split};
 use crate::job::{Manifest, SeparateState};
 use crate::models::Catalogue;
@@ -30,19 +30,14 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Write the tags of the track `encoder` made to `path`, in the XML
+/// Write the tags of `track` to `path`, in the XML
 /// `mkvmerge --tags` reads (the one `mkvextract tags` writes). mkvmerge adds
 /// the track's UID itself for the track `--tags TID:` names.
-pub fn write(
-    manifest: &Manifest,
-    encoder: Encoder,
-    catalogue: &Catalogue,
-    path: &Path,
-) -> Result<()> {
+pub fn write(manifest: &Manifest, track: Track, catalogue: &Catalogue, path: &Path) -> Result<()> {
     let tags = [
         ("OMNIFROG_DATE", utc_now()),
         ("OMNIFROG_MODELS", models(manifest, catalogue)),
-        ("OMNIFROG_MANIFEST", published(manifest, encoder)?),
+        ("OMNIFROG_MANIFEST", published(manifest, track)?),
         ("OMNIFROG_TOOL", format!("{NAME} {VERSION}")),
     ];
     let mut xml = String::from(
@@ -74,7 +69,7 @@ fn models(manifest: &Manifest, catalogue: &Catalogue) -> String {
     )
 }
 
-/// The manifest as the track `encoder` made carries it: what describes the
+/// The manifest as `track` carries it: what describes the
 /// track — its sources, models, parameters and measurements — and nothing
 /// that is only a resume's bookkeeping or a path on the machine that made
 /// it. The source is its file name alone; the stems' signatures, which hold
@@ -83,13 +78,17 @@ fn models(manifest: &Manifest, catalogue: &Catalogue) -> String {
 /// options, the checkpoints and the encoder's own words keep the file name
 /// of any path in them; the manifest itself keeps them whole, for the
 /// encoder and for a resume. It is the track's own, not the run's: of the
-/// encoders the run names, the one that made this track and what it left;
-/// of their free options only this one's — the others were handed to
-/// nothing that is in the track.
-fn published(manifest: &Manifest, encoder: Encoder) -> Result<String> {
+/// encoders the run names, the one that made this track and what it left,
+/// and of the IAMF codecs the track's; of their free options only this
+/// one's — the others were handed to nothing that is in the track.
+fn published(manifest: &Manifest, track: impl Into<Track>) -> Result<String> {
+    let track = track.into();
+    let encoder = track.encoder;
     let mut manifest = manifest.clone();
+    let codec = track.codec.unwrap_or(manifest.iamf_codecs.first());
     manifest.encoders = encoder.into();
-    manifest.encodes.retain(|state| state.encoder == encoder);
+    manifest.iamf_codecs = codec.into();
+    manifest.encodes.retain(|state| state.track() == track);
     manifest.extra.clear();
     for options in [
         &mut manifest.hz_opts,
@@ -116,6 +115,7 @@ fn published(manifest: &Manifest, encoder: Encoder) -> Result<String> {
     }
     for (theirs, key) in [
         (Encoder::Hz, "hz_opts"),
+        (Encoder::Dee, "dee_elements"),
         (Encoder::Joc, "joc_opts"),
         (Encoder::Dtsx, "dts_opts"),
     ] {
@@ -127,8 +127,11 @@ fn published(manifest: &Manifest, encoder: Encoder) -> Result<String> {
         for key in ["iamf_opts", "iamf_codec", "iamf_bitrate", "iamf_bits"] {
             object.remove(key);
         }
-    } else if manifest.iamf_codec != IamfCodec::Opus {
-        object.remove("iamf_bitrate");
+    } else {
+        object.remove(match codec {
+            IamfCodec::Flac => "iamf_bitrate",
+            IamfCodec::Opus => "iamf_bits",
+        });
     }
     if let Some(name) = manifest.source.file_name() {
         object.insert(
@@ -359,7 +362,7 @@ mod tests {
             serde_json::from_str(&published(&manifest, Encoder::Iamf).unwrap()).unwrap();
         assert_eq!(tag["iamf_codec"], "flac");
         assert!(tag.get("iamf_bitrate").is_none(), "{tag}");
-        manifest.iamf_codec = IamfCodec::Opus;
+        manifest.iamf_codecs = IamfCodec::Opus.into();
         manifest.iamf_bitrate = 48;
         let tag: Value =
             serde_json::from_str(&published(&manifest, Encoder::Iamf).unwrap()).unwrap();
@@ -371,6 +374,25 @@ mod tests {
     }
 
     #[test]
+    fn each_codec_of_an_iamf_carries_its_own() {
+        let mut manifest = crate::job::tests::manifest();
+        manifest.encoders = Encoder::Iamf.into();
+        manifest.iamf_codecs = "flac,opus".parse().unwrap();
+        manifest.iamf_bits = Some(16);
+        let tags: Vec<Value> = manifest
+            .tracks()
+            .into_iter()
+            .map(|track| serde_json::from_str(&published(&manifest, track).unwrap()).unwrap())
+            .collect();
+        assert_eq!(tags[0]["iamf_codec"], "flac");
+        assert_eq!(tags[0]["iamf_bits"], 16);
+        assert!(tags[0].get("iamf_bitrate").is_none());
+        assert_eq!(tags[1]["iamf_codec"], "opus");
+        assert_eq!(tags[1]["iamf_bitrate"], 64);
+        assert!(tags[1].get("iamf_bits").is_none());
+    }
+
+    #[test]
     fn each_track_of_a_run_with_several_encoders_carries_its_own() {
         let mut manifest = crate::job::tests::manifest();
         manifest.encoders = "hz,iamf".parse().unwrap();
@@ -378,6 +400,7 @@ mod tests {
         manifest.iamf_bits = Some(16);
         let encoded = |encoder: Encoder, stream: &str, depth| crate::job::EncodeState {
             encoder,
+            codec: None,
             stream: stream.into(),
             summary: format!("by {}", encoder.code()),
             depth,
@@ -624,6 +647,7 @@ mod tests {
         manifest.encodes = encoders
             .map(|encoder| EncodeState {
                 encoder,
+                codec: None,
                 stream: "/private/job/3.master/vf".into(),
                 summary: "FLAC; cannot write /private/r.json".into(),
                 depth: None,

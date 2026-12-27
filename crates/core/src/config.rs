@@ -73,6 +73,10 @@ pub struct Config {
     /// Options passed verbatim to `harlettizer encode`, after the ones this
     /// program sets itself (`--overlay`, `--fold-depth`, `--progress`, `--out`).
     pub hz_opts: String,
+    /// How many elements Dee re-clusters the scene into (`encoder: dee`):
+    /// 12, 14 or 16. Absent, the nearest at or above what the original has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dee_elements: Option<u32>,
     /// Options passed verbatim to `harlettizer ac3 --eac3 --joc` (`encoder:
     /// joc`), after the ones this program sets itself (`--out`,
     /// `--progress`, `--mono-prefix`): `--bitrate`, `--dialnorm`.
@@ -89,8 +93,10 @@ pub struct Config {
     /// `--mono-prefix`, the codec below). Empty is harlettizer's own
     /// choice for everything else.
     pub iamf_opts: String,
-    /// What the IAMF stream is coded with: FLAC, lossless, or Opus, lossy.
-    pub iamf_codec: IamfCodec,
+    /// What the IAMF stream is coded with: FLAC, lossless, or Opus, lossy —
+    /// or both (`iamf_codec: [flac, opus]`), a track of each from one run.
+    #[serde(rename = "iamf_codec", alias = "iamf_codecs")]
+    pub iamf_codecs: IamfCodecs,
     /// Opus only: kilobits a second for each channel; a coupled pair takes
     /// twice it and the LFE a quarter.
     pub iamf_bitrate: u32,
@@ -129,10 +135,11 @@ impl Default for Config {
             inference: Inference::default(),
             encoders: Encoders::default(),
             hz_opts: DEFAULT_HZ_OPTS.to_string(),
+            dee_elements: None,
             joc_opts: DEFAULT_JOC_OPTS.to_string(),
             dts_opts: String::new(),
             iamf_opts: String::new(),
-            iamf_codec: IamfCodec::default(),
+            iamf_codecs: IamfCodecs::default(),
             iamf_bitrate: DEFAULT_IAMF_BITRATE,
             iamf_bits: None,
             cancel_duplicates: true,
@@ -746,6 +753,17 @@ pub enum IamfCodec {
 }
 
 impl IamfCodec {
+    /// In the order their tracks are written.
+    pub const ALL: [IamfCodec; 2] = [IamfCodec::Flac, IamfCodec::Opus];
+
+    /// Its name, as a person writes it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flac => "FLAC",
+            Self::Opus => "Opus",
+        }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::Flac => "flac",
@@ -786,10 +804,10 @@ impl IamfCodec {
     pub fn name_part(self, bitrate: u32, free: &str) -> String {
         let (codec, bitrate) = if names_codec(free) {
             (
-                free_value(free, "--codec")
+                option_value(free, "--codec")
                     .unwrap_or_else(|| "flac".to_string())
                     .to_ascii_lowercase(),
-                free_value(free, "--bitrate")
+                option_value(free, "--bitrate")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(ENCODER_OPUS_BITRATE),
             )
@@ -804,13 +822,187 @@ impl IamfCodec {
     }
 }
 
+/// The codecs a run codes its IAMF in: one, or both, each a track of its
+/// own. Never empty, none twice, and always FLAC before Opus. In a file one
+/// codec is its name, as it always was (`iamf_codec: opus`), and both are a
+/// list (`[flac, opus]`) or one string (`flac,opus`), which is also what
+/// `--iamf-codec` takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IamfCodecs(Vec<IamfCodec>);
+
+impl Default for IamfCodecs {
+    fn default() -> Self {
+        IamfCodec::default().into()
+    }
+}
+
+impl From<IamfCodec> for IamfCodecs {
+    fn from(codec: IamfCodec) -> Self {
+        Self(vec![codec])
+    }
+}
+
+impl IamfCodecs {
+    fn new(list: Vec<IamfCodec>) -> std::result::Result<Self, String> {
+        let codecs: Vec<IamfCodec> = IamfCodec::ALL
+            .into_iter()
+            .filter(|codec| list.contains(codec))
+            .collect();
+        if codecs.is_empty() {
+            return Err("no IAMF codec is named: flac, opus, or both".to_string());
+        }
+        if codecs.len() < list.len() {
+            return Err("an IAMF codec is named twice: each one writes one track".to_string());
+        }
+        Ok(Self(codecs))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = IamfCodec> + '_ {
+        self.0.iter().copied()
+    }
+
+    pub fn contains(&self, codec: IamfCodec) -> bool {
+        self.0.contains(&codec)
+    }
+
+    pub fn first(&self) -> IamfCodec {
+        self.0[0]
+    }
+
+    /// The codec, when there is only one.
+    pub fn only(&self) -> Option<IamfCodec> {
+        match self.0.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    /// Add `codec` or take it out, for a front end's switch; whether
+    /// anything changed. The last one stays.
+    pub fn set(&mut self, codec: IamfCodec, on: bool) -> bool {
+        let list = IamfCodec::ALL
+            .into_iter()
+            .filter(|c| if *c == codec { on } else { self.contains(*c) })
+            .collect::<Vec<_>>();
+        if list.is_empty() || list == self.0 {
+            return false;
+        }
+        self.0 = list;
+        true
+    }
+}
+
+impl std::str::FromStr for IamfCodecs {
+    type Err = String;
+
+    /// `flac`, `opus`, or both apart by a comma or a plus.
+    fn from_str(names: &str) -> std::result::Result<Self, String> {
+        let mut list = Vec::new();
+        for name in names.split([',', '+']).map(str::trim) {
+            list.push(
+                IamfCodec::ALL
+                    .into_iter()
+                    .find(|codec| codec.code() == name)
+                    .ok_or_else(|| format!("IAMF codec {name:?}: flac, opus, or both"))?,
+            );
+        }
+        Self::new(list)
+    }
+}
+
+impl Serialize for IamfCodecs {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        // One codec as it was always written.
+        match self.0.as_slice() {
+            [one] => one.serialize(serializer),
+            both => both.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IamfCodecs {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Shape {
+            Names(String),
+            List(Vec<IamfCodec>),
+        }
+        match Shape::deserialize(deserializer)? {
+            Shape::Names(names) => names.parse(),
+            Shape::List(list) => Self::new(list),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One track a run writes: the encoder that makes it and, for IAMF, the
+/// codec it is coded with. `codec` is `None` for every other encoder, and
+/// for an IAMF whose free options say themselves what to code with — they
+/// say it once, so there is one track whatever codecs are chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Track {
+    pub encoder: Encoder,
+    pub codec: Option<IamfCodec>,
+}
+
+impl From<Encoder> for Track {
+    fn from(encoder: Encoder) -> Self {
+        Self {
+            encoder,
+            codec: None,
+        }
+    }
+}
+
+impl Track {
+    /// The tracks of a run, in its encoders' order.
+    pub fn of(encoders: &Encoders, codecs: &IamfCodecs, iamf_opts: &str) -> Vec<Self> {
+        let free = names_codec(iamf_opts);
+        let mut tracks = Vec::new();
+        for encoder in encoders.iter() {
+            if !encoder.is_iamf() || free {
+                tracks.push(encoder.into());
+                continue;
+            }
+            tracks.extend(codecs.iter().map(|codec| Self {
+                encoder,
+                codec: Some(codec),
+            }));
+        }
+        tracks
+    }
+
+    /// What tells its files from another track's in the job's directory:
+    /// the encoder's code, and `-opus` for the lossy IAMF.
+    pub fn code(self) -> String {
+        match self.codec {
+            Some(IamfCodec::Opus) => format!("{}-opus", self.encoder.code()),
+            _ => self.encoder.code().to_string(),
+        }
+    }
+
+    /// What it is, as a person names it.
+    pub fn describe(self) -> String {
+        match self.codec {
+            Some(codec) => format!("{}, {}", self.encoder.describe(), codec.label()),
+            None => self.encoder.describe().to_string(),
+        }
+    }
+}
+
 /// What `harlettizer iamf` codes Opus at when no `--bitrate` reaches it, in
 /// kbit/s a channel.
 const ENCODER_OPUS_BITRATE: u32 = 96;
 
 /// The value free options give a flag, written `--flag value` or
 /// `--flag=value`; the last one, as the encoder would read it.
-fn free_value(free: &str, flag: &str) -> Option<String> {
+pub fn option_value(free: &str, flag: &str) -> Option<String> {
     let mut words = words(free).into_iter();
     let mut found = None;
     while let Some(word) = words.next() {
@@ -822,6 +1014,66 @@ fn free_value(free: &str, flag: &str) -> Option<String> {
     }
     found
 }
+
+/// Whether free options hold a flag that takes no value.
+pub fn has_switch(free: &str, flag: &str) -> bool {
+    words(free).iter().any(|word| word == flag)
+}
+
+/// Give a flag of free options this value, or take the flag out; every other
+/// option stays as it is, in its place. This is how a front end's controls
+/// and the options typed by hand are one and the same setting. Options that
+/// cannot be split (an unbalanced quote) are left alone.
+pub fn set_option(free: &mut String, flag: &str, value: Option<&str>) {
+    let new = value.map(|value| vec![flag.to_string(), value.to_string()]);
+    replace(free, flag, true, new);
+}
+
+/// Put a flag that takes no value in free options, or take it out, as
+/// [`set_option`] does.
+pub fn set_switch(free: &mut String, flag: &str, on: bool) {
+    replace(free, flag, false, on.then(|| vec![flag.to_string()]));
+}
+
+fn replace(free: &mut String, flag: &str, valued: bool, mut new: Option<Vec<String>>) {
+    let Ok(old) = crate::encode::split(free) else {
+        return;
+    };
+    let glued = format!("{flag}=");
+    let mut kept = Vec::new();
+    let mut old = old.into_iter();
+    while let Some(word) = old.next() {
+        if word == flag {
+            if valued {
+                old.next();
+            }
+        } else if !(valued && word.starts_with(&glued)) {
+            kept.push(word);
+            continue;
+        }
+        // Where the flag was first; a second one goes.
+        kept.extend(new.take().unwrap_or_default());
+    }
+    kept.extend(new.unwrap_or_default());
+    *free = crate::encode::join(&kept);
+}
+
+/// The rate a lossy encode's options state, as the output's name says it:
+/// nothing at the 768 kbit/s of a fresh configuration, so those keep the
+/// name they always had, and the rate at any other, so that one is written
+/// beside them and not over them.
+pub fn rate_part(options: &str) -> String {
+    match option_value(options, "--bitrate") {
+        Some(rate) if rate != DEFAULT_RATE && rate.chars().all(|c| c.is_ascii_digit()) => rate,
+        _ => String::new(),
+    }
+}
+
+/// The rate in [`DEFAULT_JOC_OPTS`].
+const DEFAULT_RATE: &str = "768";
+
+/// The element counts Dee re-clusters a scene into.
+pub const DEE_ELEMENTS: [u32; 3] = [12, 14, 16];
 
 /// Free options as the words the encoder is handed: split the very way the
 /// encode splits them, quotes taken off. Read any other way, `--bitrate '48'`
@@ -1290,6 +1542,65 @@ remotes:
         assert_eq!(legacy.inference.batch_size, 0);
     }
 
+    /// A configuration with every key a full installation sets, as the
+    /// window writes it: each one is read, none is left over, and saving it
+    /// changes nothing.
+    #[test]
+    fn a_full_configuration_is_read_whole_and_written_back() {
+        let text = "\
+work_dir: /work
+models_dir: ~/models
+python: /venv/bin/python
+msst_dir: /msst
+tools:
+  harletty: /tools/harletty
+  harlettizer: /tools/harlettizer
+  dee: /tools/dee.exe
+models:
+  vo: gfu3
+  vf: kf2b
+pairs:
+  original: false
+  dub: false
+  centre_twice: false
+inference:
+  engine: pymss
+  overlap: 25
+  block_seconds: 600
+  batch_size: 1
+encoder:
+- hz
+- dee
+- joc
+- dtsx
+- iamf
+hz_opts: --gpu hip --thorough
+joc_opts: --bitrate 768 --gpu hip
+dts_opts: --gpu hip
+iamf_opts: ''
+iamf_codec:
+- flac
+- opus
+iamf_bitrate: 96
+cancel_duplicates: true
+keep_work: false
+remotes:
+- host: user@gpu-box
+  command: omnifrog
+  idle_below_gib: 1.0
+  batch_size: 4
+";
+        let config: Config = serde_yaml_ng::from_str(text).unwrap();
+        assert_eq!(config.encoders.len(), 5);
+        assert_eq!(config.iamf_codecs.iter().len(), 2);
+        assert_eq!(config.inference.batch_size, 1);
+        assert_eq!(config.remotes[0].batch_size, 4);
+        assert!(config.extra.is_empty(), "{:?}", config.extra);
+        let value = |text: &str| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).unwrap();
+        let back = serde_yaml_ng::to_string(&config).unwrap();
+        assert_eq!(value(&back), value(text), "{back}");
+    }
+
     #[test]
     fn a_remote_is_a_bare_host_or_the_full_form() {
         let config: Config = serde_yaml_ng::from_str(
@@ -1315,13 +1626,74 @@ remotes:
     }
 
     #[test]
+    fn both_iamf_codecs_are_a_list_and_one_is_its_name() {
+        for text in ["iamf_codec: [opus, flac]", "iamf_codec: flac,opus"] {
+            let config: Config = serde_yaml_ng::from_str(text).unwrap();
+            let codecs: Vec<IamfCodec> = config.iamf_codecs.iter().collect();
+            assert_eq!(codecs, IamfCodec::ALL, "{text}");
+            let back = serde_yaml_ng::to_string(&config).unwrap();
+            assert!(back.contains("iamf_codec:\n- flac\n- opus\n"), "{back}");
+        }
+        for refused in ["[]", "[flac, flac]", "lpcm"] {
+            let text = format!("iamf_codec: {refused}");
+            assert!(serde_yaml_ng::from_str::<Config>(&text).is_err(), "{text}");
+        }
+        // The last one on stays.
+        let mut codecs: IamfCodecs = IamfCodec::Flac.into();
+        assert!(!codecs.set(IamfCodec::Flac, false));
+        assert!(codecs.set(IamfCodec::Opus, true));
+        assert!(codecs.set(IamfCodec::Flac, false));
+        assert_eq!(codecs.only(), Some(IamfCodec::Opus));
+    }
+
+    #[test]
+    fn a_run_has_a_track_for_each_codec_of_its_iamf() {
+        let encoders: Encoders = "hz,iamf".parse().unwrap();
+        let both: IamfCodecs = "flac,opus".parse().unwrap();
+        let codes = |free: &str| -> Vec<String> {
+            Track::of(&encoders, &both, free)
+                .into_iter()
+                .map(Track::code)
+                .collect()
+        };
+        assert_eq!(codes("--overlay-cost 0"), ["hz", "iamf", "iamf-opus"]);
+        // Options that name the codec name one.
+        assert_eq!(codes("--codec opus"), ["hz", "iamf"]);
+    }
+
+    #[test]
+    fn an_option_is_set_in_its_place_and_the_others_are_left() {
+        let mut free = "--bitrate 768 --mono 'a b' --bitrate=640".to_string();
+        assert_eq!(option_value(&free, "--bitrate").as_deref(), Some("640"));
+        set_option(&mut free, "--bitrate", Some("448"));
+        assert_eq!(free, r#"--bitrate 448 --mono "a b""#);
+        set_option(&mut free, "--dialnorm", Some("-27"));
+        assert_eq!(free, r#"--bitrate 448 --mono "a b" --dialnorm -27"#);
+        set_option(&mut free, "--bitrate", None);
+        assert_eq!(free, r#"--mono "a b" --dialnorm -27"#);
+        // A switch takes nothing after it with it.
+        let mut free = "--fast --gpu hip".to_string();
+        set_switch(&mut free, "--fast", false);
+        assert_eq!(free, "--gpu hip");
+        set_switch(&mut free, "--thorough", true);
+        assert!(has_switch(&free, "--thorough"));
+        // A quote goes through; one left open is not touched.
+        let mut free = r#""it's" --x 1"#.to_string();
+        set_option(&mut free, "--x", Some("2"));
+        assert_eq!(crate::encode::split(&free).unwrap(), ["it's", "--x", "2"]);
+        let mut open = "--x '1".to_string();
+        set_option(&mut open, "--x", Some("2"));
+        assert_eq!(open, "--x '1");
+    }
+
+    #[test]
     fn the_iamf_codec_is_flac_unless_opus_is_asked_for() {
         let config: Config = serde_yaml_ng::from_str("encoder: iamf\n").unwrap();
-        assert_eq!(config.iamf_codec, IamfCodec::Flac);
+        assert_eq!(config.iamf_codecs, IamfCodec::Flac.into());
         assert_eq!(config.iamf_bitrate, DEFAULT_IAMF_BITRATE);
         let config: Config =
             serde_yaml_ng::from_str("iamf_codec: opus\niamf_bitrate: 48\n").unwrap();
-        assert_eq!(config.iamf_codec, IamfCodec::Opus);
+        assert_eq!(config.iamf_codecs, IamfCodec::Opus.into());
         assert_eq!(config.iamf_bitrate, 48);
         let back = serde_yaml_ng::to_string(&config).unwrap();
         assert!(back.contains("iamf_codec: opus"), "{back}");

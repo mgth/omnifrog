@@ -1,9 +1,11 @@
 //! The film tab: the file, its two tracks, the run's options, Start.
 
 use crate::app::{App, Tab};
+use crate::edit::settle;
 use crate::run::clock;
+use crate::view_formats;
 use egui::{Color32, RichText, Ui};
-use omnifrog_core::config::{Encoder, Encoders, IAMF_BITS, IamfCodec};
+use omnifrog_core::config::{Encoder, Encoders};
 use omnifrog_core::encode::dts_is_x;
 use std::time::Duration;
 
@@ -160,8 +162,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(10.0);
     ui.heading("Output");
     let form = &mut app.form;
+    let drawn = app.config.clone();
     let config = &mut app.config;
-    let mut save = false;
     egui::Grid::new("options")
         .num_columns(2)
         .spacing([14.0, 8.0])
@@ -231,7 +233,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                 // for every format that is on, all from the one separation.
                 ui.horizontal_wrapped(|ui| {
                     let encoders = &mut config.encoders;
-                    save |= format_switch(
+                    format_switch(
                         ui,
                         encoders,
                         &[Encoder::Hz],
@@ -239,7 +241,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         "TrueHD Atmos that keeps the original's elements and pans the new \
                          voices onto them",
                     );
-                    save |= format_switch(
+                    format_switch(
                         ui,
                         encoders,
                         &[Encoder::Dee],
@@ -247,20 +249,20 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         "TrueHD Atmos by Dee, an encoder you supply, which re-clusters the \
                          whole scene",
                     );
-                    save |= format_switch(
+                    format_switch(
                         ui,
                         encoders,
                         &[Encoder::Joc],
                         "E-AC-3 JOC",
                         "E-AC-3 with joint object coding, the lossy Atmos a streaming service \
                          carries, by harlettizer: a 5.1 core and the scene beside it as objects, \
-                         fifteen at most; its options are the configuration's joc_opts",
+                         fifteen at most",
                     );
                     let (label, about) = dts_format(&config.dts_opts);
-                    save |= format_switch(ui, encoders, &[Encoder::Dtsx], label, about);
+                    format_switch(ui, encoders, &[Encoder::Dtsx], label, about);
                     // One switch for IAMF, which starts as the overlay;
                     // what becomes of the voices is chosen under it.
-                    save |= format_switch(
+                    format_switch(
                         ui,
                         encoders,
                         &[Encoder::Iamf, Encoder::IamfBed],
@@ -275,99 +277,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                          encoded as each",
                     );
                 }
-                if config.encoders.any_iamf() {
-                    ui.horizontal(|ui| {
-                        let before = IamfModes::of(&config.encoders);
-                        let mut modes = before;
-                        ui.label("Voices");
-                        ui.radio_value(&mut modes, IamfModes::Objects, "panned onto the objects")
-                            .on_hover_text(
-                                "the same objects as the TrueHD overlay, the voices projected \
-                                 onto them the same way, under the same guards",
-                            );
-                        ui.radio_value(&mut modes, IamfModes::Bed, "on the bed")
-                            .on_hover_text(
-                                "the voices put on the fixed bed, the original's other objects \
-                                 left independent; written beside the other, as …-iamf-bed.mka",
-                            );
-                        ui.radio_value(&mut modes, IamfModes::Both, "both")
-                            .on_hover_text("a track of each, from the same run");
-                        if modes != before {
-                            modes.choose(&mut config.encoders);
-                            save = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let before = config.iamf_codec;
-                        ui.label("Codec");
-                        ui.radio_value(&mut config.iamf_codec, IamfCodec::Flac, "FLAC")
-                            .on_hover_text("lossless, about half the size of the samples");
-                        let bits_before = config.iamf_bits;
-                        ui.add_enabled_ui(config.iamf_codec == IamfCodec::Flac, |ui| {
-                            egui::ComboBox::from_id_salt("flac-bits")
-                                .selected_text(bits_label(config.iamf_bits))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut config.iamf_bits,
-                                        None,
-                                        bits_label(None),
-                                    )
-                                    .on_hover_text(
-                                        "measured on the original: 16 for a master at 16 bits or \
-                                         fewer, 24 otherwise; FLAC drops the bits no sample sets",
-                                    );
-                                    for bits in IAMF_BITS {
-                                        ui.selectable_value(
-                                            &mut config.iamf_bits,
-                                            Some(bits),
-                                            bits_label(Some(bits)),
-                                        );
-                                    }
-                                })
-                                .response
-                                .on_disabled_hover_text("FLAC only: Opus has no depth");
-                        });
-                        save |= config.iamf_bits != bits_before;
-                        ui.radio_value(&mut config.iamf_codec, IamfCodec::Opus, "Opus")
-                            .on_hover_text(
-                                "lossy, what a browser or a streaming service is sent; the \
-                                 file is named for its bitrate, …-iamf-opus64.mka",
-                            );
-                        save |= config.iamf_codec != before;
-                        let opus = config.iamf_codec == IamfCodec::Opus;
-                        let rate = ui
-                            .add_enabled(
-                                opus,
-                                egui::DragValue::new(&mut config.iamf_bitrate)
-                                    .range(6..=256)
-                                    .speed(1.0)
-                                    .suffix(" kbit/s a channel"),
-                            )
-                            .on_hover_text(
-                                "a coupled pair is coded at twice it and the LFE at a quarter: \
-                                 64 puts a 7.1.4 bed at about 720 kbit/s; YouTube's IAMF runs \
-                                 at about 46",
-                            )
-                            .on_disabled_hover_text("Opus only: FLAC is lossless");
-                        save |= rate.drag_stopped() || rate.lost_focus();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Options");
-                        let edit = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut config.iamf_opts)
-                                    .hint_text("harlettizer's defaults")
-                                    .desired_width(320.0),
-                            )
-                            .on_hover_text(
-                                "passed to `harlettizer iamf` as they are, after the codec: \
-                                 --bits 16|24 for FLAC; for the overlay, its guards as for \
-                                 TrueHD (--overlay-cost 0, …). A --codec or --bitrate here \
-                                 replaces the choice above",
-                            );
-                        save |= edit.lost_focus();
-                    });
-                }
+                view_formats::ui(ui, config);
             });
             ui.end_row();
 
@@ -421,7 +331,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             ui.end_row();
         });
 
-    if save {
+    if settle(ui, &mut app.edit, drawn, &mut app.config) {
         app.save_config();
     }
 
@@ -450,7 +360,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
 /// them: one, the other, or a track of each — which a configuration may
 /// name too, and the choice must not hide.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum IamfModes {
+pub enum IamfModes {
     Objects,
     Bed,
     Both,
@@ -459,7 +369,7 @@ enum IamfModes {
 impl IamfModes {
     /// What `encoders` names; the overlay when it names no IAMF, which is
     /// what its switch turns on.
-    fn of(encoders: &Encoders) -> Self {
+    pub fn of(encoders: &Encoders) -> Self {
         match (
             encoders.contains(Encoder::Iamf),
             encoders.contains(Encoder::IamfBed),
@@ -473,7 +383,7 @@ impl IamfModes {
     /// Make `encoders` name these modes, each staying where it stood among
     /// the others: one takes the other's place, a second goes in beside
     /// the first, and the one given up goes out.
-    fn choose(self, encoders: &mut Encoders) {
+    pub fn choose(self, encoders: &mut Encoders) {
         match self {
             Self::Both => {
                 encoders.set(Encoder::Iamf, true);
@@ -544,14 +454,6 @@ fn dts_format(dts_opts: &str) -> (&'static str, &'static str) {
              configuration's dts_opts name a layout that has none, and the scene is rendered \
              to its channels, lossless; without --layout there it is DTS:X, 7.1.4",
         )
-    }
-}
-
-/// What the FLAC depth menu says for a choice.
-fn bits_label(bits: Option<u32>) -> String {
-    match bits {
-        None => "the source's depth".to_string(),
-        Some(bits) => format!("{bits} bits"),
     }
 }
 
