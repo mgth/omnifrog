@@ -383,22 +383,8 @@ fn run_logged(
                 let master = MasterSet::find(&job.extract_dir())?;
                 let signature = signature_original(&job.manifest);
                 claim(&mut job, separate::Stage::Original, &signature)?;
-                // The dub's followers wait for their step beside this one.
-                let beside = followed
-                    .dub
-                    .as_mut()
-                    .map(separate::Followed::beside)
-                    .unwrap_or_default();
-                let done = separate::original(
-                    config,
-                    &job,
-                    model_original,
-                    &master,
-                    job.manifest.pairs,
-                    followed.original.take(),
-                    &beside,
-                    progress,
-                )?;
+                let done =
+                    followed.separate_original(config, &job, model_original, &master, progress)?;
                 job.manifest.separate_original = Some(SeparateState {
                     signature,
                     elements: done.elements,

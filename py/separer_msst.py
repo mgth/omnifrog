@@ -5,6 +5,7 @@
             SEP\t<dossier_sortie>\t<wav1>[\t<wav2> ...]   -> sépare le lot (même contrat que ci-dessous : "GLOB", "OK <base>" par entrée), puis "FIN" ; sur erreur "ERR <message>" (le worker survit)
             GRID\t<rate>                                    -> "GRID <step> <ahead>", then "FIN" (pymss on a GPU only, "ERR" otherwise): how an input labelled <rate> is cut
                                                                into blocks — block k, unless it is the last, can be made once the input holds (k + 1) x step + ahead frames
+            PRIME\t<base>\t<rate>\t<frames>\t<wav>          -> optional prefix of block zero, only after GRID advertised "PRIME <frames>"
             BLK\t<out>\t<base>\t<rate>\t<frames>\t<whole>\t<wav1>[\t<wav2>]
                                                             -> one block of an element the extraction is still writing (cf. bloc_suivi): its inputs, growing mono WAVs
                                                                (two side by side for a pair), hold <frames> frames, and are complete at that when <whole> is 1.
@@ -282,6 +283,19 @@ def charge_pymss(config, checkpoint, model_type, bigshifts, use_tta, overlap, pc
    if batch > 0:       reglages["batch_size"] = batch                           # Configuration's inference.batch_size
    if reglages:
       sep.update_inference_params(sep.config, reglages)
+   # Only these versions, checkpoints and this window plan have been checked for
+   # independent windows (bit for bit against a whole pass). Others keep whole blocks.
+   from importlib.metadata import version, PackageNotFoundError
+   try:
+      known = version("pymss") in ("2.1.6", "2.4.2")
+   except PackageNotFoundError:
+      known = False
+   sep.omnifrog_exact_windows = (known and model_type == "mel_band_roformer" and os.path.basename(checkpoint) in (
+      "mel_band_roformer_instrumental_fullness_v3_gabox.ckpt", "mel_band_roformer_kim_ft2_bleedless_unwa.ckpt")
+      and str(sep.device).startswith("cuda") and use_tta == "0" and not sep.output_normalize
+      and not getattr(sep.model, "training", True)
+      and not sep.config.inference.get("normalize") and sep.config.inference.get("batch_size") == 1
+      and c == 485100 and sep.config.inference.get("overlap_size") == c // 4)
    print(f"MOTEUR pymss, {'au pas de MSST' if pct <= 0 else f'recouvrement {pct} %'}", flush=True)
    sys.stderr.write(f"pymss : fenêtre {c}, recouvrement {sep.config.inference.get('overlap_size')} échantillons, lots de {sep.config.inference.get('batch_size')}, blocs de {bloc_s or BLOC_PYMSS_S} s\n")
    return sep, progres, (bloc_s or BLOC_PYMSS_S)
@@ -330,7 +344,47 @@ def fond_bloc(voix, sans, queue, fondu, dernier):
    suite = None if dernier else (voix[garde:].copy(), sans[garde:].copy())
    return voix[:garde], sans[:garde], suite
 
-def stems_pymss(sep, x):                                                        # Un bloc (échantillons, canaux) -> (voix, sansvoix) de la même longueur, (échantillons, canaux du modèle)
+# Only in the validated batch-one plan below. In runs of silent hops
+# retain two full hops on each side and a template in the middle. At
+# 25% overlap every window contributing to that template sees only zero
+# bits. Removing integral hops leaves the grid, both borders, and every
+# non-silent window unchanged. Repeat actual model output, not synthetic
+# silence. Never treat low-level signals (or even -0.0) as zero bits.
+def compact_silence(x, step):
+   n = len(x) // step
+   if n < 6:
+      return x, []
+   zero = ~x[:n*step].view(np.uint32).reshape(n, -1).any(axis=1)
+   bounds = np.flatnonzero(np.diff(zero, prepend=False, append=False))
+   skips = [(int(a+3)*step, int(b-2)*step) for a,b in bounds.reshape(-1, 2) if b-a > 5]
+   if not skips:
+      return x, []
+   parts, last = [], 0
+   for a,b in skips:
+      parts.append(x[last:a])
+      last = b
+   return np.concatenate(parts + [x[last:]]), skips
+
+def expand_silence(stem, n, skips, step):
+   out = np.empty((n, stem.shape[1]), dtype=stem.dtype)
+   last = src = 0
+   for a,b in skips:
+      out[last:a] = stem[src:src+a-last]
+      out[a:b].reshape(-1,step,stem.shape[1])[:] = out[a-step:a]
+      src += a-last
+      last = b
+   out[last:] = stem[src:]
+   return out
+
+def stems_pymss(sep, x):
+   if getattr(sep, "omnifrog_exact_windows", False) and x.shape[1] == 1 and x.dtype == np.float32:
+      step = int(sep.config.audio.chunk_size) - int(sep.config.inference.overlap_size)
+      compact, skips = compact_silence(x, step)
+      if skips:
+         return [expand_silence(a, len(x), skips, step) for a in predict_pymss(sep, compact)]
+   return predict_pymss(sep, x)
+
+def predict_pymss(sep, x):                                                        # Un bloc (échantillons, canaux) -> (voix, sansvoix) de la même longueur, (échantillons, canaux du modèle)
    stems  = sep.separate(x[:, 0] if x.shape[1] == 1 else x.T, pbar=False)      # Stereo models see a mono input doubled; pymss >= 2.4 hands back as many channels as it was given (2.1.6: two)
    voix_k = [k for k in stems if any(v in k.lower() for v in VOIX)]
    autres = [stems[k] for k in stems if k not in voix_k]
@@ -448,6 +502,44 @@ def lit_croissant(entrees, deb, fin):
          cols.append(v.astype(np.float32) / np.float32(8388608.0))
    return np.stack(cols, axis=1)
 
+# Predict the interior of block zero early, without adding a fade. Let C
+# be one model window, B its reflected border, P=C-B. At a multiple D of P
+# we can restart pymss: its first (reflected) window ends at D+P. From
+# that sample on every window is the same as in the entire block. Conversely
+# the prefix through D+P is final with D+2C samples, before its right
+# padding can contribute. Keep the original BLK grid and tail unchanged.
+def prime_plan(ctx, sr):
+   sep, _, seconds = ctx
+   if not getattr(sep, "omnifrog_exact_windows", False):
+      return None
+   block, window, _, border = grille_pymss(sep, seconds, sr)
+   step = window - border
+   # Bound the cache even when a user configures very long blocks.
+   offset = (min(block // 2, 300 * sr) - 2 * window) // step * step
+   if offset < 6 * step:
+      return None
+   return offset, offset + step, offset + 2 * window
+
+def prime_suivi(ctx, base, sr, held, path):
+   plan = prime_plan(ctx, sr)
+   if not plan or held != plan[2] or base in SUIVIS:
+      raise ValueError(f"{base}: invalid first block prefix")
+   offset, cut, _ = plan
+   sep, progress, _ = ctx
+   progress.entree(0, 1, 1, par_passe=-(-held // sr))
+   try:
+      stems = stems_pymss(sep, lit_croissant([path], 0, held))
+      prefix = tuple(a[:cut].copy() for a in stems)
+      SUIVIS[base] = {"k": 0, "queue": None, "prime": (offset, cut, prefix)}
+   finally:
+      pic_vram()
+
+def fold_single(a):
+   # Same float32 operations as wav::Reader, after the stereo fade.
+   if a.shape[1] != 2:
+      return a
+   return ((np.float32(0) + a[:,0]) + a[:,1]) / np.float32(2)
+
 # GRID: what the caller needs to know when a block can be asked for, at the rate its inputs are labelled.
 def grille_suivi(ctx, sr):
    import torch
@@ -455,6 +547,9 @@ def grille_suivi(ctx, sr):
       raise RuntimeError("no GPU: on the CPU, following would take the cores the extraction decodes on")
    bloc, fondu, avance, bord = grille_pymss(ctx[0], ctx[2], sr)
    print(f"GRID {bloc} {avance}", flush=True)
+   plan = prime_plan(ctx, sr)
+   if plan:
+      print(f"PRIME {plan[2]}", flush=True)
 
 # BLK: the next block of the stream « base », if the inputs hold enough of it (all of them: they are the same element, or two of a pair); entier = they are
 # whole at « tient » frames. The block's finished frames go to <base>.voix.wav / <base>.sansvoix.wav in dossier_sortie, replacing the last block's, and
@@ -475,12 +570,19 @@ def bloc_suivi(ctx, dossier_sortie, base, sr, tient, entier, entrees, use_tta):
       os.makedirs(dossier_sortie, exist_ok=True)
       lp = fin - deb + (2 * bord if fin - deb > 2 * bord else 0)
       progres.entree(0, 1, 3 if use_tta == "1" else 1, 0, 1, -(-lp // rate))
-      x = lit_croissant(entrees, deb, fin)
-      voix, sans = stems_pymss(sep, x)
-      del x
+      prime = etat.pop("prime", None)
+      if prime and pret and deb == 0 and len(entrees) == 1:
+         offset, cut, prefix = prime
+         after = stems_pymss(sep, lit_croissant(entrees, offset, fin))
+         voix, sans = [np.concatenate((p, a[cut-offset:])) for p, a in zip(prefix, after)]
+         del prime, prefix, after
+      else:
+         voix, sans = stems_pymss(sep, lit_croissant(entrees, deb, fin))
       voix, sans, etat["queue"] = fond_bloc(voix, sans, etat["queue"], fondu, not pret)
       for nom, a in (("voix", voix), ("sansvoix", sans)):
-         sf.write(os.path.join(dossier_sortie, f"{base}.{nom}.wav"), a, sr, subtype="FLOAT")
+         # A lone input is always consumed folded; a pair keeps both sides.
+         out = fold_single(a) if len(entrees) == 1 else a
+         sf.write(os.path.join(dossier_sortie, f"{base}.{nom}.wav"), out, sr, subtype="FLOAT")
       etat["k"] += 1
       print(f"BLK {base} {deb} {deb + len(voix)}", flush=True)
       if not pret:
@@ -567,6 +669,8 @@ def serveur(separe_lot, suivi=None):
          requete = lambda: separe_lot(champs[1], champs[2:])
       elif champs[0] == "GRID" and len(champs) == 2:
          requete = lambda: (suivi or _sans_suivi)[0](int(champs[1]))
+      elif champs[0] == "PRIME" and len(champs) == 5 and suivi:
+         requete = lambda: suivi[2](champs[1], int(champs[2]), int(champs[3]), champs[4])
       elif champs[0] == "BLK" and len(champs) >= 7:
          requete = lambda: (suivi or _sans_suivi)[1](champs[1], champs[2], int(champs[3]), int(champs[4]), champs[5] == "1", champs[6:])
       elif champs[0] == "DROP" and len(champs) == 2:
@@ -634,7 +738,8 @@ def main():
          separe(msst[0], sortie, [e], bigshifts, use_tta, i, n)
       separe_lot = lambda sortie, lot: separe_pymss(moteur, sortie, lot, use_tta, secours)
       suivi = (lambda sr: grille_suivi(moteur, sr),
-               lambda sortie, base, sr, tient, entier, lot: bloc_suivi(moteur, sortie, base, sr, tient, entier, lot, use_tta))
+               lambda sortie, base, sr, tient, entier, lot: bloc_suivi(moteur, sortie, base, sr, tient, entier, lot, use_tta),
+               lambda base, sr, held, path: prime_suivi(moteur, base, sr, held, path))
    else:
       ctx = charge(msst_dir, config, checkpoint, model_type, bigshifts, use_tta, module, overlap, batch)
       separe_lot = lambda sortie, lot: separe(ctx, sortie, lot, bigshifts, use_tta)

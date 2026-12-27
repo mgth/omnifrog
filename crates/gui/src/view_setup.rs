@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use egui::{Color32, RichText, Ui};
-use omnifrog_core::config::{Config, Engine};
+use omnifrog_core::config::{Config, DEFAULT_BATCH_SIZE, Engine};
 use omnifrog_core::doctor::Status;
 use omnifrog_core::models::Role;
 use omnifrog_core::remote::{Agent, Verdict};
@@ -19,6 +19,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
     app.config_banner(ui);
     device(app, ui);
+    batches(app, ui);
     other_machines(app, ui);
     ui.add_space(10.0);
     automatic(app, ui);
@@ -91,6 +92,45 @@ fn device(app: &mut App, ui: &mut Ui) {
         ui.small(
             RichText::new("MSST: the least memory, about three times slower than pymss.").weak(),
         );
+    }
+}
+
+/// Independent values even when a remote cannot be reached at setup time.
+fn batches(app: &mut App, ui: &mut Ui) {
+    ui.add_space(10.0);
+    ui.heading("Batch size");
+    ui.weak("Model windows processed together. Use 1 to limit GPU memory, or 0 for the model’s own setting.");
+    let mut save = false;
+    ui.add_enabled_ui(!app.busy() && !app.config_detached, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut field = |ui: &mut Ui, label: &str, value: &mut u32| {
+                ui.label(label);
+                let edit = ui
+                    .add(
+                        egui::DragValue::new(value)
+                            .range(0..=u32::MAX)
+                            .speed(0.1)
+                            .update_while_editing(false),
+                    )
+                    .on_hover_text("Drag or click to enter a value for this GPU.");
+                save |= edit.drag_stopped() || (edit.changed() && !edit.dragged());
+                if *value != DEFAULT_BATCH_SIZE && ui.small_button("Reset to 1").clicked() {
+                    *value = DEFAULT_BATCH_SIZE;
+                    save = true;
+                }
+            };
+            field(ui, "This machine", &mut app.config.inference.batch_size);
+            for remote in &mut app.config.remotes {
+                ui.separator();
+                field(ui, &remote.host, &mut remote.batch_size);
+            }
+        });
+    });
+    if app.config.inference.batch_size > 1 || app.config.remotes.iter().any(|r| r.batch_size > 1) {
+        ui.colored_label(AMBER, "Larger batches use more VRAM and can change sample values slightly. Both models can occupy the same card.");
+    }
+    if save {
+        app.save_config();
     }
 }
 

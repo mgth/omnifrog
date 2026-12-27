@@ -23,6 +23,9 @@ pub const ENV_CONFIG: &str = "OMNIFROG_CONFIG";
 /// worker, work), for the same reasons.
 pub const ENV_DATA: &str = "OMNIFROG_DATA";
 
+/// One model window at a time on each device unless configured otherwise.
+pub const DEFAULT_BATCH_SIZE: u32 = 1;
+
 /// The harlettizer options a fresh configuration passes: real 2.0/5.1/7.1
 /// folds for a decoder that stops before the objects, as a delivered stream
 /// carries and as Dee always writes.
@@ -145,7 +148,7 @@ impl Default for Config {
 /// installed and set up there, and a key that lets `ssh` in without asking.
 ///
 /// In the file, a bare host is enough (`remotes: [user@gpu-box]`);
-/// the full form names the other two:
+/// the full form names the other settings:
 ///
 /// ```yaml
 /// remotes:
@@ -165,17 +168,28 @@ pub struct Remote {
     /// this much of its GPU's memory, in GiB, and then keeps the GPU for the
     /// rest of the step. 0 = taken whatever is on it.
     pub idle_below_gib: f64,
+    /// Independent of the batch size of the machine sending the work.
+    /// A zero explicitly delegates to the catalogue or model.
+    pub batch_size: u32,
 }
 
 impl Remote {
     pub const DEFAULT_COMMAND: &str = "omnifrog";
     pub const DEFAULT_IDLE_BELOW_GIB: f64 = 1.0;
 
+    pub fn inference(&self, local: Inference) -> Inference {
+        Inference {
+            batch_size: self.batch_size,
+            ..local
+        }
+    }
+
     pub fn new(host: impl Into<String>) -> Self {
         Self {
             host: host.into(),
             command: Self::DEFAULT_COMMAND.to_string(),
             idle_below_gib: Self::DEFAULT_IDLE_BELOW_GIB,
+            batch_size: DEFAULT_BATCH_SIZE,
         }
     }
 }
@@ -191,6 +205,8 @@ enum RemoteEntry {
         command: Option<String>,
         #[serde(default)]
         idle_below_gib: Option<f64>,
+        #[serde(default)]
+        batch_size: Option<u32>,
     },
 }
 
@@ -202,7 +218,9 @@ impl From<RemoteEntry> for Remote {
                 host,
                 command,
                 idle_below_gib,
+                batch_size,
             } => Remote {
+                batch_size: batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
                 command: command
                     .filter(|c| !c.trim().is_empty())
                     .unwrap_or_else(|| Remote::DEFAULT_COMMAND.to_string()),
@@ -362,8 +380,7 @@ pub struct Inference {
     /// block can be made while the extraction is still writing it.
     pub block_seconds: u32,
     /// Windows computed at once, replacing the model's published
-    /// `inference.batch_size`; 0 = the model's. Memory grows with it, and a
-    /// large card goes faster.
+    /// `inference.batch_size`; 0 = the model's. Larger batches use more VRAM.
     pub batch_size: u32,
 }
 
@@ -373,7 +390,7 @@ impl Default for Inference {
             engine: Engine::Pymss,
             overlap: 25,
             block_seconds: DEFAULT_BLOCK_SECONDS,
-            batch_size: 0,
+            batch_size: DEFAULT_BATCH_SIZE,
         }
     }
 }
@@ -1082,9 +1099,13 @@ mod tests {
         let config: Config = serde_yaml_ng::from_str("keep_work: true\n").unwrap();
         assert_eq!(config.inference.engine, Engine::Pymss);
         assert_eq!(config.inference.overlap, 25);
-        assert_eq!(config.inference.describe(), "pymss, 25 % overlap");
+        assert_eq!(config.inference.batch_size, 1);
+        assert_eq!(
+            config.inference.describe(),
+            "pymss, 25 % overlap, batches of 1"
+        );
         let config: Config = serde_yaml_ng::from_str("inference:\n  engine: msst\n").unwrap();
-        assert_eq!(config.inference.describe(), "msst");
+        assert_eq!(config.inference.describe(), "msst, batches of 1");
         let config: Config =
             serde_yaml_ng::from_str("inference: { block_seconds: 120, batch_size: 1 }\n").unwrap();
         assert_eq!(config.inference.engine, Engine::Pymss);
@@ -1094,7 +1115,10 @@ mod tests {
         );
         let config: Config =
             serde_yaml_ng::from_str("inference: { engine: pymss, overlap: 0 }\n").unwrap();
-        assert_eq!(config.inference.describe(), "pymss, MSST's step");
+        assert_eq!(
+            config.inference.describe(),
+            "pymss, MSST's step, batches of 1"
+        );
     }
 
     #[test]
@@ -1236,6 +1260,34 @@ mod tests {
         assert!(!encoders.set(Encoder::Hz, false));
         assert_eq!(encoders.first(), Encoder::Hz);
         assert_eq!(encoders.len(), 1);
+    }
+
+    #[test]
+    fn each_device_has_its_own_batch_and_keeps_the_same_window_grid() {
+        let config: Config = serde_yaml_ng::from_str(
+            "inference: { batch_size: 2, overlap: 35, block_seconds: 600 }
+remotes:
+  - user@bare
+  - host: omitted
+  - { host: dedicated, batch_size: 8 }
+  - { host: automatic, batch_size: 0 }",
+        )
+        .unwrap();
+        for (remote, expected) in config.remotes.iter().zip([1, 1, 8, 0]) {
+            assert_eq!(
+                remote.inference(config.inference),
+                Inference {
+                    batch_size: expected,
+                    ..config.inference
+                }
+            );
+        }
+        assert_eq!(config.inference.batch_size, 2);
+        let back: Config =
+            serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back, config);
+        let legacy: Config = serde_yaml_ng::from_str("inference: {batch_size: 0}").unwrap();
+        assert_eq!(legacy.inference.batch_size, 0);
     }
 
     #[test]

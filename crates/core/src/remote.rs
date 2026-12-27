@@ -31,13 +31,12 @@
 //! worker: the memory in use there is that worker's.
 //!
 //! The inputs go there and the stems come back through `ssh … cat`, over
-//! the connection the first command opened and kept (on Unix): a pass of a
-//! two-hour film is about 1.5 GB out and 5 GB back, seconds on a 10 Gb/s
-//! link against minutes of inference. An element the remote follows during
+//! the connection the first command opened and kept (on Unix). A dub
+//! needs only the voice stem. An element the remote follows during
 //! the extraction goes there a piece at a time — what its waveform gained
 //! since the last block, appended (`cat >>`) — and each block's stems come
-//! back as it is made. Under pymss a whole element goes the same way, a
-//! block at a time, but its transfers run while the worker makes the next
+//! back during the next request. Under pymss a whole element goes the same way,
+//! a block at a time, with its transfers running while the worker makes the next
 //! block (see [`Worker::run_blocks`](crate::worker::Worker::run_blocks)),
 //! its stems streamed straight into the element's here ([`Ssh::stream`]),
 //! and a pass's last block comes back, and its outputs are written here,

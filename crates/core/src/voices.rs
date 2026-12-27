@@ -21,8 +21,10 @@ use crate::extract;
 use crate::progress::{Event, Progress};
 use crate::wav;
 use crate::{Error, Result};
+use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The short-term window, 100 ms at 48 kHz: long enough that one sample
 /// cannot carry it.
@@ -131,23 +133,27 @@ pub fn analyse(dir: &Path, reference: &str, progress: Progress) -> Result<Analys
     names.sort_by_key(|n| (!n.eq_ignore_ascii_case(reference), n.clone()));
     let reference_path = dir.join(format!("{}{reference}.wav", extract::DUB_VOICE));
 
-    let mut channels = Vec::with_capacity(names.len());
-    let (mut sample_rate, mut frames) = (0, 0);
-    for (i, name) in names.iter().enumerate() {
-        let path = dir.join(format!("{}{name}.wav", extract::DUB_VOICE));
-        let is_reference = name.eq_ignore_ascii_case(reference);
-        let measured = one(
-            &path,
-            (!is_reference).then_some(reference_path.as_path()),
-            name,
-        )?;
-        if is_reference {
-            sample_rate = measured.1;
-            frames = measured.2;
-        }
-        channels.push(measured.0);
-        progress(Event::items("comparing", i as u64 + 1, names.len() as u64));
-    }
+    // Each channel walks its own readers in sample order. Indexed collection
+    // keeps the reference first and the report stable regardless of completion
+    // order. Serialise just the progress counter and its callback.
+    let done = Mutex::new(0u64);
+    let measured = names
+        .par_iter()
+        .map(|name| {
+            let path = dir.join(format!("{}{name}.wav", extract::DUB_VOICE));
+            let other = (!name.eq_ignore_ascii_case(reference)).then_some(reference_path.as_path());
+            let measurement = one(&path, other, name)?;
+            let mut count = done.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            progress(Event::items("comparing", *count, names.len() as u64));
+            Ok(measurement)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (_, sample_rate, frames) = measured[0];
+    let channels: Vec<_> = measured
+        .into_iter()
+        .map(|(channel, _, _)| channel)
+        .collect();
 
     let compared: Vec<&Channel> = channels.iter().filter(|c| c.against.is_some()).collect();
     let identical = compared.is_empty()
@@ -484,6 +490,56 @@ fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn parallel_analysis_preserves_channel_order_and_serial_measurements() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-voices-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(format!("{}{name}.wav", extract::DUB_VOICE));
+        for (name, n, seed) in [
+            ("R", 5301, 0),
+            ("C", 70001, 3),
+            ("L", 74000, 7),
+            ("LFE", 60, 1),
+        ] {
+            let mut wav = Vec::new();
+            wav::write_header(
+                &mut wav,
+                wav::Format {
+                    sample_rate: 48000,
+                    channels: 1,
+                    float: false,
+                    bits: 24,
+                    frames: n,
+                    data_offset: 0,
+                },
+            )
+            .unwrap();
+            for i in 0..n {
+                wav.extend_from_slice(&(i * seed * 7919).to_le_bytes()[..3]);
+            }
+            fs::write(path(name), wav).unwrap();
+        }
+        let expected = ["C", "L", "R"].map(|name| {
+            one(
+                &path(name),
+                (name != "C").then_some(path("C").as_path()),
+                name,
+            )
+            .unwrap()
+            .0
+        });
+        let events = Mutex::new(Vec::new());
+        let analysis = analyse(&dir, "C", &|event| events.lock().unwrap().push(event)).unwrap();
+        assert_eq!(analysis.channels, expected);
+        assert_eq!((analysis.sample_rate, analysis.frames), (48000, 70001));
+        assert_eq!(
+            events.into_inner().unwrap(),
+            [1, 2, 3].map(|i| Event::items("comparing", i, 3))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn channel(name: &str, correlation: f64, presence: f64) -> Channel {
         Channel {
