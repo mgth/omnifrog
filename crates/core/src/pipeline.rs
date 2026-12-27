@@ -717,6 +717,8 @@ fn encode_each(
     if job.manifest.encodes != recorded {
         job.save()?;
     }
+    // The step's bar is the streams it makes: a kept one is no part of it.
+    let to_encode = to_encode(job);
     for (n, encoder) in encoders.iter().enumerate() {
         if let Some(kept) = job.manifest.encodes.iter().find(|s| s.encoder == encoder) {
             progress(Event::message(format!(
@@ -734,7 +736,8 @@ fn encode_each(
                 encoder.describe()
             )));
         }
-        let part = |event| progress(share(event, "encoding", n, encoders.len()));
+        let made = to_encode.iter().take_while(|e| **e != encoder).count();
+        let part = |event| progress(share(event, "encoding", made, to_encode.len()));
         let encoded = encode(job, encoder, &part)?;
         progress(Event::message(format!(
             "wrote {}: {}",
@@ -1534,6 +1537,54 @@ mod tests {
             assert_eq!(holds, encoder.code());
         }
         fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_kept_stream_is_no_part_of_the_encode_steps_bar() {
+        // Whichever of the two is kept, the other fills the bar.
+        for (name, kept) in [("bar-first", Encoder::Hz), ("bar-second", Encoder::Iamf)] {
+            let mut job = job_encoding(name, "hz,iamf");
+            let stream = encode::stream(&job, kept);
+            fs::write(&stream, b"stream").unwrap();
+            job.manifest.encodes = vec![EncodeState {
+                encoder: kept,
+                stream: stream.strip_prefix(&job.dir).unwrap().to_path_buf(),
+                summary: String::new(),
+                depth: None,
+                options: None,
+            }];
+            let events = std::sync::Mutex::new(Vec::new());
+            encode_each(
+                &mut job,
+                |job, encoder, progress| {
+                    progress(Event::ratio("encoding", 0.0));
+                    let encoded = written(job, encoder, progress);
+                    progress(Event::ratio("encoding", 1.0));
+                    encoded
+                },
+                &|event| events.lock().unwrap().push(event),
+            )
+            .unwrap();
+            let mut events = events.into_inner().unwrap();
+            // The track is still counted among the run's.
+            let track = if kept == Encoder::Hz {
+                "track 2/2"
+            } else {
+                "track 1/2"
+            };
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Message { text, .. } if text.starts_with(track))),
+                "{events:?}"
+            );
+            events.retain(|event| matches!(event, Event::Fraction { .. }));
+            assert_eq!(
+                events,
+                [0.0, 0.5, 1.0].map(|done| Event::ratio("encoding", done))
+            );
+            fs::remove_dir_all(&job.dir).unwrap();
+        }
     }
 
     #[test]
