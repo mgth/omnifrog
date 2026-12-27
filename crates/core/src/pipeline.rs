@@ -272,23 +272,15 @@ fn run_logged(
             job.manifest.encodes.clear();
         }
     }
-    // A harlettizer that cannot write IAMF into an .mka, or not in a mode
-    // asked for, or that has no joint object coding or no DTS, is known
-    // now, not
-    // after the hours of separation before the encode — and before the
-    // manifest is touched, so a refused run leaves the job as it was. A
-    // stream that is kept asks nothing of it.
+    // An encoder that is missing, cannot run or has not the IAMF mode or the
+    // command asked for is known now, not after the hours of separation before the encode
+    // — and before the manifest is touched, so a refused run leaves the job
+    // as it was. Only the streams this run makes are asked about: one that
+    // is kept needs nothing of its encoder. The window counts on this to
+    // refuse what its own checks let start.
     if from.is_some_and(|from| from <= Step::Encode) {
         for encoder in to_encode(&job) {
-            match encoder {
-                Encoder::Iamf | Encoder::IamfBed => {
-                    encode::require_iamf(config, encoder)?;
-                }
-                Encoder::Joc | Encoder::Dtsx => {
-                    encode::require_render(config, encoder)?;
-                }
-                Encoder::Hz | Encoder::Dee => {}
-            }
+            encode::require(config, encoder)?;
         }
     }
     job.save()?;
@@ -1803,6 +1795,7 @@ esac"#,
                             r#"case "$*" in
 "encode-batch --help") echo HZB1; exit ;;
 "encode --help") echo --mono-prefix; exit ;;
+--version) echo harlettizer; exit ;;
 encode-batch) ;;
 *) {}; exit 1 ;;
 esac
@@ -2044,7 +2037,8 @@ sleep 0.2
         fs::remove_file(encode::stream(&job, Encoder::Hz)).unwrap();
         let whole = fakes.config.tools.harlettizer.replace(fakes.tools.script(
             "harlettizer-failing",
-            r#"if [ "$2" = --help ]; then echo --mono-prefix; exit; fi
+            r#"if [ "$1" = --version ]; then exit; fi
+if [ "$2" = --help ]; then echo --mono-prefix; exit; fi
 while [ "$1" != --out ]; do shift; done
 echo partial > "$2"
 exit 1"#,
@@ -2104,8 +2098,156 @@ exit 1"#,
             let (_, result) = fakes.run(&[again]);
             let why = result.unwrap_err().to_string();
             assert!(why.contains("no `iamf` command"), "{why}");
+            assert_says_what_to_set(&why, "harlettizer", "iamf");
             assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
         }
+    }
+
+    /// A refusal names the encoder that needs the tool, and where the
+    /// tool's path is set.
+    #[cfg(unix)]
+    fn assert_says_what_to_set(why: &str, tool: &str, encoder: &str) {
+        for part in [
+            format!("encoder: {encoder}, which needs {tool}:"),
+            "Setup tab".into(),
+            format!("`tools: {{ {tool}: … }}`"),
+        ] {
+            assert!(why.contains(&part), "no {part} in: {why}");
+        }
+    }
+
+    /// The Dee stream is there and Dee is gone: adding a TrueHD track by
+    /// harlettizer goes through, and so does a run with only its remux to
+    /// do. The same with harlettizer gone and its stream kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_stream_does_not_need_its_encoder() {
+        let mut fakes = Fakes::new("kept-without-encoder");
+        fakes.config.tools.dee = Some(fakes.tools.dir().join("gone"));
+        // Beside it, a film of its own that shares the encoder.
+        let last = fakes.film("last.mkv");
+        fakes.separated(&last);
+        let film = |encoders: &str| Options {
+            encoders: Some(encoders.parse().unwrap()),
+            ..fakes.film("film.mkv")
+        };
+        let [both, swapped] = ["dee,hz", "hz,dee"].map(film);
+        let mut job = fakes.separated(&both);
+        job.manifest.encoders = Encoder::Dee.into();
+        record(&mut job, Encoder::Dee);
+        let (said, result) = fakes.run(&[both, last]);
+        result.unwrap();
+        assert_eq!(
+            said,
+            [
+                "film", "open", "encode", "remux", "remux", "film", "encode", "closed", "remux"
+            ]
+        );
+        fakes.config.tools.harlettizer = Some(fakes.tools.dir().join("gone"));
+        let (said, result) = fakes.run(&[swapped]);
+        result.unwrap();
+        assert_eq!(said, ["film", "remux", "remux"]);
+    }
+
+    /// Every tool an encoder needs, not there or not a program: a run with
+    /// a stream to make with it is refused before anything of it runs, be
+    /// it separated already or new, and nothing on disk changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_encoder_is_missing_is_refused_before_it_starts() {
+        let mut fakes = Fakes::new("encoder-missing");
+        let separated = fakes.film("separated.mkv");
+        let new = fakes.film("new.mkv");
+        let job = fakes.separated(&separated);
+        let before = fs::read_to_string(job.manifest_path()).unwrap();
+        let gone = fakes.tools.dir().join("gone");
+        let library = fakes.tools.dir().join("tool.so");
+        let text = fakes.tools.dir().join("text");
+        fs::write(&library, "").unwrap();
+        fs::write(&text, "not a program").unwrap();
+        let windows = fakes.tools.script("dee.exe", "exit 1");
+        let whole = fakes.config.tools.clone();
+        type Set = fn(&mut crate::config::Tools, PathBuf);
+        let harlettizer: Set = |tools, path| tools.harlettizer = Some(path);
+        let dee: Set = |tools, path| tools.dee = Some(path);
+        let wine: Set = |tools, path| tools.wine = Some(path);
+        for (encoder, tool, set, path, what) in [
+            (
+                Encoder::Hz,
+                "harlettizer",
+                harlettizer,
+                &gone,
+                "not configured",
+            ),
+            (
+                Encoder::Hz,
+                "harlettizer",
+                harlettizer,
+                &library,
+                "a library",
+            ),
+            (
+                Encoder::Hz,
+                "harlettizer",
+                harlettizer,
+                &text,
+                "cannot start",
+            ),
+            (Encoder::Dee, "dee", dee, &gone, "not configured"),
+            (Encoder::Dee, "dee", dee, &library, "a library"),
+            (Encoder::Dee, "wine", wine, &gone, "not configured"),
+            (Encoder::Dee, "wine", wine, &text, "cannot start"),
+        ] {
+            fakes.config.tools = whole.clone();
+            fakes.config.tools.dee = Some(windows.clone());
+            set(&mut fakes.config.tools, path.clone());
+            for film in [&separated, &new] {
+                let (said, result) = fakes.run(&[Options {
+                    encoders: Some(encoder.into()),
+                    ..film.clone()
+                }]);
+                let why = result.unwrap_err().to_string();
+                assert!(why.contains(&format!("`{tool}`")), "{why}");
+                assert!(why.contains(what), "{why}");
+                assert_says_what_to_set(&why, tool, encoder.code());
+                assert_eq!(said, ["film"], "{why}");
+            }
+            assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
+            assert!(!Job::directory(&fakes.config, &new.source).exists());
+        }
+    }
+
+    /// One film of a series needs the missing encoder: those before it end
+    /// and keep their tracks, it is refused before any of its work, and the
+    /// series stops there, with a third film not looked at.
+    #[cfg(unix)]
+    #[test]
+    fn a_series_stops_at_the_film_whose_encoder_is_missing() {
+        let mut fakes = Fakes::new("series-missing");
+        fakes.config.tools.harlettizer = Some(fakes.tools.dir().join("gone"));
+        let films = ["first.mkv", "second.mkv", "third.mkv"].map(|name| fakes.film(name));
+        for film in [&films[0], &films[2]] {
+            let mut job = fakes.separated(film);
+            record(&mut job, Encoder::Hz);
+        }
+        let (said, result) = fakes.run(&films);
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("`harlettizer`"), "{why}");
+        assert_says_what_to_set(&why, "harlettizer", "hz");
+        assert_eq!(said, ["film", "remux", "film"]);
+        let tracks = |stem: &str| {
+            fs::read_dir(fakes.tools.dir())
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .filter(|name| name.starts_with(stem) && name.ends_with(".mka"))
+                .count()
+        };
+        assert_eq!(
+            ["first", "second", "third"].map(tracks),
+            [1, 0, 0],
+            "the first film's track alone"
+        );
+        assert!(!Job::directory(&fakes.config, &films[1].source).exists());
     }
 
     /// Nor has it to render anything for a stream that is there: its `ac3`
@@ -2139,6 +2281,7 @@ exit 1"#,
         let (_, result) = fakes.run(&[naming("joc,hz")]);
         let why = result.unwrap_err().to_string();
         assert!(why.contains("no `ac3` command"), "{why}");
+        assert_says_what_to_set(&why, "harlettizer", "joc");
         assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
     }
 

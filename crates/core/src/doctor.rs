@@ -17,6 +17,23 @@ pub struct Check {
     pub name: String,
     pub status: Status,
     pub detail: String,
+    /// It is about an encoder: only a run with a stream of that encoder's
+    /// to make needs it, and the pipeline knows which streams an earlier
+    /// run left. It refuses such a run itself, before anything starts.
+    pub encoding: bool,
+}
+
+impl Check {
+    /// Something is missing that no run does without.
+    fn blocks(&self) -> bool {
+        self.status == Status::Missing && !self.encoding
+    }
+}
+
+/// Whether a run may be started, as far as `checks` can tell: nothing is
+/// missing but, at most, what an encoder needs.
+pub fn can_start(checks: &[Check]) -> bool {
+    !checks.iter().any(Check::blocks)
 }
 
 fn check(name: &str, status: Status, detail: impl Into<String>) -> Check {
@@ -24,6 +41,7 @@ fn check(name: &str, status: Status, detail: impl Into<String>) -> Check {
         name: name.to_string(),
         status,
         detail: detail.into(),
+        encoding: false,
     }
 }
 
@@ -212,6 +230,10 @@ pub fn run(config: &Config) -> Vec<Check> {
 /// yet a program — a library or an archive chosen by mistake, or a build
 /// for another system, is there and cannot run.
 fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
+    let check = |status, detail| Check {
+        encoding: tool.encodes(),
+        ..check(tool.name(), status, detail)
+    };
     let missing = if needed {
         Status::Missing
     } else {
@@ -224,7 +246,6 @@ fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
     };
     let Some(found) = tools::find(config, tool) else {
         return check(
-            tool.name(),
             missing,
             format!("not found ({}){not_needed}", tool.purpose()),
         );
@@ -235,7 +256,6 @@ fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
             .map(|hint| format!(" — {hint}"))
             .unwrap_or_default();
         check(
-            tool.name(),
             missing.clone(),
             format!("{} — {why}{hint}{not_needed}", found.display()),
         )
@@ -246,17 +266,15 @@ fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
     // Asking costs a start of the program: 15 s for Wine, which boots its
     // prefix — not worth it for a tool nothing uses.
     if !needed {
-        return check(tool.name(), Status::Ok, found.display().to_string());
+        return check(Status::Ok, found.display().to_string());
     }
     match tools::version(&found, tool) {
         tools::Version::CannotStart(why) => broken(format!("cannot start: {why}")),
-        tools::Version::Started(version) if !version.is_empty() => check(
-            tool.name(),
-            Status::Ok,
-            format!("{version} — {}", found.display()),
-        ),
+        tools::Version::Started(version) if !version.is_empty() => {
+            check(Status::Ok, format!("{version} — {}", found.display()))
+        }
         tools::Version::Started(_) | tools::Version::NotAsked => {
-            check(tool.name(), Status::Ok, found.display().to_string())
+            check(Status::Ok, found.display().to_string())
         }
     }
 }
@@ -265,16 +283,19 @@ fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
 /// of the two modes: missing when a configured encoder needs what it
 /// lacks, a note otherwise.
 fn iamf(config: &Config, harlettizer: &Path) -> Check {
+    let check = |status, detail: &str| Check {
+        encoding: true,
+        ..check("iamf", status, detail)
+    };
     let help = match encode::iamf_help(harlettizer) {
         Ok(help) => help,
         Err(e) if config.encoders.any_iamf() => {
-            return check("iamf", Status::Missing, e.to_string());
+            return check(Status::Missing, &e.to_string());
         }
         Err(e) => {
             return check(
-                "iamf",
                 Status::Warning,
-                format!("{e} — not needed by what the configuration encodes with"),
+                &format!("{e} — not needed by what the configuration encodes with"),
             );
         }
     };
@@ -296,7 +317,6 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
     let detail = match (flags(&has).as_slice(), flags(&lacks).as_slice()) {
         (_, []) => {
             return check(
-                "iamf",
                 Status::Ok,
                 "harlettizer writes IAMF into .mka, the voices panned onto the objects (encoder: \
                  iamf) or on the bed (encoder: iamf-bed)",
@@ -315,12 +335,11 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
         ),
     };
     if lacks.iter().any(|lacked| config.encoders.contains(*lacked)) {
-        check("iamf", Status::Missing, detail)
+        check(Status::Missing, &detail)
     } else {
         check(
-            "iamf",
             Status::Warning,
-            format!("{detail} — not needed by what the configuration encodes with"),
+            &format!("{detail} — not needed by what the configuration encodes with"),
         )
     }
 }
@@ -330,6 +349,10 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
 /// that encoder and this harlettizer is from before it, a note otherwise.
 fn rendering(config: &Config, harlettizer: &Path, encoder: Encoder) -> Check {
     let name = encoder.code();
+    let check = |name, status, detail: String| Check {
+        encoding: true,
+        ..check(name, status, detail)
+    };
     match encode::render_help(harlettizer, encoder) {
         Ok(_) => check(
             name,
@@ -466,5 +489,81 @@ mod tests {
         let found = tool_check(&config, Tool::Harletty, true);
         assert_eq!(found.status, Status::Missing);
         assert!(found.detail.starts_with("not found"), "{}", found.detail);
+    }
+
+    #[test]
+    fn a_missing_encoder_is_reported_and_stops_no_run_from_starting() {
+        let dir = scratch("encoders");
+        let mut config = Config {
+            encoders: "hz,dee,iamf".parse().unwrap(),
+            ..Default::default()
+        };
+        let absent = Some(dir.join("absent"));
+        config.tools.harlettizer = absent.clone();
+        config.tools.dee = absent.clone();
+        config.tools.wine = absent;
+        let mut checks: Vec<Check> = [Tool::Harlettizer, Tool::Dee, Tool::Wine]
+            .into_iter()
+            .map(|tool| tool_check(&config, tool, true))
+            .collect();
+        // This test binary is a harlettizer without an `iamf`.
+        checks.push(iamf(&config, &std::env::current_exe().unwrap()));
+        for check in &checks {
+            assert_eq!(check.status, Status::Missing, "{}", check.name);
+            assert!(check.encoding, "{}", check.name);
+        }
+        assert!(can_start(&checks));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_rendering_command_is_an_encoders_check_too() {
+        let config = Config {
+            encoders: "joc,dtsx".parse().unwrap(),
+            ..Default::default()
+        };
+        // This test binary is a harlettizer with neither command.
+        let harlettizer = std::env::current_exe().unwrap();
+        let checks: Vec<Check> = [Encoder::Joc, Encoder::Dtsx]
+            .into_iter()
+            .map(|encoder| rendering(&config, &harlettizer, encoder))
+            .collect();
+        for check in &checks {
+            assert_eq!(check.status, Status::Missing, "{}", check.name);
+            assert!(check.encoding, "{}", check.name);
+        }
+        assert!(can_start(&checks));
+    }
+
+    #[test]
+    fn anything_else_that_is_missing_stops_every_run() {
+        let absent = Some(scratch("others").join("absent"));
+        let mut config = Config::default();
+        config.tools.ffmpeg = absent.clone();
+        config.tools.ffprobe = absent.clone();
+        config.tools.mkvmerge = absent.clone();
+        config.tools.harletty = absent;
+        let mut checks: Vec<Check> = [Tool::Ffmpeg, Tool::Ffprobe, Tool::Mkvmerge, Tool::Harletty]
+            .into_iter()
+            .map(|tool| tool_check(&config, tool, true))
+            .collect();
+        // As `run` builds the checks that are not of a tool.
+        for name in [
+            "rocm arch",
+            "python",
+            "msst",
+            "worker",
+            "model vo",
+            "catalogue",
+        ] {
+            checks.push(check(name, Status::Missing, ""));
+        }
+        for check in checks {
+            assert_eq!(check.status, Status::Missing, "{}", check.name);
+            assert!(!can_start(std::slice::from_ref(&check)), "{}", check.name);
+        }
+        // What is only worth a warning never did.
+        assert!(can_start(&[check("work dir", Status::Warning, "")]));
+        let _ = std::fs::remove_dir_all(scratch("others"));
     }
 }
