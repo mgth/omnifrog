@@ -2271,10 +2271,12 @@ impl Stream {
         Ok(folding.elapsed())
     }
 
-    /// What is left of it, from the extraction's finished waveforms, and its
-    /// outputs written whole; `made` is told each block's share of the pass.
+    /// What is left of it, from the extraction's finished waveforms, and the
+    /// outputs of the units it `serves` written whole: the other side of its
+    /// pair may have been made by an earlier run, whose stems stay. `made` is told each block's share of the pass.
     /// `claim` is asked before anything is written: `false` (another machine
     /// made the pass first), nothing is, and `Ok(false)` says so.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &mut self,
         worker: &mut Worker,
@@ -2282,6 +2284,7 @@ impl Stream {
         frames: &[u64],
         mastered_at: u32,
         mut made: impl FnMut(f64),
+        serves: &[usize],
         claim: impl FnOnce() -> Result<bool>,
     ) -> Result<bool> {
         let inputs: Vec<PathBuf> = self
@@ -2316,7 +2319,12 @@ impl Stream {
             return Ok(false);
         }
         for grown in &mut self.outputs {
-            grown.settle(frames[grown.unit], mastered_at)?;
+            if serves.contains(&grown.unit) {
+                grown.settle(frames[grown.unit], mastered_at)?;
+            } else {
+                drop(grown.appender.take());
+                let _ = fs::remove_file(&grown.growing);
+            }
         }
         Ok(true)
     }
@@ -3105,6 +3113,22 @@ mod tests {
             }
         }
 
+        /// A bed alone, 5.1 with its surrounds at the sides.
+        fn bed(frames: u64) -> Self {
+            Self {
+                elements: vec![
+                    (0, 0, Some("L")),
+                    (1, 1, Some("R")),
+                    (2, 2, Some("C")),
+                    (3, 3, Some("LFE")),
+                    (4, 4, Some("Lss")),
+                    (5, 5, Some("Rss")),
+                ],
+                dub: Vec::new(),
+                frames,
+            }
+        }
+
         fn objects(count: u32, frames: u64) -> Self {
             let mut elements = vec![(0, 3, Some("LFE"))];
             elements.extend((0..count).map(|i| (i as usize + 1, 10 + i, None)));
@@ -3684,18 +3708,7 @@ mod tests {
             ..Pairs::default()
         };
         // A bed alone: every place is known from the header.
-        let bed = Film {
-            elements: vec![
-                (0, 0, Some("L")),
-                (1, 1, Some("R")),
-                (2, 2, Some("C")),
-                (3, 3, Some("LFE")),
-                (4, 4, Some("Lss")),
-                (5, 5, Some("Rss")),
-            ],
-            dub: Vec::new(),
-            frames: 50_000,
-        };
+        let bed = Film::bed(50_000);
         let whole = bench.whole(&bed, pairs);
         let (made, followed, said) = follow(
             &bench,
@@ -4724,7 +4737,7 @@ mod tests {
         let elements: Vec<String> = (10..14).map(|id| id.to_string()).collect();
         let made =
             super::super::Record::open(&bench.job("followed", Pairs::default()), Stage::Original)
-                .made_with(&elements, &[]);
+                .made_with(&elements);
         let batch_of = |element: &str| {
             let of: Vec<u32> = made
                 .iter()
@@ -5091,6 +5104,112 @@ mod tests {
         }
         assert_eq!(left_there(&bench, "in"), Vec::<String>::new(), "{log}");
         assert_eq!(left_there(&bench, "out"), Vec::<String>::new(), "{log}");
+    }
+
+    /// **A pair followed for one of its sides.** The other's stems are an
+    /// earlier run's: they stay as they are, and so do the settings they
+    /// are said to be made with.
+    #[test]
+    fn a_pair_followed_for_one_side_leaves_the_other_as_it_was() {
+        let mut bench = Bench::new("one-side");
+        let pairs = Pairs {
+            original: true,
+            ..Pairs::default()
+        };
+        let bed = Film::bed(50_000);
+        let whole = bench.whole(&bed, pairs);
+        let (from, to) = (
+            bench.job("whole", pairs).separate_dir(),
+            bench.job("followed", pairs).separate_dir(),
+        );
+        fs::create_dir_all(&to).unwrap();
+        for entry in fs::read_dir(&from).unwrap() {
+            let entry = entry.unwrap();
+            // The right channel is made with the centre; an interrupted run
+            // wrote only the centre.
+            if !entry.file_name().to_string_lossy().ends_with("_1.wav") {
+                fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+        let written = |id: u32| {
+            [extract::MUSIC_AND_EFFECTS, extract::ORIGINAL_VOICE].map(|prefix| {
+                let path = to.join(format!("{prefix}{id}.wav"));
+                fs::metadata(path).unwrap().modified().unwrap()
+            })
+        };
+        let before = [0, 2, 4, 5].map(written);
+        bench.config.inference.batch_size = 2;
+        let (made, followed, said) = follow(
+            &bench,
+            &bed,
+            pairs,
+            Vec::new(),
+            2_000,
+            Duration::from_millis(2),
+            true,
+        );
+        assert!(made > 0.5, "{made}\n{}", said.lines());
+        assert!(said.any("pair 2+1 ("), "{}", said.lines());
+        same(&followed, &whole);
+        assert_eq!([0, 2, 4, 5].map(written), before);
+        let elements = [0, 1, 2, 4, 5].map(|id: u32| id.to_string());
+        let made = super::super::Record::open(&bench.job("followed", pairs), Stage::Original)
+            .made_with(&elements);
+        let of_two: Vec<_> = made
+            .iter()
+            .filter(|group| group.inference.batch_size == 2)
+            .flat_map(|group| &group.elements)
+            .collect();
+        assert_eq!(of_two, ["1"], "{made:?}");
+        assert!(
+            made.iter().any(|group| group.elements.len() == 4),
+            "{made:?}"
+        );
+    }
+
+    /// **Stems from before their settings were written down.** Those an
+    /// interrupted run left are said to be made with that run's settings,
+    /// and not with those of the run that goes on, however often it is
+    /// interrupted in its turn.
+    #[test]
+    fn stems_of_an_unrecorded_run_keep_its_settings() {
+        let mut bench = Bench::new("unrecorded");
+        let film = Film::objects(3, 60_000);
+        bench.config.inference.batch_size = 4;
+        bench.whole(&film, Pairs::default());
+        let mut job = bench.job("whole", Pairs::default());
+        job.manifest.inference = bench.config.inference;
+        // As such a run left it: no record, a claim that names no element,
+        // and an element it did not get to.
+        fs::remove_file(job.separate_dir().join("_made_element.json")).unwrap();
+        let voice = format!("{}11.wav", extract::ORIGINAL_VOICE);
+        fs::remove_file(job.separate_dir().join(voice)).unwrap();
+        job.manifest.separate_original = Some(crate::job::SeparateState {
+            signature: "sig".into(),
+            elements: Vec::new(),
+            made_with: Vec::new(),
+            unrecorded: None,
+            lkfs: 0.0,
+            identical: None,
+        });
+        for batch in [2, 1] {
+            let mut next = bench.job("whole", Pairs::default());
+            next.manifest.inference.batch_size = batch;
+            next.manifest.carry_over(&job.manifest);
+            job = next;
+        }
+        bench.config.inference.batch_size = 1;
+        let done = bench.separate(&job, None, &Beside::default(), &[], &quiet);
+        assert_eq!(done.resumed, 2);
+        let made: Vec<(u32, Vec<&str>)> = done
+            .made_with
+            .iter()
+            .map(|group| {
+                let elements = group.elements.iter().map(String::as_str).collect();
+                (group.inference.batch_size, elements)
+            })
+            .collect();
+        assert_eq!(made, [(4, vec!["10", "12"]), (1, vec!["11"])]);
     }
 
     /// **What each element was made with.** The remote's batch size is its

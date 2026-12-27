@@ -547,6 +547,7 @@ mod tests {
                         elements: vec!["1".into()],
                     },
                 ],
+                unrecorded: None,
                 lkfs: -27.0,
                 identical: None,
             })
@@ -594,6 +595,7 @@ mod tests {
             signature: "/private/films/Some.Film.mkv|/private/models/vo.ckpt".into(),
             elements: vec!["0".into()],
             made_with: Vec::new(),
+            unrecorded: None,
             lkfs: -27.0,
             identical: None,
         };

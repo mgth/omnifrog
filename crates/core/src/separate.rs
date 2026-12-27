@@ -262,7 +262,7 @@ fn original_with(
     )));
     let elements: Vec<String> = elements.iter().map(u32::to_string).collect();
     Ok(Separated {
-        made_with: made_with(job, Stage::Original, &elements),
+        made_with: Record::open(job, Stage::Original).made_with(&elements),
         elements,
         resumed,
         lkfs: measure.or_unmeasured(),
@@ -434,24 +434,13 @@ fn dub_with(
     )));
     Ok((
         Separated {
-            made_with: made_with(job, Stage::Dub, &wanted),
+            made_with: Record::open(job, Stage::Dub).made_with(&wanted),
             elements: wanted,
             resumed,
             lkfs: measure.or_unmeasured(),
         },
         analysis,
     ))
-}
-
-/// What the elements of a finished separation were made with: what was
-/// written down as they were, else what the job already said of them.
-fn made_with(job: &Job, stage: Stage, elements: &[String]) -> Vec<MadeWith> {
-    let state = match stage {
-        Stage::Original => &job.manifest.separate_original,
-        Stage::Dub => &job.manifest.separate_dub,
-    };
-    let before = state.as_ref().map_or(&[][..], |state| &state.made_with);
-    Record::open(job, stage).made_with(elements, before)
 }
 
 /// The order the dub's channels are worked through: round the room from
@@ -1378,6 +1367,18 @@ fn run(
             .all(|output| wav::frames(&kept(pass, output.stem)) > 0)
     };
     let record = Record::open(job, stage);
+    let state = match stage {
+        Stage::Original => job.manifest.separate_original.as_ref(),
+        Stage::Dub => job.manifest.separate_dub.as_ref(),
+    };
+    for (u, unit) in units.iter().enumerate() {
+        for take in &plan.takes[u] {
+            let there = finished[u] || (plan.takes[u].len() > 1 && is_kept(take.pass, unit));
+            if there {
+                record.found(&unit.name, &names[take.pass], state)?;
+            }
+        }
+    }
     // The units that still need this pass.
     let serves = |pass: usize| -> Vec<usize> {
         (0..units.len())
@@ -1630,6 +1631,7 @@ fn run(
                                     *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
                                     fraction(0, 0.0);
                                 },
+                                &serves(pass),
                                 || note(0, pass).map(|()| true),
                             ),
                             None => Err(Error::msg("the worker that followed it is gone")),
@@ -1829,6 +1831,7 @@ fn run(
                                     *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
                                     fraction(device, 0.0);
                                 },
+                                &serves(pass),
                                 || {
                                     let ours = shared.claim(device);
                                     if ours {

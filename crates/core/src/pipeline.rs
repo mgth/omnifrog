@@ -389,6 +389,7 @@ fn run_logged(
                     signature,
                     elements: done.elements,
                     made_with: done.made_with,
+                    unrecorded: None,
                     lkfs: done.lkfs,
                     identical: None,
                 });
@@ -418,6 +419,7 @@ fn run_logged(
                     signature,
                     elements: done.elements,
                     made_with: done.made_with,
+                    unrecorded: None,
                     lkfs: done.lkfs,
                     identical: Some(analysis.identical),
                 });
@@ -887,6 +889,7 @@ fn claim(job: &mut Job, stage: separate::Stage, signature: &str) -> Result<()> {
         signature: signature.to_string(),
         elements: Vec::new(),
         made_with: Vec::new(),
+        unrecorded: None,
         lkfs: 0.0,
         identical: None,
     });
@@ -1722,6 +1725,7 @@ mod tests {
             signature: String::new(),
             elements: ["L", "C", "R", "Rss", "Lss"].map(String::from).to_vec(),
             made_with: Vec::new(),
+            unrecorded: None,
             lkfs: 0.0,
             identical: Some(false),
         });

@@ -7,7 +7,7 @@
 
 use super::Stage;
 use crate::config::Inference;
-use crate::job::{Job, MadeWith};
+use crate::job::{Job, MadeWith, SeparateState};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,21 +61,31 @@ impl Record {
         fs::rename(&part, &self.path).map_err(|e| Error::io(&self.path, e))
     }
 
-    /// The settings `elements` were made with, `before` standing for those
-    /// that are not in here.
-    pub(super) fn made_with(&self, elements: &[String], before: &[MadeWith]) -> Vec<MadeWith> {
+    /// `element` has a stem of `pass` from an earlier run. If nothing was
+    /// written down for it, what the job says of that run is.
+    pub(super) fn found(
+        &self,
+        element: &str,
+        pass: &str,
+        state: Option<&SeparateState>,
+    ) -> Result<()> {
+        let known = {
+            let made = self.made.lock().unwrap_or_else(|p| p.into_inner());
+            made.get(element)
+                .is_some_and(|passes| passes.contains_key(pass))
+        };
+        match state.and_then(|state| state.settings_of(element)) {
+            Some(inference) if !known => self.add(std::iter::once(element), pass, inference),
+            _ => Ok(()),
+        }
+    }
+
+    /// The settings `elements` were made with.
+    pub(super) fn made_with(&self, elements: &[String]) -> Vec<MadeWith> {
         let made = self.made.lock().unwrap_or_else(|p| p.into_inner());
         let mut groups: Vec<MadeWith> = Vec::new();
         for element in elements {
-            let settings: Vec<Inference> = match made.get(element) {
-                Some(passes) => passes.values().copied().collect(),
-                None => before
-                    .iter()
-                    .filter(|group| group.elements.contains(element))
-                    .map(|group| group.inference)
-                    .collect(),
-            };
-            for inference in settings {
+            for &inference in made.get(element).into_iter().flat_map(BTreeMap::values) {
                 match groups.iter_mut().find(|g| g.inference == inference) {
                     Some(group) if group.elements.contains(element) => {}
                     Some(group) => group.elements.push(element.clone()),

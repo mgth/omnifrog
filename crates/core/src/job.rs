@@ -158,6 +158,11 @@ pub struct SeparateState {
     /// two passes made differently is in both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made_with: Vec<MadeWith>,
+    /// The settings of an unfinished separation from before they were
+    /// written down stem by stem: those of the stems it left. Gone once the
+    /// separation is finished, its elements then being in `made_with`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecorded: Option<Inference>,
     /// BS.1770 loudness of the mix of voices, in LKFS; 0 = not measured,
     /// since a valid one is negative.
     pub lkfs: f64,
@@ -168,6 +173,15 @@ pub struct SeparateState {
 }
 
 impl SeparateState {
+    /// What `element` was made with, by the job's own account.
+    pub fn settings_of(&self, element: &str) -> Option<Inference> {
+        self.made_with
+            .iter()
+            .find(|group| group.elements.iter().any(|e| e == element))
+            .map(|group| group.inference)
+            .or(self.unrecorded)
+    }
+
     /// Whether what every element was made with is known.
     pub fn knows_its_settings(&self) -> bool {
         !self.elements.is_empty()
@@ -486,14 +500,20 @@ impl Manifest {
         self.extract = previous.extract.clone();
         self.separate_original = previous.separate_original.clone();
         self.separate_dub = previous.separate_dub.clone();
-        // A finished separation that does not say what it was made with is
-        // from a version that had one setting for every machine: its own
-        // run's, which this one's is about to replace.
+        // A separation that does not say what it was made with is from a
+        // version that had one setting for every machine: its own run's,
+        // which this one's is about to replace. One that was interrupted
+        // did not say which elements it finished either.
         for state in [&mut self.separate_original, &mut self.separate_dub]
             .into_iter()
             .flatten()
         {
-            if state.made_with.is_empty() && !state.elements.is_empty() {
+            if !state.made_with.is_empty() {
+                continue;
+            }
+            if state.elements.is_empty() {
+                state.unrecorded.get_or_insert(previous.inference);
+            } else {
                 state.made_with = vec![MadeWith {
                     inference: previous.inference,
                     elements: state.elements.clone(),
@@ -956,6 +976,7 @@ pub(crate) mod tests {
             signature: "sig".into(),
             elements: vec!["10".into()],
             made_with: Vec::new(),
+            unrecorded: None,
             lkfs,
             identical: None,
         }
