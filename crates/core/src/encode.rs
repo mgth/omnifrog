@@ -485,7 +485,8 @@ pub fn require(config: &Config, encoder: Encoder) -> Result<()> {
         Encoder::Hz => {
             let tool = Tool::Harlettizer;
             let program = tools::require(config, tool).map_err(|why| needed(encoder, tool, why))?;
-            starts(&program, tool)
+            starts(&program, tool)?;
+            overlays(&program).map_err(|why| needed(encoder, tool, why))
         }
         Encoder::Iamf | Encoder::IamfBed => require_iamf(config, encoder)
             .map(|_| ())
@@ -496,6 +497,32 @@ pub fn require(config: &Config, encoder: Encoder) -> Result<()> {
             wine.map_or(Ok(()), |wine| starts(&wine, Tool::Wine))
         }
     }
+}
+
+/// Whether the harlettizer found has the `encode` a TrueHD run asks of it,
+/// with the overlay of the voices, and if not the reason. Starting is not
+/// enough: a program that starts and then fails — another program under
+/// that name, one that lacks a library — or a harlettizer from before the
+/// overlay would be found out at the encode, as the other formats' commands
+/// are not.
+fn overlays(program: &Path) -> Result<()> {
+    let out = crate::run::command(program)
+        .args(["encode", "--help"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::io(program, e))?;
+    let lacks = if !out.status.success() {
+        "it has no `encode` command"
+    } else if !offers(&String::from_utf8_lossy(&out.stdout), "--overlay") {
+        "its `encode` has no --overlay"
+    } else {
+        return Ok(());
+    };
+    Err(Error::msg(format!(
+        "`{}`: {} — {lacks}; encoder: hz needs a harlettizer that overlays the voices",
+        Tool::Harlettizer.name(),
+        program.display()
+    )))
 }
 
 /// `why` a tool is no use, with which encoder of the run needs it and where

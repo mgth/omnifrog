@@ -1779,7 +1779,7 @@ esac"#,
                         &format!(
                             r#"case "$*" in
 "encode-batch --help") echo HZB1; exit ;;
-"encode --help") echo --mono-prefix; exit ;;
+"encode --help") echo --mono-prefix; echo --overlay; exit ;;
 --version) echo harlettizer; exit ;;
 encode-batch) ;;
 *) {}; exit 1 ;;
@@ -2023,7 +2023,7 @@ sleep 0.2
         let whole = fakes.config.tools.harlettizer.replace(fakes.tools.script(
             "harlettizer-failing",
             r#"if [ "$1" = --version ]; then exit; fi
-if [ "$2" = --help ]; then echo --mono-prefix; exit; fi
+if [ "$2" = --help ]; then echo --mono-prefix; echo --overlay; exit; fi
 while [ "$1" != --out ]; do shift; done
 echo partial > "$2"
 exit 1"#,
@@ -2151,6 +2151,19 @@ exit 1"#,
         fs::write(&library, "").unwrap();
         fs::write(&text, "not a program").unwrap();
         let windows = fakes.tools.script("dee.exe", "exit 1");
+        // Programs that start, and are no harlettizer to encode with: one
+        // from before the overlay, and one that fails at whatever is asked.
+        let old = fakes.tools.script(
+            "harlettizer-old",
+            r#"if [ "$1" = --version ]; then exit; fi
+echo --mono-prefix"#,
+        );
+        let failing = fakes.tools.script(
+            "harlettizer-other",
+            r#"if [ "$1" = --version ]; then exit; fi
+echo --overlay
+exit 127"#,
+        );
         let whole = fakes.config.tools.clone();
         type Set = fn(&mut crate::config::Tools, PathBuf);
         let harlettizer: Set = |tools, path| tools.harlettizer = Some(path);
@@ -2177,6 +2190,20 @@ exit 1"#,
                 harlettizer,
                 &text,
                 "cannot start",
+            ),
+            (
+                Encoder::Hz,
+                "harlettizer",
+                harlettizer,
+                &old,
+                "its `encode` has no --overlay",
+            ),
+            (
+                Encoder::Hz,
+                "harlettizer",
+                harlettizer,
+                &failing,
+                "it has no `encode` command",
             ),
             (Encoder::Dee, "dee", dee, &gone, "not configured"),
             (Encoder::Dee, "dee", dee, &library, "a library"),
