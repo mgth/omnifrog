@@ -66,13 +66,13 @@ use crate::config::{
     Coded, Config, DTS_X_LAYOUT, Encoder, IamfCodec, Track, dee_clusters, has_switch,
     iamf_bits_for, names_codec, option_value,
 };
-use crate::job::Job;
+use crate::job::{Job, Manifest};
 use crate::master::{REVOICED, Revoiced};
 use crate::outside::Outside;
 use crate::progress::{Event, Progress};
 use crate::run::{self, Stream};
 use crate::tools::{self, Tool};
-use crate::{Error, Result, caf, depth};
+use crate::{Error, Result, caf, depth, gpu};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -283,6 +283,33 @@ pub fn require_render(config: &Config, encoder: Encoder) -> Result<PathBuf> {
     let program = tools::require(config, Tool::Harlettizer)?;
     render_help(&program, encoder, HELP)?;
     Ok(program)
+}
+
+/// Refuse a run whose options have harlettizer compute on a GPU it cannot
+/// use ([`crate::gpu`]), every format at once; `encoders` are those the run
+/// has a stream to make with. Nothing is asked of anything when none of
+/// them wants a GPU.
+pub fn require_gpu(config: &Config, manifest: &Manifest, encoders: &[Encoder]) -> Result<()> {
+    let wanted: Vec<(Encoder, String)> = encoders
+        .iter()
+        .map(|encoder| (*encoder, manifest.encoder_options(*encoder)))
+        .filter(|(encoder, options)| gpu::asked(*encoder, options).is_some())
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    refuse_gpu(&gpu::Gpus::here(config), &wanted)
+}
+
+fn refuse_gpu(gpus: &gpu::Gpus, wanted: &[(Encoder, String)]) -> Result<()> {
+    let refused: Vec<String> = wanted
+        .iter()
+        .filter_map(|(encoder, options)| gpus.refusal(*encoder, options))
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(Error::msg(refused.join("\n")))
 }
 
 /// Encode with harlettizer by rendering the whole scene: E-AC-3 with joint

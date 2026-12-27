@@ -94,14 +94,40 @@ pub fn detect() -> Gpu {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Gpu::Mps;
     }
-    if let Some(smi) = tools::on_path("nvidia-smi") {
-        let mut c = run::command(smi);
-        c.arg("-L");
-        if run::output(c).is_ok_and(|s| s.contains("GPU")) {
-            return Gpu::Cuda;
-        }
+    if nvidia_smi_lists_one() {
+        return Gpu::Cuda;
     }
     Gpu::Cpu
+}
+
+fn nvidia_smi_lists_one() -> bool {
+    let Some(smi) = tools::on_path("nvidia-smi") else {
+        return false;
+    };
+    let mut c = run::command(smi);
+    c.arg("-L");
+    run::output(c).is_ok_and(|s| s.contains("GPU"))
+}
+
+/// Whether this machine has an NVIDIA card a program started from here can
+/// use, whatever else it has: [`detect`] stops at the first maker. The
+/// driver lists its cards itself on Linux, where `nvidia-smi` is a package
+/// of its own.
+pub fn has_nvidia() -> bool {
+    if hides_every_card(std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref()) {
+        return false;
+    }
+    fs::read_dir("/proc/driver/nvidia/gpus").is_ok_and(|mut cards| cards.next().is_some())
+        || nvidia_smi_lists_one()
+}
+
+/// Whether `CUDA_VISIBLE_DEVICES` leaves nothing: the list ends at the first
+/// entry that names no card, `-1` by custom.
+fn hides_every_card(list: Option<&str>) -> bool {
+    list.is_some_and(|list| {
+        let first = list.split(',').next().unwrap_or_default().trim();
+        first.is_empty() || first.starts_with('-')
+    })
 }
 
 /// The device the models will run on, as far as the machine says.
@@ -546,6 +572,16 @@ mod tests {
         assert_eq!(block(&card(Gpu::Mps, 32)), 300);
         assert_eq!(recommend(&card(Gpu::Cuda, 24)).inference.batch_size, 1);
         assert_eq!(recommend(&card(Gpu::Cuda, 8)).inference.batch_size, 1);
+    }
+
+    #[test]
+    fn a_list_that_names_no_card_hides_them_all() {
+        for list in ["", "-1", " -1,0"] {
+            assert!(hides_every_card(Some(list)), "{list}");
+        }
+        for list in [None, Some("0"), Some("1,-1"), Some("GPU-1234")] {
+            assert!(!hides_every_card(list), "{list:?}");
+        }
     }
 
     #[test]

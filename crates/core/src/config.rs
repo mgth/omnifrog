@@ -1353,6 +1353,17 @@ impl Config {
             .join(NAME)
     }
 
+    /// The free options `encoder` is handed; Dee takes none.
+    pub fn encoder_opts(&self, encoder: Encoder) -> &str {
+        match encoder {
+            Encoder::Hz => &self.hz_opts,
+            Encoder::Dee => "",
+            Encoder::Joc => &self.joc_opts,
+            Encoder::Dtsx => &self.dts_opts,
+            Encoder::Iamf | Encoder::IamfBed => &self.iamf_opts,
+        }
+    }
+
     pub fn work_dir(&self) -> PathBuf {
         self.work_dir
             .as_deref()

@@ -1,6 +1,7 @@
 //! What is installed, what is missing, and whether a run could start.
 
 use crate::config::{Config, Encoder};
+use crate::gpu::{self, Gpus};
 use crate::models::Catalogue;
 use crate::{encode, rocm, run, setup, tools, worker};
 use std::path::Path;
@@ -132,6 +133,14 @@ pub fn run(config: &Config) -> Vec<Check> {
             checks.push(iamf(config, &harlettizer));
             for encoder in [Encoder::Joc, Encoder::Dtsx] {
                 checks.push(rendering(config, &harlettizer, encoder));
+            }
+            // Asked only for a format that wants a GPU.
+            if config
+                .encoders
+                .iter()
+                .any(|e| gpu_asked(config, e).is_some())
+            {
+                checks.extend(gpu_settings(config, &Gpus::of(Some(&harlettizer))));
             }
         }
     }
@@ -386,6 +395,45 @@ fn rendering(config: &Config, harlettizer: &Path, encoder: Encoder) -> Check {
     }
 }
 
+/// The end of the name of a check on a format's `--gpu`.
+const GPU_SETTING: &str = " gpu";
+
+impl Check {
+    /// Whether it is about how a format is set, which is changed where the
+    /// format is, rather than about what is installed.
+    pub fn is_setting(&self) -> bool {
+        self.name.ends_with(GPU_SETTING)
+    }
+}
+
+fn gpu_asked(config: &Config, encoder: Encoder) -> Option<String> {
+    gpu::asked(encoder, config.encoder_opts(encoder))
+}
+
+/// For each format that is on and told to use a GPU, whether it can.
+fn gpu_settings(config: &Config, gpus: &Gpus) -> Vec<Check> {
+    config
+        .encoders
+        .iter()
+        .filter_map(|encoder| {
+            let mode = gpu_asked(config, encoder)?;
+            let name = format!("{}{GPU_SETTING}", encoder.code());
+            let found = match gpus.refusal(encoder, config.encoder_opts(encoder)) {
+                Some(why) => check(&name, Status::Missing, why),
+                None => check(
+                    &name,
+                    Status::Ok,
+                    format!("harlettizer computes on it ({mode})"),
+                ),
+            };
+            Some(Check {
+                encoding: true,
+                ..found
+            })
+        })
+        .collect()
+}
+
 /// What a rendering encoder writes, as [`rendering`] says it.
 fn written_as(encoder: Encoder) -> &'static str {
     match encoder {
@@ -471,6 +519,38 @@ mod tests {
         let mut config = Config::default();
         config.tools.harletty = Some(path);
         config
+    }
+
+    #[test]
+    fn a_format_told_to_use_a_gpu_that_is_not_there_is_missing() {
+        use crate::gpu::Mode;
+        let config = Config {
+            encoders: "hz,joc,dee".parse().unwrap(),
+            hz_opts: "--gpu hip".into(),
+            joc_opts: "--bitrate 768 --gpu cuda".into(),
+            // Off: how it is set is of no matter.
+            dts_opts: "--gpu cuda".into(),
+            ..Config::default()
+        };
+        let amd = Gpus {
+            built: Some(vec![Mode::Hip]),
+            cards: vec![Mode::Hip],
+        };
+        let checks = gpu_settings(&config, &amd);
+        let said: Vec<_> = checks
+            .iter()
+            .map(|c| (c.name.as_str(), &c.status))
+            .collect();
+        assert_eq!(
+            said,
+            [("hz gpu", &Status::Ok), ("joc gpu", &Status::Missing)]
+        );
+        assert!(checks.iter().all(Check::is_setting));
+        assert!(
+            checks[1].detail.contains("no NVIDIA card"),
+            "{}",
+            checks[1].detail
+        );
     }
 
     #[test]

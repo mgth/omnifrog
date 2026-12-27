@@ -139,6 +139,15 @@ says to use Dee, which re-clusters the whole scene. A harlettizer that has `--mo
 the master's waveforms where they are; one that has not is handed an interleaved CAF, some twenty
 gigabytes a film, deleted once the stream is written.
 
+harlettizer computes on the processor unless `--gpu hip` (AMD) or `--gpu cuda` (NVIDIA) is among the
+options of its TrueHD, E-AC-3 or DTS:X. A mode takes a harlettizer built with it and a card of that
+make in the machine that runs omnifrog, which does every encode: other machines only separate. The
+window offers the modes that work; one set in the configuration that does not is shown as not
+available, with why, and is left for you to change. `omnifrog doctor` says so too, and a run is
+refused before it starts rather than after the separation, unless it keeps every stream such a mode
+is for. What is looked for is a card, not that it computes: whether an AMD card is of the generation
+harlettizer was built for, say, is only known once it encodes.
+
 harlettizer judges the overlay as it writes it: how far each voice ends up from its place, how much
 of it one element holds, at what level it comes out. A voice the original has nothing near — a
 surround of the dub, on an original whose objects are all elsewhere — goes past those bounds, and

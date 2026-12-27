@@ -32,15 +32,11 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
 
 /// What is missing before anything can run, and where to see to it.
 fn not_ready(app: &mut App, ui: &mut Ui) {
-    let Some(checks) = &app.checks else {
-        return;
-    };
-    if app.ready() {
+    if app.checks.is_none() || app.ready() {
         return;
     }
-    let missing = checks
-        .iter()
-        .filter(|c| c.status == Status::Missing)
+    let missing = app
+        .missing()
         .map(|c| c.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
@@ -365,7 +361,7 @@ fn formats(app: &mut App, ui: &mut Ui) {
             },
         );
         let judged = app.judged();
-        view_formats::ui(ui, &mut app.config, &judged);
+        view_formats::ui(ui, &mut app.config, &judged, app.gpus.as_ref());
     });
     if settle(ui, &mut app.edit, drawn, &mut app.config) {
         app.save_config();
@@ -510,13 +506,11 @@ pub fn can_ask(app: &App) -> bool {
     app.source.is_some() && matches!(app.media, Some(Ok(_)))
 }
 
-/// Start, in view wherever the tab is scrolled to, beside what it will
-/// write or why it cannot.
-pub fn start_bar(app: &mut App, ui: &mut Ui) {
-    let detached = app.config_detached;
-    let why_not = if app.busy() {
+/// Why Start is not to be clicked now.
+fn why_not(app: &App) -> Option<&'static str> {
+    if app.busy() {
         Some("a task is running")
-    } else if detached {
+    } else if app.config_detached {
         Some(crate::app::DETACHED)
     } else if app.checks.is_none() {
         Some("checking the setup")
@@ -526,7 +520,15 @@ pub fn start_bar(app: &mut App, ui: &mut Ui) {
         Some("choose the original and the dub")
     } else {
         None
-    };
+    }
+}
+
+/// Start, in view wherever the tab is scrolled to, beside what it will
+/// write or why it cannot.
+pub fn start_bar(app: &mut App, ui: &mut Ui) {
+    let detached = app.config_detached;
+    let why_not = why_not(app);
+    let gpu_refused = app.gpu_refused();
     let p = palette(ui);
     let (mut start, mut reload) = (false, false);
     ui.allocate_ui_with_layout(
@@ -547,14 +549,15 @@ pub fn start_bar(app: &mut App, ui: &mut Ui) {
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let writes = writes(app);
-                match why_not {
+                match why_not.or(gpu_refused.as_deref()) {
                     // Only to wait for: nothing here to see to.
                     Some(why) if app.busy() || (app.checks.is_none() && !detached) => {
                         ui.label(RichText::new(why).color(p.muted));
                     }
                     Some(why) => {
                         let why = theme::with_icon(icon::WARNING, why);
-                        ui.add(Label::new(RichText::new(why).color(p.warn)).truncate());
+                        ui.add(Label::new(RichText::new(&why).color(p.warn)).truncate())
+                            .on_hover_text(&why);
                     }
                     None => {
                         ui.add(Label::new(RichText::new(&writes).color(p.muted)).truncate())
@@ -871,6 +874,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Said beside Start, which stays: a run whose streams are all kept
+    /// does without the GPU.
+    #[test]
+    fn a_gpu_that_cannot_be_used_does_not_hold_start() {
+        use omnifrog_core::gpu::{Gpus, Mode};
+        let mut app = ready(&egui::Context::default());
+        app.config.encoders = "hz".parse().unwrap();
+        app.config.hz_opts = "--gpu cuda".into();
+        let mut bar = |cards| {
+            app.gpus = Some(Gpus {
+                built: Some(vec![Mode::Cuda]),
+                cards,
+            });
+            assert_eq!(why_not(&app), None);
+            texts(1040.0, |ui| start_bar(&mut app, ui)).join("\n")
+        };
+        let said = bar(vec![Mode::Hip]);
+        assert!(said.contains("no NVIDIA card"), "{said}");
+        let said = bar(vec![Mode::Cuda]);
+        assert!(!said.contains("NVIDIA"), "{said}");
+    }
+
     /// The settings of every format open, each with all it can show, in the
     /// narrowest window: they stay in it.
     #[test]
@@ -883,6 +908,11 @@ pub(crate) mod tests {
             app.config.dts_opts = "--gpu cuda --bits 16".into();
             app.config.iamf_codecs = "flac,opus".parse().unwrap();
             app.config.iamf_bitrate = 256;
+            // The GPU of the options is not to be had, which the row says.
+            app.gpus = Some(omnifrog_core::gpu::Gpus {
+                built: Some(vec![omnifrog_core::gpu::Mode::Hip]),
+                cards: vec![omnifrog_core::gpu::Mode::Hip],
+            });
             let before = app.config.clone();
             let texts = texts(380.0, |ui| {
                 crate::view_formats::tests::unfold(ui.ctx());
@@ -970,6 +1000,14 @@ pub(crate) mod tests {
             (12.000_000_000_1, 0.000_000_000_1),
         ];
         for (n, (seconds, start)) in times.into_iter().enumerate() {
+            // Before the GPUs are known, with none, and with one.
+            app.gpus = (n > 0).then(|| {
+                let modes = vec![omnifrog_core::gpu::Mode::Hip; n - 1];
+                omnifrog_core::gpu::Gpus {
+                    built: Some(modes.clone()),
+                    cards: modes,
+                }
+            });
             (app.form.seconds, app.form.start) = (seconds, start);
             app.config.iamf_opts = match n {
                 // The controls in use, then the free options in their place.
