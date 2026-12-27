@@ -63,7 +63,7 @@ use std::process::Command;
 /// What an encode left.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Encoded {
-    /// `3.master/vf.thd`, or `3.master/vf.mka` for IAMF.
+    /// `3.master/vf.thd`, or `3.master/vf.mka` for IAMF; see [`stream`].
     pub stream: PathBuf,
     /// The command, then everything the encoder said.
     pub log: PathBuf,
@@ -98,11 +98,13 @@ pub fn overlay_fits(elements: usize) -> Result<()> {
 }
 
 /// The stream's path inside `3.master/`: a raw TrueHD stream, or the `.mka`
-/// harlettizer writes IAMF into — `vf-bed.mka` with the voices on the bed,
-/// so either IAMF sits beside the other.
+/// harlettizer writes IAMF into. Each encoder has a name of its own —
+/// `vf-dee.thd` for Dee, `vf-bed.mka` with the voices on the bed — so the
+/// streams of a run that names several sit beside one another.
 pub fn stream(job: &Job, encoder: Encoder) -> PathBuf {
     let name = match encoder {
-        Encoder::Hz | Encoder::Dee => format!("{REVOICED}.thd"),
+        Encoder::Hz => format!("{REVOICED}.thd"),
+        Encoder::Dee => format!("{REVOICED}-dee.thd"),
         Encoder::Iamf => format!("{REVOICED}.mka"),
         Encoder::IamfBed => format!("{REVOICED}-bed.mka"),
     };
@@ -655,6 +657,16 @@ fn interleave(job: &Job, revoiced: &Revoiced, progress: Progress) -> Result<Path
     )?;
     fs::rename(&temporary, &audio).map_err(|e| Error::io(&audio, e))?;
     Ok(audio)
+}
+
+/// Drop the interleaved CAF an earlier encode left: the master set is about
+/// to be made again, and [`interleave`] takes a CAF of the right size for
+/// the one it would write — which another gain on the voices does not
+/// change.
+pub(crate) fn forget_interleaved(job: &Job) {
+    let audio = job.master_dir().join(format!("{REVOICED}.atmos.audio"));
+    let _ = fs::remove_file(&audio);
+    let _ = fs::remove_file(audio.with_extension("audio.part"));
 }
 
 /// The CAF goes once the stream is written, unless the job is to be kept
@@ -1276,7 +1288,31 @@ mod tests {
     }
 
     #[test]
-    fn either_iamf_has_a_stream_of_its_own() {
+    fn a_master_set_made_again_takes_the_interleaved_audio_with_it() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-forget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = Config {
+            work_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        let job = Job::new(&config, crate::job::tests::manifest());
+        fs::create_dir_all(job.master_dir()).unwrap();
+        let audio = job.master_dir().join("vf.atmos.audio");
+        let part = job.master_dir().join("vf.atmos.audio.part");
+        let header = job.master_dir().join("vf.atmos");
+        for file in [&audio, &part, &header] {
+            fs::write(file, b"x").unwrap();
+        }
+        forget_interleaved(&job);
+        assert!(!audio.exists() && !part.exists());
+        assert!(header.exists());
+        // Nothing to forget is no error.
+        forget_interleaved(&job);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_encoder_has_a_stream_of_its_own() {
         let config = Config {
             work_dir: Some("/work".into()),
             ..Config::default()
@@ -1284,7 +1320,7 @@ mod tests {
         let job = Job::new(&config, crate::job::tests::manifest());
         let master = job.master_dir();
         assert_eq!(stream(&job, Encoder::Hz), master.join("vf.thd"));
-        assert_eq!(stream(&job, Encoder::Dee), master.join("vf.thd"));
+        assert_eq!(stream(&job, Encoder::Dee), master.join("vf-dee.thd"));
         assert_eq!(stream(&job, Encoder::Iamf), master.join("vf.mka"));
         assert_eq!(stream(&job, Encoder::IamfBed), master.join("vf-bed.mka"));
     }

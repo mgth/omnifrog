@@ -11,6 +11,11 @@
 //!   (`Français (<codec> <layout>)`), and the source's subtitles, chapters
 //!   and attachments; every other audio track of the source is left out.
 //!
+//! A run that names several encoders has a track from each. An `.mka` is
+//! one track, so each gets its own, written one after the other; the `.mkv`
+//! is the whole film, so it is written once and carries them all, in the
+//! encoders' order after the picture, the first of them the default.
+//!
 //! **When the track starts.** The new track was decoded from the original's
 //! raw stream, which starts at zero, but the original itself may not: a
 //! disc remux can start its audio two seconds after its picture. So the new
@@ -28,7 +33,7 @@
 //! and renamed when mkvmerge is done, so a file under its real name is whole:
 //! a stopped remux does not leave half a track for a library to find.
 
-use crate::config::{Config, Encoder};
+use crate::config::{Config, Encoder, Encoders};
 use crate::job::TrackRef;
 use crate::progress::{Event, Progress};
 use crate::run::{self, Stream};
@@ -49,17 +54,41 @@ pub fn track_name(encoder: Encoder) -> &'static str {
     }
 }
 
+/// The names of a run's tracks, in its encoders' order: [`track_name`], and
+/// who encoded it when the two TrueHD encoders both did — two tracks of one
+/// film are not told apart by the same name.
+pub fn track_names(encoders: &Encoders) -> Vec<String> {
+    let both = encoders.contains(Encoder::Hz) && encoders.contains(Encoder::Dee);
+    encoders
+        .iter()
+        .map(|encoder| match encoder {
+            Encoder::Hz if both => format!("{} (harlettizer)", track_name(encoder)),
+            Encoder::Dee if both => format!("{} (Dee)", track_name(encoder)),
+            encoder => track_name(encoder).to_string(),
+        })
+        .collect()
+}
+
+/// A track a run made, as the remux takes it.
+#[derive(Debug, Clone, Copy)]
+pub struct NewTrack<'a> {
+    /// What the encoder wrote: a raw TrueHD stream, or an `.mka` of one
+    /// IAMF track.
+    pub stream: &'a Path,
+    pub name: &'a str,
+    /// Its tags, as [`crate::tags::write`] wrote them.
+    pub tags: &'a Path,
+}
+
 /// 0.1 ms. A TrueHD access unit lasts 1/1200 s, which a millisecond clock
 /// rounds by up to half a millisecond each time; a tenth of one keeps its
 /// timestamps where they belong, and still spans any film.
 const TIMESTAMP_SCALE: &str = "100000";
 
-/// Write the new track alone, as an `.mka`.
+/// Write a new track alone, as an `.mka`.
 pub fn mka(
     config: &Config,
-    stream: &Path,
-    name: &str,
-    tags: &Path,
+    track: NewTrack,
     start: f64,
     output: &Path,
     progress: Progress,
@@ -72,34 +101,45 @@ pub fn mka(
         TIMESTAMP_SCALE,
         "--no-chapters",
     ]);
-    new_track(&mut command, stream, name, tags, start);
+    new_track(&mut command, track, start, true);
     merge(command, &temporary, output, progress)
 }
 
 /// Write the full film: the source's picture, subtitles, chapters and
-/// attachments, the new track, the original, and the dub as it was.
-#[allow(clippy::too_many_arguments)]
+/// attachments, the new tracks, the original, and the dub as it was.
 pub fn mkv(
     config: &Config,
     source: &Path,
     original: &TrackRef,
     dub: &TrackRef,
-    stream: &Path,
-    name: &str,
-    tags: &Path,
+    new: &[NewTrack],
     output: &Path,
     progress: Progress,
 ) -> Result<()> {
     let mkvmerge = tools::require(config, Tool::Mkvmerge)?;
     let ids = identify(&mkvmerge, source)?;
+    let temporary = temporary(output)?;
+    let command = mkv_command(&mkvmerge, &ids, source, original, dub, new, &temporary)?;
+    merge(command, &temporary, output, progress)
+}
+
+/// The mkvmerge that writes the full film into `temporary`: the source
+/// first, then a file for each new track.
+fn mkv_command(
+    mkvmerge: &Path,
+    ids: &Ids,
+    source: &Path,
+    original: &TrackRef,
+    dub: &TrackRef,
+    new: &[NewTrack],
+    temporary: &Path,
+) -> Result<Command> {
     let original_id = ids.audio(original.index)?;
     let dub_id = ids.audio(dub.index)?;
-    let temporary = temporary(output)?;
-
-    let mut command = crate::run::command(&mkvmerge);
+    let mut command = crate::run::command(mkvmerge);
     command
         .args(["--gui-mode", "-o"])
-        .arg(&temporary)
+        .arg(temporary)
         .args(["--timestamp-scale", TIMESTAMP_SCALE])
         .args(["--audio-tracks", &format!("{original_id},{dub_id}")])
         .args([
@@ -118,19 +158,23 @@ pub fn mkv(
         .args(["--language", &format!("{dub_id}:fre")])
         .args(["--default-track-flag", &format!("{dub_id}:no")])
         .arg(source);
-    new_track(&mut command, stream, name, tags, original.start);
-    // The picture first, then the new track, the original and the dub; the
-    // subtitles keep their own order after them.
+    // The picture first, then the new tracks — the first of them the one a
+    // player starts on — the original and the dub; the subtitles keep their
+    // own order after them.
     let mut order: Vec<String> = ids.video.iter().map(|id| format!("0:{id}")).collect();
-    order.push("1:0".into());
+    for (n, track) in new.iter().enumerate() {
+        new_track(&mut command, *track, original.start, n == 0);
+        order.push(format!("{}:0", n + 1));
+    }
     order.push(format!("0:{original_id}"));
     order.push(format!("0:{dub_id}"));
     command.args(["--track-order", &order.join(",")]);
-    merge(command, &temporary, output, progress)
+    Ok(command)
 }
 
-/// The options of the new track, then the file it is read from.
-fn new_track(command: &mut Command, stream: &Path, name: &str, tags: &Path, start: f64) {
+/// The options of a new track, then the file it is read from.
+fn new_track(command: &mut Command, track: NewTrack, start: f64, default: bool) {
+    let NewTrack { stream, name, tags } = track;
     let mut tag_option = std::ffi::OsString::from("0:");
     tag_option.push(tags);
     command
@@ -138,7 +182,10 @@ fn new_track(command: &mut Command, stream: &Path, name: &str, tags: &Path, star
         .arg(tag_option)
         .args(["--language", "0:fre"])
         .args(["--track-name", &format!("0:{name}")])
-        .args(["--default-track-flag", "0:yes"]);
+        .args([
+            "--default-track-flag",
+            if default { "0:yes" } else { "0:no" },
+        ]);
     let shift = (start * 1000.0).round() as i64;
     if shift != 0 {
         command.args(["--sync", &format!("0:{shift}")]);
@@ -321,14 +368,13 @@ mod tests {
 
     #[test]
     fn the_new_track_is_shifted_by_the_originals_start() {
+        let hz = NewTrack {
+            stream: Path::new("vf.thd"),
+            name: track_name(Encoder::Hz),
+            tags: Path::new("tags.xml"),
+        };
         let mut command = crate::run::command("mkvmerge");
-        new_track(
-            &mut command,
-            Path::new("vf.thd"),
-            track_name(Encoder::Hz),
-            Path::new("tags.xml"),
-            2.0,
-        );
+        new_track(&mut command, hz, 2.0, true);
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -341,13 +387,7 @@ mod tests {
         assert_eq!(args[n - 3..n - 1], ["--no-global-tags", "--no-track-tags"]);
         // No shift for a track that starts with the picture.
         let mut command = crate::run::command("mkvmerge");
-        new_track(
-            &mut command,
-            Path::new("vf.thd"),
-            track_name(Encoder::Hz),
-            Path::new("tags.xml"),
-            0.0,
-        );
+        new_track(&mut command, hz, 0.0, true);
         assert!(!command.get_args().any(|a| a == "--sync"));
     }
 
@@ -356,10 +396,13 @@ mod tests {
         let mut command = crate::run::command("mkvmerge");
         new_track(
             &mut command,
-            Path::new("vf.mka"),
-            track_name(Encoder::Iamf),
-            Path::new("tags.xml"),
+            NewTrack {
+                stream: Path::new("vf.mka"),
+                name: track_name(Encoder::Iamf),
+                tags: Path::new("tags.xml"),
+            },
             0.084,
+            true,
         );
         let args: Vec<String> = command
             .get_args()
@@ -375,6 +418,77 @@ mod tests {
             track_name(Encoder::IamfBed),
             "IAMF Français (voices on the bed)"
         );
+    }
+
+    #[test]
+    fn the_film_carries_every_track_of_the_run_the_first_as_default() {
+        let ids = Ids {
+            video: vec![0],
+            audio: vec![1, 2, 3],
+        };
+        let mut original = track("TrueHD", 8, Some("TrueHD"));
+        original.start = 2.0;
+        let mut dub = track("DTS", 6, None);
+        dub.index = 3;
+        let names = track_names(&"hz,iamf".parse().unwrap());
+        assert_eq!(names, ["Atmos Français", "IAMF Français"]);
+        let tracks = [
+            NewTrack {
+                stream: Path::new("vf.thd"),
+                name: &names[0],
+                tags: Path::new("tags-hz.xml"),
+            },
+            NewTrack {
+                stream: Path::new("vf.mka"),
+                name: &names[1],
+                tags: Path::new("tags-iamf.xml"),
+            },
+        ];
+        let command = mkv_command(
+            Path::new("mkvmerge"),
+            &ids,
+            Path::new("film.mkv"),
+            &original,
+            &dub,
+            &tracks,
+            Path::new(".out.mkv.part"),
+        )
+        .unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        // The source, then each new track's file after its own options.
+        let at = |what: &str| args.iter().position(|a| a == what).unwrap();
+        assert!(at("film.mkv") < at("vf.thd") && at("vf.thd") < at("vf.mka"));
+        let options = |from: &str, to: &str| args[at(from) + 1..at(to)].join(" ");
+        let first = options("film.mkv", "vf.thd");
+        assert!(first.contains("--tags 0:tags-hz.xml"), "{first}");
+        assert!(first.contains("--track-name 0:Atmos Français"), "{first}");
+        assert!(first.contains("--default-track-flag 0:yes"), "{first}");
+        assert!(first.contains("--sync 0:2000"), "{first}");
+        let second = options("vf.thd", "vf.mka");
+        assert!(second.contains("--tags 0:tags-iamf.xml"), "{second}");
+        assert!(second.contains("--track-name 0:IAMF Français"), "{second}");
+        assert!(second.contains("--default-track-flag 0:no"), "{second}");
+        assert!(second.contains("--sync 0:2000"), "{second}");
+        // The picture, the new tracks in the encoders' order, the original,
+        // the dub.
+        assert_eq!(args[at("--track-order") + 1], "0:0,1:0,2:0,0:1,0:3");
+        assert_eq!(args[at("--audio-tracks") + 1], "1,3");
+    }
+
+    #[test]
+    fn two_truehd_tracks_say_who_encoded_them() {
+        assert_eq!(
+            track_names(&"hz,dee,iamf-bed".parse().unwrap()),
+            [
+                "Atmos Français (harlettizer)",
+                "Atmos Français (Dee)",
+                "IAMF Français (voices on the bed)"
+            ]
+        );
+        assert_eq!(track_names(&Encoder::Dee.into()), ["Atmos Français"]);
     }
 
     #[test]

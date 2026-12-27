@@ -17,7 +17,8 @@ for the dub); the music and effects the dubbed voices still carry — the origin
 milliseconds late, heard as an echo — are cancelled and the voices put on the original's clock; they
 are levelled to the original's dialogue (BS.1770), placed as static objects, and the scene is encoded as TrueHD Atmos by harlettizer (the original's elements kept as
 they are, the voices panned onto them) or by Dee — or as IAMF by harlettizer, the voices panned
-onto the objects the same way or put on the bed; mkvmerge writes the `.mka` or the full `.mkv`,
+onto the objects the same way or put on the bed — or as several of them in the same run, a track
+each; mkvmerge writes the `.mka` or the full `.mkv`,
 with the models and every parameter of the job as Matroska tags of the track.
 
 ## Processing several files
@@ -31,7 +32,7 @@ omnifrog dub first.mkv second.mkv --encoder hz --hz-opts "--presentations --gpu 
 ```
 
 Jobs run in order with separate outputs, logs and resume points. The CLI
-prints one output path per success. Use distinct names for the work
+prints the output paths of each success, one a line. Use distinct names for the work
 directories. An error stops the series. Earlier outputs remain available.
 
 For GPU encoding with the hz encoder, encodes that follow one another,
@@ -39,7 +40,9 @@ as when a series resumes files that were already separated, share one
 process of a compatible harlettizer, which can reuse its device buffers.
 It is closed before a file is separated, so that the two never hold the
 GPU together. Older versions still run once per file. A single input uses
-the usual command. The other encoders keep their existing execution paths.
+the usual command. The other encoders keep their existing execution paths,
+in a run that names several too: only its hz stream comes from the shared
+process.
 
 ## Getting started
 
@@ -76,9 +79,10 @@ would rather not type it:
   machine that is not ready opens on this tab.
 - **Film.** Choose or drop a file: its audio tracks, the original and the dub preselected as
   `dub` would take them (a scene only as the original, a channel track only as the dub); `.mka`
-  or `.mkv`, a trial of the first N seconds, the format (TrueHD by harlettizer or by Dee, or IAMF
-  — the voices panned onto the objects or on the bed — with its options; kept in the configuration,
-  as `encoder` and `iamf_opts`), the voices' offset,
+  or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, IAMF
+  — the voices panned onto the objects, on the bed, or a track of each — with its options: a switch each, and the
+  run writes a track for every one that is on; kept in the configuration, as `encoder` and
+  `iamf_opts`), the voices' offset,
   the duplicates, where the track goes, start over. `omnifrog-gui FILM.mkv` opens with it.
 - **Progress.** The six steps, each with the time it took once it is done (those an earlier run
   did are marked as such, with the time that run recorded), the current step's bar with an estimate
@@ -156,6 +160,34 @@ refused before the run starts, and `doctor` says which modes the configured one 
 the other too — or its options redoes the encode and the remux only; the options of an encoder not
 in use change nothing.
 
+### Several formats from one run
+
+`--encoder` takes a list, and so does `encoder` in the configuration: `--encoder hz,iamf`,
+`encoder: [hz, iamf]`. The film is extracted, separated and re-voiced once, and the encode step
+then makes a stream with each encoder, one after the other, from the same master set — a TrueHD
+Atmos track and an IAMF one of the same scene, without the hours of separation a second run would
+spend again once the job's directory is gone. Any encoders go together, each named once:
+`hz,dee`, `iamf,iamf-bed`, all four.
+
+- **`.mka`** — one file for each track, under the name a run with that encoder alone gives it:
+  `<film>.Omnifrog-<model codes>-hz.mka` and `<film>.Omnifrog-<model codes>-iamf.mka`, each with
+  the run's log beside it.
+- **`--mkv`** — the whole film written once, with every new track in it, in the encoders' order
+  after the picture and the first of them the default track:
+  `<film>.Omnifrog-<model codes>-hz+iamf.mkv`. When both TrueHD encoders are named their tracks
+  say which is which (`Atmos Français (harlettizer)`, `Atmos Français (Dee)`).
+
+Each track carries the tags of its own encoder: its `OMNIFROG_MANIFEST` names that one as
+`encoder`, with its options and what it reported, exactly as a run with it alone would. The streams
+sit side by side in `3.master/` (`vf.thd`, `vf-dee.thd`, `vf.mka`,
+`vf-bed.mka`), and each is
+recorded as soon as it is written: a run that fails at the second encoder — an overlay refused,
+say — or is stopped during it keeps the first, and the next run encodes only what is missing. The
+encoders after one that fails are not tried: the run stops there, as a run with that one alone
+does. In
+the same way, asking a kept job (`keep_work: true`) for one more format encodes that one alone, and
+changing the options of one encoder leaves the other's stream as it is.
+
 ## Commands
 
 ```
@@ -170,7 +202,7 @@ omnifrog config                       the effective configuration and where it i
 omnifrog probe FILE                   the audio tracks, and which two a run would take
 omnifrog bench-vram ELEMENT.wav       device memory and time of the separation under several settings
 omnifrog remotes                      whether each machine of `remotes` can take separation passes
-omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|iamf|iamf-bed] [--seconds N]
+omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|iamf|iamf-bed[,…]] [--seconds N]
                      [--gain-db X] [--hz-opts "…"] [--iamf-opts "…"] [--pairs LIST] [--no-cancel-duplicates]
                      [--out DIR] [--work DIR] [--restart] [--json]
                                          re-voice a film
@@ -186,7 +218,8 @@ The track is written beside the film unless `--out DIR` says otherwise, as
 everything before the last dot is still the film. It carries, as tags of the track,
 `OMNIFROG_DATE`, `OMNIFROG_MODELS`, `OMNIFROG_MANIFEST` (the job's parameters and measurements,
 without a path from the machine that made it) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
-attachments, the new track (default), the original, and the dub as it was. A source whose audio
+attachments, the new track (default), the original, and the dub as it was. With several encoders
+there is an `.mka` for each, or all their tracks in the one `.mkv` ([above](#several-formats-from-one-run)). A source whose audio
 starts after its picture — a disc remux can start it two seconds in — has the new track shifted by
 the same amount, so it plays where the original does.
 
@@ -201,7 +234,7 @@ A run is a job: one directory per film under the working directory, `<film>.omni
   dialogue of one of the dub's channels), and `voices.txt`, the report the placement was decided on;
 - `3.master/` — the re-voiced master set `vf.atmos` and its metadata (the original's, with one
   static object per voice), `voice_<id>.wav` (each voice at its level, its duplicates cancelled), the stream `vf.thd`
-  (`vf.mka` for IAMF, `vf-bed.mka` with the voices on the bed), and the encoder's log with the exact command at its head;
+  (`vf-dee.thd` from Dee, `vf.mka` for IAMF, `vf-bed.mka` with the voices on the bed), and the encoder's log with the exact command at its head;
 - `manifest.json`, and `omnifrog.log`: every line the runs reported, each timed from the run's
   start, with a line for each step's time once it ends (`2/6 dialogue out of the original took
   12:53`); a resumed run is added to the same file, and starts with what the steps before it took.
@@ -361,7 +394,7 @@ python: ~/venv/bin/python        # set by `setup`
 msst_dir: ~/msst                 # set by `setup`
 tools: { harletty: /opt/harletty, harlettizer: /opt/harlettizer, dee: C:\Dee\dee.exe, wine: /usr/bin/wine }
 models: { vo: gfu3, vf: kf2b }
-encoder: hz                      # hz | dee | iamf (voices panned onto the objects) | iamf-bed (voices on the bed)
+encoder: hz                      # hz | dee | iamf (voices panned onto the objects) | iamf-bed (voices on the bed); or several, a track each: [hz, iamf]
 hz_opts: "--presentations"
 iamf_opts: ""                    # `harlettizer iamf`'s options, either mode; empty = FLAC, lossless
 pairs: { original: false, dub: false, centre_twice: false }

@@ -5,12 +5,12 @@
 //! steps, the choice of tracks and the decision of where to pick up all
 //! live here rather than in a front end.
 
-use crate::config::{Config, Encoder, IamfCodec, Pairs};
+use crate::config::{Config, Encoder, Encoders, IamfCodec, Pairs};
 use crate::job::{EncodeState, Job, Manifest, MasterState, SeparateState, Step};
 use crate::master::{MasterSet, Revoiced, Trajectories};
 use crate::models::Catalogue;
 use crate::probe::{AudioTrack, Media};
-use crate::progress::{Event, Progress};
+use crate::progress::{Event, Progress, Unit};
 use crate::runlog::RunLog;
 use crate::voices::VoiceObject;
 use crate::{Error, Result, encode, extract, master, probe, remux, separate, tracks, voices, wav};
@@ -30,7 +30,8 @@ pub struct Options {
     pub start: Option<f64>,
     /// A full `.mkv` rather than an `.mka` of the new track alone.
     pub mkv: bool,
-    pub encoder: Option<Encoder>,
+    /// What to encode with, a track for each, replacing the configuration's.
+    pub encoders: Option<Encoders>,
     /// Offset of the dub's voices against the original's dialogue.
     pub gain_db: f64,
     pub hz_opts: Option<String>,
@@ -58,8 +59,9 @@ pub struct Options {
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub dir: PathBuf,
-    /// The track.
-    pub output: PathBuf,
+    /// The tracks: an `.mka` for each encoder of the run, in their order,
+    /// or the one `.mkv` that carries them all.
+    pub outputs: Vec<PathBuf>,
     /// The first step this run did, `None` when there was nothing to do.
     pub resumed_at: Option<Step>,
 }
@@ -109,11 +111,18 @@ struct Series<'a> {
 }
 
 /// Whether `next`, whose turn has not come, looks like a job an earlier run
-/// left at its encode. Its manifest alone is read here; when its turn comes
-/// and it has more to do after all, [`run_logged`] closes the encoder first.
+/// left at its encode, with harlettizer's TrueHD among what it encodes —
+/// the one stream the shared encoder makes. Its manifest alone is read
+/// here; when its turn comes and it has more to do after all,
+/// [`run_logged`] closes the encoder first, and when its TrueHD stream
+/// turns out to be kept, its encode step closes it unused.
 fn only_encodes(config: &Config, next: &Options) -> bool {
     !next.restart
-        && next.encoder.unwrap_or(config.encoder) == Encoder::Hz
+        && next
+            .encoders
+            .as_ref()
+            .unwrap_or(&config.encoders)
+            .contains(Encoder::Hz)
         && Job::left_at(&Job::directory(config, &next.source)) >= Step::Master.number()
 }
 
@@ -190,8 +199,8 @@ fn run_logged(
     manifest.start = options.start.filter(|start| *start > 0.0);
     manifest.mkv = options.mkv;
     manifest.gain_db = options.gain_db;
-    if let Some(encoder) = options.encoder {
-        manifest.encoder = encoder;
+    if let Some(encoders) = &options.encoders {
+        manifest.encoders = encoders.clone();
     }
     if let Some(hz_opts) = &options.hz_opts {
         manifest.hz_opts = hz_opts.clone();
@@ -246,19 +255,26 @@ fn run_logged(
     if let Some(from) = from {
         // Everything from the resumption point on is to be done again.
         job.manifest.done = job.manifest.done.min(from.number() - 1);
+        // A stream encoded from a master set that is about to be made
+        // again is not one to keep.
+        if from < Step::Encode {
+            job.manifest.encodes.clear();
+        }
     }
-    // A harlettizer that cannot write IAMF into an .mka, or not in the mode
+    // A harlettizer that cannot write IAMF into an .mka, or not in a mode
     // asked for, is known now, not
     // after the hours of separation before the encode — and before the
     // manifest is touched, so a refused run leaves the job as it was.
-    if job.manifest.encoder.is_iamf() && from.is_some_and(|from| from <= Step::Encode) {
-        encode::require_iamf(config, job.manifest.encoder)?;
+    if from.is_some_and(|from| from <= Step::Encode) {
+        for encoder in job.manifest.encoders.iter().filter(|e| e.is_iamf()) {
+            encode::require_iamf(config, encoder)?;
+        }
     }
     job.save()?;
     log.open(&job.log_path());
     let outcome = Outcome {
         dir: job.dir.clone(),
-        output: job.output(),
+        outputs: job.outputs(),
         resumed_at: from,
     };
     let Some(from) = from else {
@@ -412,6 +428,9 @@ fn run_logged(
             }
             Step::Master => {
                 announce(step, progress);
+                // What an encoder was handed of the master set this step
+                // replaces is not for the next one to read.
+                encode::forget_interleaved(&job);
                 let dub_state = job
                     .manifest
                     .separate_dub
@@ -473,91 +492,107 @@ fn run_logged(
                     clipped: state.clipped,
                     duplicates: state.duplicates,
                 };
-                let encoded = match job.manifest.encoder {
-                    Encoder::Hz => {
-                        let options = job.manifest.hz_opts.clone();
-                        let encoded = encode::harlettizer_in(
-                            config,
-                            &job,
-                            &revoiced,
-                            &options,
-                            progress,
-                            series.as_mut().map(|series| &mut *series.batch),
-                        );
-                        if let Some(series) = &mut series
-                            && !series.keep
-                        {
-                            series.batch.release();
+                let encoded = encode_each(
+                    &mut job,
+                    |job, encoder, progress| match encoder {
+                        Encoder::Hz => {
+                            let options = job.manifest.encoder_options(encoder);
+                            let encoded = encode::harlettizer_in(
+                                config,
+                                job,
+                                &revoiced,
+                                &options,
+                                progress,
+                                series.as_mut().map(|series| &mut *series.batch),
+                            );
+                            // The other encoders of the run have no use
+                            // for it, and it holds the GPU while it lives.
+                            if let Some(series) = &mut series
+                                && !series.keep
+                            {
+                                series.batch.release();
+                            }
+                            encoded
                         }
-                        encoded?
-                    }
-                    encoder @ (Encoder::Iamf | Encoder::IamfBed) => {
-                        let options = job.manifest.encoder_options();
-                        encode::iamf(config, &job, &revoiced, encoder, &options, progress)?
-                    }
-                    Encoder::Dee => {
-                        let clusters = job
-                            .manifest
-                            .extract
-                            .as_ref()
-                            .map(|e| e.elements.len())
-                            .unwrap_or(16);
-                        encode::dee(config, &job, &revoiced, clusters, progress)?
-                    }
-                };
-                progress(Event::message(format!(
-                    "wrote {}: {}",
-                    encoded.stream.display(),
-                    encoded.summary
-                )));
-                job.manifest.encode = Some(EncodeState {
-                    encoder: job.manifest.encoder,
-                    stream: encoded
-                        .stream
-                        .strip_prefix(&job.dir)
-                        .unwrap_or(&encoded.stream)
-                        .to_path_buf(),
-                    summary: encoded.summary,
-                    depth: encoded.depth,
-                });
+                        Encoder::Iamf | Encoder::IamfBed => {
+                            let options = job.manifest.encoder_options(encoder);
+                            encode::iamf(config, job, &revoiced, encoder, &options, progress)
+                        }
+                        Encoder::Dee => {
+                            let clusters = job
+                                .manifest
+                                .extract
+                                .as_ref()
+                                .map(|e| e.elements.len())
+                                .unwrap_or(16);
+                            encode::dee(config, job, &revoiced, clusters, progress)
+                        }
+                    },
+                    progress,
+                );
+                // A film whose TrueHD stream was kept never asked for the
+                // encoder the film before left open for it: it goes here.
+                if let Some(series) = &mut series
+                    && !series.keep
+                {
+                    series.batch.release();
+                }
+                encoded?;
             }
             Step::Remux => {
                 announce(step, progress);
-                let stream = job
-                    .manifest
-                    .encode
-                    .as_ref()
-                    .map(|state| job.dir.join(&state.stream))
-                    .ok_or_else(|| Error::msg("the encode recorded no stream"))?;
-                let tags = job.master_dir().join("tags.xml");
-                crate::tags::write(&job.manifest, &catalogue, &tags)?;
-                let output = job.output();
-                let name = remux::track_name(job.manifest.encoder);
+                let encoders = job.manifest.encoders.clone();
+                let names = remux::track_names(&encoders);
+                let mut streams = Vec::new();
+                let mut tags = Vec::new();
+                for encoder in encoders.iter() {
+                    let state = job
+                        .manifest
+                        .encodes
+                        .iter()
+                        .find(|state| state.encoder == encoder)
+                        .ok_or_else(|| {
+                            Error::msg(format!(
+                                "the encode recorded no stream for {}",
+                                encoder.code()
+                            ))
+                        })?;
+                    streams.push(job.dir.join(&state.stream));
+                    // Each track says what it is itself: its own encoder.
+                    let path = job
+                        .master_dir()
+                        .join(format!("tags-{}.xml", encoder.code()));
+                    crate::tags::write(&job.manifest, encoder, &catalogue, &path)?;
+                    tags.push(path);
+                }
+                let tracks: Vec<remux::NewTrack> = (0..encoders.len())
+                    .map(|n| remux::NewTrack {
+                        stream: &streams[n],
+                        name: &names[n],
+                        tags: &tags[n],
+                    })
+                    .collect();
+                let outputs = job.outputs();
                 if job.manifest.mkv {
                     remux::mkv(
                         config,
                         &media.path,
                         &job.manifest.original,
                         &job.manifest.dub,
-                        &stream,
-                        name,
-                        &tags,
-                        &output,
+                        &tracks,
+                        &outputs[0],
                         progress,
                     )?;
                 } else {
-                    remux::mka(
-                        config,
-                        &stream,
-                        name,
-                        &tags,
-                        job.manifest.original_begin(),
-                        &output,
-                        progress,
-                    )?;
+                    for (n, (track, output)) in tracks.iter().zip(&outputs).enumerate() {
+                        let part = |event| progress(share(event, "remuxing", n, tracks.len()));
+                        remux::mka(config, *track, job.manifest.original_begin(), output, &part)?;
+                    }
                 }
-                progress(Event::message(format!("wrote {}", output.display())));
-                job.manifest.output = Some(output);
+                for output in &outputs {
+                    progress(Event::message(format!("wrote {}", output.display())));
+                }
+                job.manifest.outputs = outputs;
             }
         }
         let seconds = started.elapsed().as_secs_f64();
@@ -567,7 +602,7 @@ fn run_logged(
         // before the encoder would have said it. Checked after the step is
         // recorded, so a run with another encoder carries on from here.
         if step == Step::Extract
-            && job.manifest.encoder == Encoder::Hz
+            && job.manifest.encoders.contains(Encoder::Hz)
             && let Some(extracted) = &job.manifest.extract
         {
             encode::overlay_fits(extracted.elements.len())?;
@@ -577,23 +612,117 @@ fn run_logged(
         config.keep_work,
         || job.clean(),
         &job.dir,
-        &outcome.output,
+        &outcome.outputs,
         log,
         progress,
     )?;
     Ok(outcome)
 }
 
-/// The end of a run that wrote its track: the job's temporaries go, unless
-/// they are kept, and then the run's log is copied beside the track, under
-/// its name with `.log`. The job's own log goes last, once everything the
-/// run said is in the copy: until then it is the run's only record, and
-/// a cleanup that fails writes its failure there (see [`run`]).
+/// The encode step: a stream from each encoder the run names, one after
+/// the other, all from the same re-voiced master set.
+///
+/// A stream [`Manifest::carry_over`] kept — its encoder still named, handed
+/// the options it was made with — and still on disk is not made again:
+/// asking a kept job for IAMF beside its TrueHD encodes the IAMF alone.
+/// It has to be where this version writes that encoder's stream, a file no
+/// other encoder of the run writes over: a version that knew one encoder a
+/// run put Dee's stream where harlettizer's goes. Each one is recorded as
+/// soon as it is written, not when the step ends, so a run that fails at
+/// the second encoder, or is stopped during it, has the first to pick up
+/// from.
+fn encode_each(
+    job: &mut Job,
+    mut encode: impl FnMut(&Job, Encoder, Progress) -> Result<encode::Encoded>,
+    progress: Progress,
+) -> Result<()> {
+    let encoders = job.manifest.encoders.clone();
+    let dir = job.dir.clone();
+    let own: Vec<PathBuf> = encoders
+        .iter()
+        .map(|encoder| encode::stream(job, encoder))
+        .collect();
+    let kept = |state: &EncodeState| {
+        let stream = dir.join(&state.stream);
+        encoders
+            .iter()
+            .position(|encoder| encoder == state.encoder)
+            .is_some_and(|n| own[n] == stream)
+            && std::fs::metadata(&stream).is_ok_and(|m| m.len() > 0)
+    };
+    job.manifest.encodes.retain(kept);
+    for (n, encoder) in encoders.iter().enumerate() {
+        if let Some(kept) = job.manifest.encodes.iter().find(|s| s.encoder == encoder) {
+            progress(Event::message(format!(
+                "kept {}: {}, encoded by an earlier run with these options",
+                dir.join(&kept.stream).display(),
+                encoder.describe()
+            )));
+            continue;
+        }
+        if encoders.len() > 1 {
+            progress(Event::message(format!(
+                "track {}/{}: {}",
+                n + 1,
+                encoders.len(),
+                encoder.describe()
+            )));
+        }
+        let part = |event| progress(share(event, "encoding", n, encoders.len()));
+        let encoded = encode(job, encoder, &part)?;
+        progress(Event::message(format!(
+            "wrote {}: {}",
+            encoded.stream.display(),
+            encoded.summary
+        )));
+        job.manifest.encodes.push(EncodeState {
+            encoder,
+            stream: encoded
+                .stream
+                .strip_prefix(&dir)
+                .unwrap_or(&encoded.stream)
+                .to_path_buf(),
+            summary: encoded.summary,
+            depth: encoded.depth,
+            options: Some(job.manifest.encoder_options(encoder)),
+        });
+        job.save()?;
+    }
+    // In the encoders' order, whichever was made first.
+    let rank = |state: &EncodeState| encoders.iter().position(|e| e == state.encoder);
+    job.manifest.encodes.sort_by_key(rank);
+    Ok(())
+}
+
+/// `event` as part `n` of `parts` that report the same thing one after the
+/// other: the fraction called `what` is then the fraction of them all, and
+/// a step that encodes two streams fills its bar once rather than twice.
+fn share(event: Event, what: &str, n: usize, parts: usize) -> Event {
+    match event {
+        Event::Fraction {
+            what: said,
+            done,
+            total: Some(total),
+            unit: Unit::Ratio,
+        } if parts > 1 && total > 0 && said == what => {
+            Event::ratio(said, (n as f64 + done as f64 / total as f64) / parts as f64)
+        }
+        event => event,
+    }
+}
+
+/// The end of a run that wrote its tracks: the job's temporaries go, unless
+/// they are kept, and then the run's log is copied beside each track, under
+/// its name with `.log` — a run that wrote two has one log, and each track
+/// keeps a copy, wherever it is moved to. The job's own log goes last, once
+/// everything the run said is in the copies: until then it is the run's
+/// only record, and a cleanup that fails writes its failure there (see
+/// [`run`]).
 fn finish(
     keep_work: bool,
     clean: impl FnOnce() -> Result<()>,
     job_dir: &Path,
-    output: &Path,
+    outputs: &[PathBuf],
     log: &RunLog,
     progress: Progress,
 ) -> Result<()> {
@@ -608,22 +737,32 @@ fn finish(
     let Some(path) = log.path() else {
         return Ok(());
     };
-    let beside = output.with_extension("log");
-    progress(Event::message(format!(
-        "the run's log: {}",
-        beside.display()
-    )));
-    match std::fs::copy(&path, &beside) {
-        Ok(_) if !keep_work => {
-            let _ = std::fs::remove_file(&path);
-            // All the job's directory held by now.
-            let _ = std::fs::remove_dir(job_dir);
+    let beside: Vec<PathBuf> = outputs
+        .iter()
+        .map(|output| output.with_extension("log"))
+        .collect();
+    // Every line first, so that each copy holds them all.
+    for beside in &beside {
+        progress(Event::message(format!(
+            "the run's log: {}",
+            beside.display()
+        )));
+    }
+    let mut copied = !beside.is_empty();
+    for beside in &beside {
+        if let Err(e) = std::fs::copy(&path, beside) {
+            copied = false;
+            progress(Event::message(format!(
+                "the log could not be copied to {} ({e}); it stays in {}",
+                beside.display(),
+                path.display()
+            )));
         }
-        Ok(_) => {}
-        Err(e) => progress(Event::message(format!(
-            "the log could not be copied there ({e}); it stays in {}",
-            path.display()
-        ))),
+    }
+    if copied && !keep_work {
+        let _ = std::fs::remove_file(&path);
+        // All the job's directory held by now.
+        let _ = std::fs::remove_dir(job_dir);
     }
     Ok(())
 }
@@ -753,21 +892,26 @@ fn gone(job: &Job, progress: Progress) -> Option<Step> {
             );
         }
     }
-    if let Some(state) = &job.manifest.encode
-        && !std::fs::metadata(job.dir.join(&state.stream)).is_ok_and(|m| m.len() > 0)
+    // The step makes again only the streams that are gone.
+    if job
+        .manifest
+        .encodes
+        .iter()
+        .any(|state| !std::fs::metadata(job.dir.join(&state.stream)).is_ok_and(|m| m.len() > 0))
     {
-        return complain(Step::Encode, "the encoded stream is not there");
+        return complain(Step::Encode, "an encoded stream is not there");
     }
-    if let Some(output) = &job.manifest.output {
+    let written = &job.manifest.outputs;
+    if !written.is_empty() {
         // Old encoder aliases still parse, but a completed job may have
         // written its track under a different name. Reuse the stream.
-        if *output != job.output() {
+        if *written != job.outputs() {
             return complain(Step::Remux, "the output path has changed");
         }
-        if !output.is_file() {
+        if !written.iter().all(|output| output.is_file()) {
             return complain(
                 Step::Remux,
-                "the track that was written is not there any more",
+                "a track that was written is not there any more",
             );
         }
     }
@@ -934,7 +1078,7 @@ mod tests {
             false,
             || Err(Error::msg("permission denied")),
             &job,
-            &output,
+            std::slice::from_ref(&output),
             &log,
             &progress,
         )
@@ -946,7 +1090,15 @@ mod tests {
 
         // It succeeds: everything said is beside the track, the cleanup's
         // line and the log's own included, and the job's directory is gone.
-        finish(false, || Ok(()), &job, &output, &log, &progress).unwrap();
+        finish(
+            false,
+            || Ok(()),
+            &job,
+            std::slice::from_ref(&output),
+            &log,
+            &progress,
+        )
+        .unwrap();
         let copied = fs::read_to_string(&beside).unwrap();
         assert!(copied.contains("removed the job's temporaries"), "{copied}");
         assert!(copied.contains("the run's log: "), "{copied}");
@@ -972,7 +1124,7 @@ mod tests {
                 Ok(())
             },
             &job,
-            &output,
+            std::slice::from_ref(&output),
             &log,
             &progress,
         )
@@ -984,6 +1136,243 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_wrote_two_tracks_leaves_its_log_beside_each() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-two-logs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let job = dir.join("job");
+        fs::create_dir_all(&job).unwrap();
+        let outputs = [dir.join("film-hz.mka"), dir.join("film-iamf.mka")];
+        let log = RunLog::new();
+        log.open(&job.join(FILE_NAME));
+        let progress = |event: Event| log.record(&event);
+        finish(false, || Ok(()), &job, &outputs, &log, &progress).unwrap();
+        // Each copy holds everything said, the other's line included.
+        for output in &outputs {
+            let copied = fs::read_to_string(output.with_extension("log")).unwrap();
+            assert!(copied.contains("film-hz.log"), "{copied}");
+            assert!(copied.contains("film-iamf.log"), "{copied}");
+        }
+        assert!(!job.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A job in a directory of its own that names `encoders`.
+    fn job_encoding(name: &str, encoders: &str) -> Job {
+        let work = std::env::temp_dir().join(format!("omnifrog-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let mut m = manifest();
+        m.encoders = encoders.parse().unwrap();
+        // Nothing of the earlier steps on disk: only the encode is looked at.
+        m.done = 0;
+        let config = Config {
+            work_dir: Some(work),
+            ..Config::default()
+        };
+        let job = Job::new(&config, m);
+        fs::create_dir_all(job.master_dir()).unwrap();
+        job
+    }
+
+    /// An encoder that writes its stream and says how far it got.
+    fn written(job: &Job, encoder: Encoder, progress: Progress) -> Result<encode::Encoded> {
+        let stream = encode::stream(job, encoder);
+        fs::write(&stream, encoder.code()).unwrap();
+        progress(Event::ratio("encoding", 0.5));
+        Ok(encode::Encoded {
+            stream,
+            log: job.master_dir().join("log"),
+            summary: format!("by {}", encoder.code()),
+            depth: None,
+        })
+    }
+
+    #[test]
+    fn the_encode_step_makes_a_stream_for_each_encoder_of_the_run() {
+        let mut job = job_encoding("each", "hz,iamf");
+        let events = std::sync::Mutex::new(Vec::new());
+        let progress = |event: Event| events.lock().unwrap().push(event);
+        let asked = std::cell::RefCell::new(Vec::new());
+        encode_each(
+            &mut job,
+            |job, encoder, progress| {
+                asked.borrow_mut().push(encoder);
+                written(job, encoder, progress)
+            },
+            &progress,
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), [Encoder::Hz, Encoder::Iamf]);
+        let streams: Vec<_> = job
+            .manifest
+            .encodes
+            .iter()
+            .map(|state| (state.encoder, state.stream.clone()))
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                (Encoder::Hz, PathBuf::from("3.master/vf.thd")),
+                (Encoder::Iamf, PathBuf::from("3.master/vf.mka"))
+            ]
+        );
+        // One bar for the step: each encoder fills its half of it.
+        let said: Vec<Event> = events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Fraction { .. }))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                Event::ratio("encoding", 0.25),
+                Event::ratio("encoding", 0.75)
+            ]
+        );
+        fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_second_encode_keeps_the_first_for_the_next_run() {
+        let mut job = job_encoding("second-fails", "hz,iamf");
+        let failed = encode_each(
+            &mut job,
+            |job, encoder, progress| match encoder {
+                Encoder::Iamf => Err(Error::msg("harlettizer refused the overlay")),
+                encoder => written(job, encoder, progress),
+            },
+            &|_| {},
+        );
+        assert!(failed.is_err());
+        // On disk already, not only in this run's memory.
+        let (saved, _) = job.previous();
+        let saved = saved.unwrap();
+        assert_eq!(saved.encodes.len(), 1);
+        assert_eq!(saved.encodes[0].encoder, Encoder::Hz);
+
+        // The next run: only what is missing is encoded.
+        let mut next = Job::new(
+            &Config {
+                work_dir: job.dir.parent().map(Path::to_path_buf),
+                ..Config::default()
+            },
+            job.manifest.clone(),
+        );
+        next.manifest.carry_over(&saved);
+        let asked = std::cell::RefCell::new(Vec::new());
+        encode_each(
+            &mut next,
+            |job, encoder, progress| {
+                asked.borrow_mut().push(encoder);
+                written(job, encoder, progress)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), [Encoder::Iamf]);
+        assert_eq!(next.manifest.encodes.len(), 2);
+        assert_eq!(next.manifest.encodes[0].encoder, Encoder::Hz);
+        fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_kept_stream_that_is_gone_or_another_encoders_is_made_again() {
+        let mut job = job_encoding("gone-stream", "iamf,hz");
+        let state = |encoder: Encoder, stream: &str| EncodeState {
+            encoder,
+            stream: stream.into(),
+            summary: String::new(),
+            depth: None,
+            options: None,
+        };
+        // Recorded and no longer there; and one of an encoder not asked for.
+        job.manifest.encodes = vec![
+            state(Encoder::Hz, "3.master/vf.thd"),
+            state(Encoder::Dee, "3.master/vf-dee.thd"),
+        ];
+        fs::write(job.dir.join("3.master/vf-dee.thd"), b"dee").unwrap();
+        assert_eq!(gone(&job, &|_| {}), Some(Step::Encode));
+        let asked = std::cell::RefCell::new(Vec::new());
+        encode_each(
+            &mut job,
+            |job, encoder, progress| {
+                asked.borrow_mut().push(encoder);
+                written(job, encoder, progress)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        // Both, in the run's order, which is the order they are recorded in.
+        assert_eq!(*asked.borrow(), [Encoder::Iamf, Encoder::Hz]);
+        let recorded: Vec<Encoder> = job.manifest.encodes.iter().map(|s| s.encoder).collect();
+        assert_eq!(recorded, [Encoder::Iamf, Encoder::Hz]);
+        assert_eq!(gone(&job, &|_| {}), None);
+        fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_stream_another_encoder_would_write_over_is_not_kept() {
+        // A job kept by a version that put Dee's stream at `vf.thd`, where
+        // harlettizer's goes, now asked for both: kept there, it would be
+        // written over and both tracks would be harlettizer's.
+        let mut job = job_encoding("shared-stream", "hz,dee");
+        job.manifest.encodes = vec![EncodeState {
+            encoder: Encoder::Dee,
+            stream: "3.master/vf.thd".into(),
+            summary: String::new(),
+            depth: None,
+            options: None,
+        }];
+        fs::write(job.dir.join("3.master/vf.thd"), b"dee").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        encode_each(
+            &mut job,
+            |job, encoder, progress| {
+                asked.borrow_mut().push(encoder);
+                written(job, encoder, progress)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), [Encoder::Hz, Encoder::Dee]);
+        let streams: Vec<&Path> = job
+            .manifest
+            .encodes
+            .iter()
+            .map(|state| state.stream.as_path())
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                Path::new("3.master/vf.thd"),
+                Path::new("3.master/vf-dee.thd")
+            ]
+        );
+        for state in &job.manifest.encodes {
+            let stream = fs::read_to_string(job.dir.join(&state.stream)).unwrap();
+            assert_eq!(stream, state.encoder.code());
+        }
+        fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_with_one_encoder_reports_its_progress_as_it_is() {
+        let event = Event::ratio("encoding", 0.4);
+        assert_eq!(share(event.clone(), "encoding", 0, 1), event);
+        // Only the fraction the parts share: another is the step's own.
+        let other = Event::bytes("interleaving", 3, Some(8));
+        assert_eq!(share(other.clone(), "encoding", 1, 2), other);
+        assert_eq!(
+            share(Event::ratio("remuxing", 1.0), "remuxing", 1, 2),
+            Event::ratio("remuxing", 1.0)
+        );
+        assert_eq!(
+            share(Event::ratio("remuxing", 1.0), "remuxing", 0, 2),
+            Event::ratio("remuxing", 0.5)
+        );
+    }
+
+    #[test]
     fn a_track_named_for_the_old_bed_encoder_is_remuxed_once() {
         let dir = std::env::temp_dir().join(format!("omnifrog-bed-name-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -991,14 +1380,14 @@ mod tests {
         // Exercise the file check in isolation, with no extraction on disk.
         m.done = 0;
         m.out_dir = Some(dir.clone());
-        m.encoder = serde_yaml_ng::from_str("iamf-lit").unwrap();
+        m.encoders = serde_yaml_ng::from_str("iamf-lit").unwrap();
         let mut job = Job::new(&Config::default(), m);
-        let old = dir.join(job.output_name().replace("iamf-bed", "iamf-lit"));
+        let old = dir.join(job.output_names()[0].replace("iamf-bed", "iamf-lit"));
         fs::write(&old, b"old track").unwrap();
-        job.manifest.output = Some(old.clone());
+        job.manifest.outputs = vec![old.clone()];
         assert_eq!(gone(&job, &|_| {}), Some(Step::Remux));
-        fs::write(job.output(), b"new track").unwrap();
-        job.manifest.output = Some(job.output());
+        fs::write(&job.outputs()[0], b"new track").unwrap();
+        job.manifest.outputs = job.outputs();
         assert_eq!(gone(&job, &|_| {}), None);
         assert!(old.is_file());
         fs::remove_dir_all(dir).unwrap();
@@ -1129,7 +1518,7 @@ mod tests {
                 work_dir: Some(tools.dir().join("work")),
                 python: Some(tools.dir().join("no-python")),
                 inference: crate::config::Inference::msst(),
-                encoder: Encoder::Hz,
+                encoders: Encoder::Hz.into(),
                 hz_opts: "--gpu hip".into(),
                 keep_work: true,
                 tools: crate::config::Tools {
@@ -1308,6 +1697,34 @@ sleep 0.2
         );
     }
 
+    /// The second film's TrueHD stream is there already — a run that named
+    /// two encoders stopped at the other one. The encoder the first film
+    /// left open for it is closed at its encode step, not after its remux.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_kept_for_a_film_whose_stream_is_kept_is_closed_unused() {
+        let fakes = Fakes::new("series-kept");
+        let films = [fakes.film("first.mkv"), fakes.film("second.mkv")];
+        fakes.separated(&films[0]);
+        let mut second = fakes.separated(&films[1]);
+        let stream = encode::stream(&second, Encoder::Hz);
+        fs::write(&stream, b"stream").unwrap();
+        second.manifest.encodes = vec![EncodeState {
+            encoder: Encoder::Hz,
+            stream: stream.strip_prefix(&second.dir).unwrap().to_path_buf(),
+            summary: String::new(),
+            depth: None,
+            options: Some(second.manifest.encoder_options(Encoder::Hz)),
+        }];
+        second.save().unwrap();
+        let (said, result) = fakes.run(&films);
+        result.unwrap();
+        assert_eq!(
+            said,
+            ["film", "open", "encode", "remux", "film", "closed", "remux"]
+        );
+    }
+
     /// The manifest says the second film was separated, its files say it is
     /// to be extracted again: the encoder kept for it goes first.
     #[cfg(unix)]
@@ -1344,9 +1761,16 @@ sleep 0.2
         };
         assert!(!only_encodes(&fakes.config, &restart));
         let other = Options {
-            encoder: Some(Encoder::Iamf),
-            ..film
+            encoders: Some(Encoder::Iamf.into()),
+            ..film.clone()
         };
         assert!(!only_encodes(&fakes.config, &other));
+        // Among several encoders, harlettizer's TrueHD is still the
+        // shared encoder's to make.
+        let several = Options {
+            encoders: Some("hz,iamf".parse().unwrap()),
+            ..film
+        };
+        assert!(only_encodes(&fakes.config, &several));
     }
 }

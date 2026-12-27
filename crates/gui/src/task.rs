@@ -10,7 +10,7 @@
 //! picks up where its manifest says — and a crash in the core ends the
 //! run, not the window.
 
-use omnifrog_core::config::{Config, Encoder, Inference};
+use omnifrog_core::config::{Config, Encoders, Inference};
 use omnifrog_core::models::{self, Catalogue};
 use omnifrog_core::pipeline;
 use omnifrog_core::progress::Event;
@@ -53,7 +53,8 @@ pub struct Dub {
     #[serde(default)]
     pub start: Option<f64>,
     pub mkv: bool,
-    pub encoder: Option<Encoder>,
+    /// What to encode with, a track for each.
+    pub encoders: Option<Encoders>,
     pub gain_db: f64,
     pub cancel_duplicates: Option<bool>,
     pub out_dir: Option<PathBuf>,
@@ -70,9 +71,10 @@ pub enum Reply {
     Progress {
         event: Event,
     },
-    /// The work is done; `output` is the track, for a run.
+    /// The work is done; `outputs` are the tracks a run wrote, none for
+    /// anything else.
     Done {
-        output: Option<PathBuf>,
+        outputs: Vec<PathBuf>,
     },
     Failed {
         error: String,
@@ -103,7 +105,7 @@ pub fn serve() -> std::process::ExitCode {
             error: format!("the window sent a request this worker does not read: {e}"),
         },
         Ok(request) => match std::panic::catch_unwind(|| perform(&request)) {
-            Ok(Ok(output)) => Reply::Done { output },
+            Ok(Ok(outputs)) => Reply::Done { outputs },
             Ok(Err(error)) => Reply::Failed { error },
             Err(panic) => Reply::Failed {
                 error: format!(
@@ -134,7 +136,7 @@ fn send(reply: &Reply) {
     }
 }
 
-fn perform(request: &Request) -> Result<Option<PathBuf>, String> {
+fn perform(request: &Request) -> Result<Vec<PathBuf>, String> {
     // A trace is for the run's log, which the run keeps here: the window
     // has nothing to do with it.
     let progress = |event: Event| {
@@ -169,12 +171,12 @@ fn perform(request: &Request) -> Result<Option<PathBuf>, String> {
             )
             .map_err(text)?;
             fetch_models(&config, fetch, &progress)?;
-            Ok(None)
+            Ok(Vec::new())
         }
         Request::Fetch { keys } => {
             let config = Config::load().map_err(text)?;
             fetch_models(&config, keys, &progress)?;
-            Ok(None)
+            Ok(Vec::new())
         }
         Request::Dub(dub) => {
             let config = Config::load().map_err(text)?;
@@ -185,7 +187,7 @@ fn perform(request: &Request) -> Result<Option<PathBuf>, String> {
                 seconds: dub.seconds,
                 start: dub.start,
                 mkv: dub.mkv,
-                encoder: dub.encoder,
+                encoders: dub.encoders.clone(),
                 gain_db: dub.gain_db,
                 hz_opts: None,
                 iamf_opts: None,
@@ -204,7 +206,7 @@ fn perform(request: &Request) -> Result<Option<PathBuf>, String> {
                 dub: None,
                 ..options.clone()
             }));
-            let mut last = None;
+            let mut last = Vec::new();
             pipeline::run_series(
                 &config,
                 &jobs,
@@ -219,12 +221,11 @@ fn perform(request: &Request) -> Result<Option<PathBuf>, String> {
                 },
                 |outcome| {
                     if jobs.len() > 1 {
-                        progress(Event::message(format!(
-                            "Wrote {}",
-                            outcome.output.display()
-                        )));
+                        for output in &outcome.outputs {
+                            progress(Event::message(format!("Wrote {}", output.display())));
+                        }
                     }
-                    last = Some(outcome.output.clone());
+                    last = outcome.outputs.clone();
                 },
             )
             .map_err(text)?;

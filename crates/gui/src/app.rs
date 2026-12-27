@@ -447,7 +447,7 @@ impl App {
             seconds: self.form.trial.then_some(self.form.seconds),
             start: (self.form.trial && self.form.start > 0.0).then_some(self.form.start),
             mkv: self.form.mkv && !self.form.trial,
-            encoder: Some(self.config.encoder),
+            encoders: Some(self.config.encoders.clone()),
             gain_db: self.form.gain_db,
             cancel_duplicates: Some(self.form.cancel_duplicates),
             out_dir: self.form.out_dir.clone(),

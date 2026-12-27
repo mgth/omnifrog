@@ -102,10 +102,11 @@ pub fn run(config: &Config) -> Vec<Check> {
 
     for tool in tools::Tool::here() {
         let needed = match tool {
-            tools::Tool::Harlettizer => config.encoder == Encoder::Hz || config.encoder.is_iamf(),
-            tools::Tool::Dee => config.encoder == Encoder::Dee,
+            // Every encoder but Dee is harlettizer.
+            tools::Tool::Harlettizer => config.encoders.iter().any(|e| e != Encoder::Dee),
+            tools::Tool::Dee => config.encoders.contains(Encoder::Dee),
             tools::Tool::Wine => {
-                config.encoder == Encoder::Dee
+                config.encoders.contains(Encoder::Dee)
                     && tools::find(config, tools::Tool::Dee).is_some_and(|d| tools::needs_wine(&d))
             }
             _ => true,
@@ -216,7 +217,7 @@ fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
     let not_needed = if needed {
         ""
     } else {
-        " — not needed by the configured encoder"
+        " — not needed by what the configuration encodes with"
     };
     let Some(found) = tools::find(config, tool) else {
         return check(
@@ -258,19 +259,19 @@ fn tool_check(config: &Config, tool: tools::Tool, needed: bool) -> Check {
 }
 
 /// Whether the harlettizer found writes IAMF into an `.mka`, and in which
-/// of the two modes: missing when the configured encoder needs what it
+/// of the two modes: missing when a configured encoder needs what it
 /// lacks, a note otherwise.
 fn iamf(config: &Config, harlettizer: &Path) -> Check {
     let help = match encode::iamf_help(harlettizer) {
         Ok(help) => help,
-        Err(e) if config.encoder.is_iamf() => {
+        Err(e) if config.encoders.any_iamf() => {
             return check("iamf", Status::Missing, e.to_string());
         }
         Err(e) => {
             return check(
                 "iamf",
                 Status::Warning,
-                format!("{e} — not needed by the configured encoder"),
+                format!("{e} — not needed by what the configuration encodes with"),
             );
         }
     };
@@ -310,13 +311,13 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
             having.join(", ")
         ),
     };
-    if lacks.contains(&config.encoder) {
+    if lacks.iter().any(|lacked| config.encoders.contains(*lacked)) {
         check("iamf", Status::Missing, detail)
     } else {
         check(
             "iamf",
             Status::Warning,
-            format!("{detail} — not needed by the configured encoder"),
+            format!("{detail} — not needed by what the configuration encodes with"),
         )
     }
 }
