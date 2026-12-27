@@ -72,8 +72,8 @@ enum Command {
         /// Write a full .mkv (video + the new track + the source's tracks, subtitles and chapters) instead of an .mka
         #[arg(long)]
         mkv: bool,
-        /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-bed with the voices on the bed. Several, apart by commas, write a track each from one run: --encoder hz,iamf
-        #[arg(long, value_name = "hz|dee|iamf|iamf-bed[,…]", value_parser = parse_encoders)]
+        /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; joc writes E-AC-3 with joint object coding, the lossy Atmos; dtsx writes DTS-HD Master Audio with DTS:X, a fixed 7.1.4; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-bed with the voices on the bed. Several, apart by commas, write a track each from one run: --encoder hz,joc,iamf
+        #[arg(long, value_name = "hz|dee|joc|dtsx|iamf|iamf-bed[,…]", value_parser = parse_encoders)]
         encoder: Option<Encoders>,
         /// Read only this many seconds of the film, for a trial run
         #[arg(long)]
@@ -87,6 +87,12 @@ enum Command {
         /// Options passed on to `harlettizer encode`, replacing the configuration's: --hz-opts "--presentations --overlay-cost 0"
         #[arg(long, allow_hyphen_values = true)]
         hz_opts: Option<String>,
+        /// Options passed on to `harlettizer ac3 --eac3 --joc` with --encoder joc, replacing the configuration's: --joc-opts "--bitrate 640"
+        #[arg(long, allow_hyphen_values = true)]
+        joc_opts: Option<String>,
+        /// Options passed on to `harlettizer dts` with --encoder dtsx, replacing the configuration's; empty = the DTS:X standard profile, 7.1.4
+        #[arg(long, allow_hyphen_values = true)]
+        dts_opts: Option<String>,
         /// Options passed on to `harlettizer iamf` with --encoder iamf or iamf-bed, replacing the configuration's: --iamf-opts "--codec opus --bitrate 48"; empty = harlettizer's defaults (FLAC, lossless)
         #[arg(long, allow_hyphen_values = true)]
         iamf_opts: Option<String>,
@@ -505,6 +511,8 @@ fn main() -> Result<()> {
             start,
             gain_db,
             hz_opts,
+            joc_opts,
+            dts_opts,
             iamf_opts,
             iamf_codec,
             iamf_bitrate,
@@ -528,6 +536,8 @@ fn main() -> Result<()> {
                 encoders: encoder,
                 gain_db,
                 hz_opts,
+                joc_opts,
+                dts_opts,
                 iamf_opts,
                 iamf_codec: iamf_codec.map(Into::into),
                 iamf_bitrate,
@@ -852,10 +862,12 @@ fn cmd_config() -> Result<()> {
         "models:      vo {}  vf {}",
         config.models.vo, config.models.vf
     );
-    for encoder in config.encoders.iter() {
-        println!("encoder:     {} ({})", encoder.code(), encoder.describe());
+    for line in encoder_lines(&config) {
+        println!("{line}");
     }
     println!("hz_opts:     {}", config.hz_opts);
+    println!("joc_opts:    {}", config.joc_opts);
+    println!("dts_opts:    {}", config.dts_opts);
     println!("iamf_opts:   {}", config.iamf_opts);
     println!(
         "iamf_codec:  {}",
@@ -879,6 +891,22 @@ fn cmd_config() -> Result<()> {
     println!("inference:   {}", config.inference.describe());
     println!("keep_work:   {}", config.keep_work);
     Ok(())
+}
+
+/// The encoders of the configuration, a line each: what each one writes
+/// with the options configured.
+fn encoder_lines(config: &Config) -> Vec<String> {
+    config
+        .encoders
+        .iter()
+        .map(|encoder| {
+            format!(
+                "encoder:     {} ({})",
+                encoder.code(),
+                omnifrog_core::encode::described(encoder, &config.dts_opts)
+            )
+        })
+        .collect()
 }
 
 /// `--pairs original,dub`: which separations hand the models two elements.
@@ -918,6 +946,54 @@ mod tests {
             let encoders = parse_encoders(name).unwrap();
             assert_eq!(encoders.codes(), "iamf-bed");
         }
+    }
+
+    #[test]
+    fn joc_and_dtsx_are_asked_for_with_their_own_options() {
+        let cli = Cli::try_parse_from([
+            "omnifrog",
+            "dub",
+            "film.mkv",
+            "--encoder",
+            "hz,joc,dts-x",
+            "--joc-opts",
+            "--bitrate 640",
+            "--dts-opts",
+            "--adpcm",
+        ])
+        .unwrap();
+        let Command::Dub {
+            encoder,
+            joc_opts,
+            dts_opts,
+            ..
+        } = cli.command
+        else {
+            panic!("not read as a dub");
+        };
+        assert_eq!(encoder.unwrap().codes(), "hz+joc+dtsx");
+        assert_eq!(joc_opts.as_deref(), Some("--bitrate 640"));
+        assert_eq!(dts_opts.as_deref(), Some("--adpcm"));
+    }
+
+    #[test]
+    fn the_configuration_says_what_its_dts_options_make() {
+        let mut config = Config {
+            encoders: parse_encoders("hz,dtsx").unwrap(),
+            ..Config::default()
+        };
+        assert_eq!(
+            encoder_lines(&config),
+            [
+                "encoder:     hz (TrueHD Atmos by harlettizer)",
+                "encoder:     dtsx (DTS-HD Master Audio with DTS:X 7.1.4 by harlettizer)"
+            ]
+        );
+        config.dts_opts = "--layout=5.1".into();
+        assert_eq!(
+            encoder_lines(&config)[1],
+            "encoder:     dtsx (DTS-HD Master Audio 5.1 by harlettizer)"
+        );
     }
 
     #[test]

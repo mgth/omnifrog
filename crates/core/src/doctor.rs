@@ -137,6 +137,9 @@ pub fn run(config: &Config) -> Vec<Check> {
             && let Some(harlettizer) = tools::find(config, tool)
         {
             checks.push(iamf(config, &harlettizer));
+            for encoder in [Encoder::Joc, Encoder::Dtsx] {
+                checks.push(rendering(config, &harlettizer, encoder));
+            }
         }
     }
 
@@ -342,6 +345,41 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
     }
 }
 
+/// Whether the harlettizer found writes what `encoder` asks for — E-AC-3
+/// with joint object coding, or DTS:X: missing when the configuration names
+/// that encoder and this harlettizer is from before it, a note otherwise.
+fn rendering(config: &Config, harlettizer: &Path, encoder: Encoder) -> Check {
+    let name = encoder.code();
+    let check = |name, status, detail: String| Check {
+        encoding: true,
+        ..check(name, status, detail)
+    };
+    match encode::render_help(harlettizer, encoder) {
+        Ok(_) => check(
+            name,
+            Status::Ok,
+            format!(
+                "harlettizer writes {} (encoder: {name})",
+                written_as(encoder)
+            ),
+        ),
+        Err(e) if config.encoders.contains(encoder) => check(name, Status::Missing, e.to_string()),
+        Err(e) => check(
+            name,
+            Status::Warning,
+            format!("{e} — not needed by what the configuration encodes with"),
+        ),
+    }
+}
+
+/// What a rendering encoder writes, as [`rendering`] says it.
+fn written_as(encoder: Encoder) -> &'static str {
+    match encoder {
+        Encoder::Joc => "E-AC-3 with joint object coding",
+        _ => "DTS-HD Master Audio with the DTS:X extension, 7.1.4",
+    }
+}
+
 /// torch's version and device, with MSST importable, from the venv itself.
 /// Under a ROCm override the card cannot run (`without_override`), torch
 /// is asked without any (`HSA_OVERRIDE_GFX_VERSION` and each node's
@@ -496,6 +534,25 @@ mod tests {
         assert!(check.detail.contains("no loader"), "{}", check.detail);
         assert!(check.encoding);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_rendering_command_is_an_encoders_check_too() {
+        let config = Config {
+            encoders: "joc,dtsx".parse().unwrap(),
+            ..Default::default()
+        };
+        // This test binary is a harlettizer with neither command.
+        let harlettizer = std::env::current_exe().unwrap();
+        let checks: Vec<Check> = [Encoder::Joc, Encoder::Dtsx]
+            .into_iter()
+            .map(|encoder| rendering(&config, &harlettizer, encoder))
+            .collect();
+        for check in &checks {
+            assert_eq!(check.status, Status::Missing, "{}", check.name);
+            assert!(check.encoding, "{}", check.name);
+        }
+        assert!(can_start(&checks));
     }
 
     #[test]

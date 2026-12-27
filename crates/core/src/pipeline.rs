@@ -35,6 +35,11 @@ pub struct Options {
     /// Offset of the dub's voices against the original's dialogue.
     pub gain_db: f64,
     pub hz_opts: Option<String>,
+    /// Options of `harlettizer ac3 --eac3 --joc`, replacing the
+    /// configuration's.
+    pub joc_opts: Option<String>,
+    /// Options of `harlettizer dts`, replacing the configuration's.
+    pub dts_opts: Option<String>,
     /// Options of `harlettizer iamf`, replacing the configuration's.
     pub iamf_opts: Option<String>,
     /// The IAMF codec, replacing the configuration's.
@@ -205,6 +210,12 @@ fn run_logged(
     if let Some(hz_opts) = &options.hz_opts {
         manifest.hz_opts = hz_opts.clone();
     }
+    if let Some(joc_opts) = &options.joc_opts {
+        manifest.joc_opts = joc_opts.clone();
+    }
+    if let Some(dts_opts) = &options.dts_opts {
+        manifest.dts_opts = dts_opts.clone();
+    }
     if let Some(iamf_opts) = &options.iamf_opts {
         manifest.iamf_opts = iamf_opts.clone();
     }
@@ -261,8 +272,8 @@ fn run_logged(
             job.manifest.encodes.clear();
         }
     }
-    // An encoder that is missing, cannot run or has not the IAMF mode asked
-    // for is known now, not after the hours of separation before the encode
+    // An encoder that is missing, cannot run or has not the IAMF mode or the
+    // command asked for is known now, not after the hours of separation before the encode
     // — and before the manifest is touched, so a refused run leaves the job
     // as it was. Only the streams this run makes are asked about: one that
     // is kept needs nothing of its encoder. The window counts on this to
@@ -529,6 +540,10 @@ fn run_logged(
                             let options = job.manifest.encoder_options(encoder);
                             encode::iamf(config, job, &revoiced, encoder, &options, progress)
                         }
+                        Encoder::Joc | Encoder::Dtsx => {
+                            let options = job.manifest.encoder_options(encoder);
+                            encode::rendered(config, job, &revoiced, encoder, &options, progress)
+                        }
                         Encoder::Dee => {
                             let clusters = job
                                 .manifest
@@ -552,7 +567,7 @@ fn run_logged(
             Step::Remux => {
                 announce(step, progress);
                 let encoders = job.manifest.encoders.clone();
-                let names = remux::track_names(&encoders);
+                let names = remux::track_names(&encoders, &job.manifest.dts_opts);
                 let mut streams = Vec::new();
                 let mut tags = Vec::new();
                 for encoder in encoders.iter() {
@@ -725,7 +740,7 @@ fn encode_each(
             progress(Event::message(format!(
                 "kept {}: {}, encoded by an earlier run with these options",
                 dir.join(&kept.stream).display(),
-                encoder.describe()
+                encode::described(encoder, &job.manifest.dts_opts)
             )));
             continue;
         }
@@ -734,7 +749,7 @@ fn encode_each(
                 "track {}/{}: {}",
                 n + 1,
                 encoders.len(),
-                encoder.describe()
+                encode::described(encoder, &job.manifest.dts_opts)
             )));
         }
         let made = to_encode.iter().take_while(|e| **e != encoder).count();
@@ -1300,6 +1315,34 @@ mod tests {
             ]
         );
         fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_dts_track_is_announced_as_what_its_options_make_it() {
+        for (options, expected) in [
+            ("", "DTS-HD Master Audio with DTS:X 7.1.4 by harlettizer"),
+            ("--layout 7.1", "DTS-HD Master Audio 7.1 by harlettizer"),
+        ] {
+            let mut job = job_encoding("announced", "hz,dtsx");
+            job.manifest.dts_opts = options.into();
+            // The run that makes it, then one that finds it made.
+            for announced in ["track 2/2: ", "kept "] {
+                let said = std::sync::Mutex::new(Vec::new());
+                encode_each(&mut job, written, &|event| {
+                    if let Event::Message { text } = event {
+                        said.lock().unwrap().push(text);
+                    }
+                })
+                .unwrap();
+                let said = said.into_inner().unwrap();
+                let line = said
+                    .iter()
+                    .find(|line| line.starts_with(announced) && line.contains("DTS"))
+                    .unwrap_or_else(|| panic!("no {announced}line: {said:?}"));
+                assert!(line.contains(expected), "{line}");
+            }
+            fs::remove_dir_all(&job.dir).unwrap();
+        }
     }
 
     #[test]
@@ -2268,6 +2311,41 @@ exit 127"#,
             "the first film's track alone"
         );
         assert!(!Job::directory(&fakes.config, &films[1].source).exists());
+    }
+
+    /// Nor has it to render anything for a stream that is there: its `ac3`
+    /// is asked for joint object coding only when that stream is to be
+    /// encoded, and the run refused for it leaves the job as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_rendering_command_is_asked_of_harlettizer_only_when_it_is_to_encode() {
+        let fakes = Fakes::new("joc-kept");
+        let naming = |encoders: &str| Options {
+            encoders: Some(encoders.parse().unwrap()),
+            ..fakes.film("film.mkv")
+        };
+        // Beside it, a film of its own that shares the encoder.
+        let last = fakes.film("last.mkv");
+        fakes.separated(&last);
+        let mut job = fakes.separated(&naming("joc,hz"));
+        job.manifest.encoders = Encoder::Joc.into();
+        record(&mut job, Encoder::Joc);
+        let (said, result) = fakes.run(&[naming("joc,hz"), last]);
+        result.unwrap();
+        assert_eq!(
+            said,
+            [
+                "film", "open", "encode", "remux", "remux", "film", "encode", "closed", "remux"
+            ]
+        );
+
+        fs::remove_file(encode::stream(&job, Encoder::Joc)).unwrap();
+        let before = fs::read_to_string(job.manifest_path()).unwrap();
+        let (_, result) = fakes.run(&[naming("joc,hz")]);
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("no `ac3` command"), "{why}");
+        assert_says_what_to_set(&why, "harlettizer", "joc");
+        assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
     }
 
     /// The interleaved audio of the master set before cannot be deleted: the

@@ -39,6 +39,18 @@
 //! Every other option is harlettizer's own, passed through as `iamf_opts`
 //! says.
 //!
+//! **E-AC-3 with joint object coding** (`encoder: joc`) and **DTS:X**
+//! (`encoder: dtsx`) are harlettizer's too, and neither is an overlay: each
+//! reads the re-voiced master set — the original's elements and the voices,
+//! objects among the others — and makes of the whole scene what its format
+//! carries. `harlettizer ac3 --eac3 --joc` renders a 5.1 core and codes the
+//! elements beside it as objects, fifteen at most, a master with more
+//! folded into them; it writes a raw stream. `harlettizer dts` renders the
+//! scene to the fixed 7.1.4 of the DTS:X standard profile and codes it
+//! losslessly beside a 5.1 core, into an `.mka` of one track that says how
+//! much of its last frame is padding. Their options are `joc_opts` and
+//! `dts_opts`.
+//!
 //! Dee reads the master set's interleaved CAF, which is built from the mono
 //! waveforms just before and removed once the stream is written: it is
 //! twenty-odd gigabytes a film, and the waveforms it is made of are still
@@ -105,6 +117,8 @@ pub fn stream(job: &Job, encoder: Encoder) -> PathBuf {
     let name = match encoder {
         Encoder::Hz => format!("{REVOICED}.thd"),
         Encoder::Dee => format!("{REVOICED}-dee.thd"),
+        Encoder::Joc => format!("{REVOICED}.ec3"),
+        Encoder::Dtsx => format!("{REVOICED}-dts.mka"),
         Encoder::Iamf => format!("{REVOICED}.mka"),
         Encoder::IamfBed => format!("{REVOICED}-bed.mka"),
     };
@@ -125,8 +139,194 @@ pub(crate) fn voices_flag(encoder: Encoder) -> Option<&'static str> {
     match encoder {
         Encoder::Iamf => Some("--overlay"),
         Encoder::IamfBed => Some("--voices-to-bed"),
-        Encoder::Hz | Encoder::Dee => None,
+        Encoder::Hz | Encoder::Dee | Encoder::Joc | Encoder::Dtsx => None,
     }
+}
+
+/// The command of harlettizer's that writes what `encoder` asks for by
+/// rendering the whole scene, the flags that make it that format, and what
+/// its `--help` has to offer for it; `None` for an encoder that is not one
+/// of the two.
+fn render(encoder: Encoder) -> Option<(&'static str, &'static [&'static str], &'static str)> {
+    match encoder {
+        Encoder::Joc => Some(("ac3", &["--eac3", "--joc"], "--joc")),
+        // The layout is left to harlettizer: 7.1.4, the DTS:X profile.
+        Encoder::Dtsx => Some(("dts", &[], "--layout")),
+        _ => None,
+    }
+}
+
+/// Whether `harlettizer dts` handed these options writes the DTS:X profile:
+/// it does unless they ask for another `--layout` — `7.1` or `5.1`, which
+/// are DTS-HD Master Audio and nothing more. Options that cannot be split
+/// name no layout; the encode refuses them itself.
+pub fn dts_is_x(options: &str) -> bool {
+    dts_layout(options).is_none()
+}
+
+/// The layout `harlettizer dts` handed these options renders to in place of
+/// the DTS:X profile's 7.1.4; `None` when it writes that profile.
+fn dts_layout(options: &str) -> Option<String> {
+    let options = split(options).unwrap_or_default();
+    let mut layout = None;
+    let mut words = options.iter();
+    while let Some(word) = words.next() {
+        if word == "--layout" {
+            layout = words.next().map(String::as_str);
+        } else if let Some(value) = word.strip_prefix("--layout=") {
+            layout = Some(value);
+        }
+    }
+    layout
+        .filter(|layout| *layout != "7.1.4")
+        .map(str::to_string)
+}
+
+/// What `encoder` writes in a run with these `dts_opts`, as a person names
+/// it: [`Encoder::describe`], unless the options ask `dtsx` for a layout
+/// without the extension.
+pub fn described(encoder: Encoder, dts_opts: &str) -> String {
+    match dts_layout(dts_opts) {
+        Some(layout) if encoder == Encoder::Dtsx => {
+            format!("DTS-HD Master Audio {layout} by harlettizer")
+        }
+        _ => encoder.describe().to_string(),
+    }
+}
+
+/// What `harlettizer ac3 --help` or `dts --help` says, or why this
+/// harlettizer cannot encode what `encoder` asks: it has no such command,
+/// or one from before the format — an `ac3` without joint object coding.
+pub(crate) fn render_help(program: &Path, encoder: Encoder) -> Result<String> {
+    let Some((command, _, offered)) = render(encoder) else {
+        return Ok(String::new());
+    };
+    let out = crate::run::command(program)
+        .args([command, "--help"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::io(program, e))?;
+    let help = String::from_utf8_lossy(&out.stdout);
+    let help = out.status.success().then_some(&*help);
+    renders(program, command, offered, help, encoder)?;
+    Ok(help.unwrap_or_default().to_string())
+}
+
+/// Whether the `--help` of harlettizer's `command` — `None` when it has no
+/// such command — offers what `encoder` asks of it, and if not the reason.
+fn renders(
+    program: &Path,
+    command: &str,
+    offered: &str,
+    help: Option<&str>,
+    encoder: Encoder,
+) -> Result<()> {
+    let Some(help) = help.filter(|help| help.contains("--out")) else {
+        return Err(Error::msg(format!(
+            "{} has no `{command}` command; encoder: {} needs a newer harlettizer",
+            program.display(),
+            encoder.code()
+        )));
+    };
+    if !offers(help, offered) {
+        return Err(Error::msg(format!(
+            "{}: its `{command}` has no {offered}; encoder: {} needs a newer harlettizer",
+            program.display(),
+            encoder.code()
+        )));
+    }
+    Ok(())
+}
+
+/// The harlettizer a run encodes E-AC-3 with joint object coding or DTS:X
+/// with, refused with the reason when it cannot: asked before a run starts,
+/// as [`require_iamf`] is.
+pub fn require_render(config: &Config, encoder: Encoder) -> Result<PathBuf> {
+    let program = tools::require(config, Tool::Harlettizer)?;
+    render_help(&program, encoder)?;
+    Ok(program)
+}
+
+/// Encode with harlettizer by rendering the whole scene: E-AC-3 with joint
+/// object coding (`encoder: joc`), a raw stream, or DTS-HD Master Audio
+/// with the DTS:X extension (`encoder: dtsx`), an `.mka` of one track.
+pub fn rendered(
+    config: &Config,
+    job: &Job,
+    revoiced: &Revoiced,
+    encoder: Encoder,
+    options: &str,
+    progress: Progress,
+) -> Result<Encoded> {
+    let program = tools::require(config, Tool::Harlettizer)?;
+    let help = render_help(&program, encoder)?;
+    let split_options = split(options)?;
+    let out = stream(job, encoder);
+    let log = job
+        .master_dir()
+        .join(format!("harlettizer_{}_{REVOICED}.log", encoder.code()));
+    let audio = if help.contains("--mono-prefix") {
+        progress(Event::message(
+            "harlettizer reads the waveforms where they are (--mono-prefix): no CAF is written",
+        ));
+        Audio::Mono(link_waveforms(job, revoiced)?)
+    } else {
+        Audio::Interleaved(interleave(job, revoiced, progress)?)
+    };
+    let _ = fs::remove_file(&out);
+    let command = render_command(
+        &program,
+        &revoiced.header,
+        encoder,
+        &out,
+        &audio,
+        &split_options,
+    );
+    let what = match encoder {
+        Encoder::Joc => "harlettizer ac3, E-AC-3 with joint object coding",
+        _ if dts_is_x(options) => "harlettizer dts, DTS-HD Master Audio with DTS:X",
+        _ => "harlettizer dts, DTS-HD Master Audio",
+    };
+    progress(Event::message(if options.trim().is_empty() {
+        what.to_string()
+    } else {
+        format!("{what}, {}", options.trim())
+    }));
+    let (said, result) = run_harlettizer(command, &log, progress, None)?;
+    if let Err(e) = result {
+        return Err(said.failure(e, &log));
+    }
+    wrote(&out)?;
+    audio.discard(config);
+    Ok(Encoded {
+        stream: out,
+        log,
+        summary: render_summary(&said.lines),
+        depth: None,
+    })
+}
+
+/// `harlettizer ac3 <master> --eac3 --joc --out <ec3> --progress
+/// [--mono-prefix <p>] <options>`, or `harlettizer dts <master> --out <mka>
+/// --progress [--mono-prefix <p>] <options>`: the user's options last, as
+/// they are for `encode`.
+fn render_command(
+    program: &Path,
+    header: &Path,
+    encoder: Encoder,
+    out: &Path,
+    audio: &Audio,
+    options: &[String],
+) -> Command {
+    let (name, flags, _) = render(encoder).unwrap_or(("encode", &[], ""));
+    let mut command = crate::run::command(program);
+    command.arg(name).arg(header).args(flags);
+    command.arg("--out").arg(out).arg("--progress");
+    if let Audio::Mono(prefix) = audio {
+        command.arg("--mono-prefix").arg(prefix);
+    }
+    command.args(options);
+    command
 }
 
 /// Encode with harlettizer, as an overlay of the voices onto the original.
@@ -489,6 +689,9 @@ pub fn require(config: &Config, encoder: Encoder) -> Result<()> {
             overlays(&program).map_err(|why| needed(encoder, tool, why))
         }
         Encoder::Iamf | Encoder::IamfBed => require_iamf(config, encoder)
+            .map(|_| ())
+            .map_err(|why| needed(encoder, Tool::Harlettizer, why)),
+        Encoder::Joc | Encoder::Dtsx => require_render(config, encoder)
             .map(|_| ())
             .map_err(|why| needed(encoder, Tool::Harlettizer, why)),
         Encoder::Dee => {
@@ -997,6 +1200,30 @@ fn iamf_summary(said: &[String]) -> String {
     parts.join("; ")
 }
 
+/// What a rendered encode says of itself, in one line: how it was coded —
+/// the rate, or the layers — and for joint object coding how many objects
+/// carry the scene and what was folded into them; then the loudness, and
+/// any warning. The rest is in the log.
+fn render_summary(said: &[String]) -> String {
+    let mut parts = Vec::new();
+    // `<n> syncframes, <samples> samples, <coding>` or
+    // `<n> frames, <samples> samples: <coding>`.
+    parts.extend(
+        field(said, "encoded").map(|encoded| match encoded.split_once(" samples") {
+            Some((_, coding)) => coding.trim_start_matches([',', ':', ' ']).to_string(),
+            None => encoded,
+        }),
+    );
+    parts.extend(field(said, "objects").map(|line| head(&line, ";")));
+    parts.extend(field(said, "loudness"));
+    parts.extend(
+        said.iter()
+            .filter_map(|line| line.strip_prefix("warning: "))
+            .map(str::to_string),
+    );
+    parts.join("; ")
+}
+
 /// `line` up to the first `separator`, or all of it.
 fn head(line: &str, separator: &str) -> String {
     line.split(separator)
@@ -1081,6 +1308,23 @@ pub fn split(text: &str) -> Result<Vec<String>> {
         out.push(current);
     }
     Ok(out)
+}
+
+/// Words as an option string [`split`] reads back as the same words. It
+/// knows no escape, so a word that holds both quotes is written in pieces,
+/// each between the quotes it does not hold.
+pub(crate) fn join(words: &[String]) -> String {
+    let quote = |word: &String| {
+        if !word.is_empty() && !word.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        {
+            return word.clone();
+        }
+        word.split('"')
+            .map(|piece| format!("\"{piece}\""))
+            .collect::<Vec<_>>()
+            .join("'\"'")
+    };
+    words.iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
 fn file_name(path: &Path) -> String {
@@ -1376,6 +1620,43 @@ mod tests {
     }
 
     #[test]
+    fn joint_object_coding_and_dtsx_render_the_master_with_their_own_commands() {
+        let line = |encoder, audio: &Audio, options: &str| {
+            describe(&render_command(
+                Path::new("harlettizer"),
+                Path::new("/job/3.master/vf.atmos"),
+                encoder,
+                // Written whole: a path joined here would take the
+                // separator of the system the test runs on.
+                Path::new(match encoder {
+                    Encoder::Joc => "/job/3.master/vf.ec3",
+                    _ => "/job/3.master/vf-dts.mka",
+                }),
+                audio,
+                &split(options).unwrap(),
+            ))
+        };
+        let mono = Audio::Mono("/job/3.master/wave".into());
+        let caf = Audio::Interleaved("/job/3.master/vf.atmos.audio".into());
+        assert_eq!(
+            line(Encoder::Joc, &mono, "--bitrate 768"),
+            "harlettizer ac3 /job/3.master/vf.atmos --eac3 --joc --out /job/3.master/vf.ec3 \
+             --progress --mono-prefix /job/3.master/wave --bitrate 768"
+        );
+        // No option of ours says the layout: harlettizer's is the DTS:X
+        // profile, and the user's own takes its place without a clash.
+        assert_eq!(
+            line(Encoder::Dtsx, &caf, ""),
+            "harlettizer dts /job/3.master/vf.atmos --out /job/3.master/vf-dts.mka --progress"
+        );
+        assert_eq!(
+            line(Encoder::Dtsx, &mono, "--layout 7.1 --bits 16"),
+            "harlettizer dts /job/3.master/vf.atmos --out /job/3.master/vf-dts.mka --progress \
+             --mono-prefix /job/3.master/wave --layout 7.1 --bits 16"
+        );
+    }
+
+    #[test]
     fn a_master_set_made_again_takes_the_interleaved_audio_with_it() {
         let dir = std::env::temp_dir().join(format!("omnifrog-forget-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1421,6 +1702,116 @@ mod tests {
     }
 
     #[test]
+    fn a_dts_layout_of_the_users_is_dts_hd_alone() {
+        for x in ["", "--adpcm", "--layout 7.1.4", "--layout=7.1.4 --adpcm"] {
+            assert!(dts_is_x(x), "{x}");
+        }
+        for plain in [
+            "--layout 7.1",
+            "--layout=5.1 --bits 16",
+            "--adpcm --layout 5.1",
+        ] {
+            assert!(!dts_is_x(plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn a_harlettizer_from_before_a_format_is_refused_for_it() {
+        let program = Path::new("/opt/harlettizer");
+        let asked = |encoder: Encoder, help: Option<&str>| {
+            let (command, _, offered) = render(encoder).unwrap();
+            renders(program, command, offered, help, encoder).map_err(|e| e.to_string())
+        };
+        // An `ac3` that codes the core alone, and no `dts` at all.
+        let ac3 = "  --out <OUT>\n  --layout <LAYOUT>\n  --bitrate <KBPS>\n  --eac3\n";
+        let why = asked(Encoder::Joc, Some(ac3)).unwrap_err();
+        assert!(why.contains("`ac3` has no --joc"), "{why}");
+        assert!(why.contains("encoder: joc"), "{why}");
+        let why = asked(Encoder::Dtsx, None).unwrap_err();
+        assert!(why.contains("no `dts` command"), "{why}");
+        assert!(why.contains("encoder: dtsx"), "{why}");
+        // With them, both go.
+        let joc = format!("{ac3}  --joc\n          With `--eac3` and 5.1\n");
+        assert_eq!(asked(Encoder::Joc, Some(&joc)), Ok(()));
+        let dts =
+            "  --out <OUT>\n  --layout <LAYOUT>\n          `7.1.4`, the DTS:X standard profile\n";
+        assert_eq!(asked(Encoder::Dtsx, Some(dts)), Ok(()));
+        // The others are not rendered, and ask nothing here.
+        assert!(render(Encoder::Hz).is_none() && render(Encoder::Iamf).is_none());
+    }
+
+    #[test]
+    fn a_rendered_encode_is_summed_up_in_a_line() {
+        let said = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        let joc = said(&[
+            "note: the set's frame rate is not carried: ADM times are absolute",
+            "  programme    16 objects, 1 bed channel routed to their speakers, rendered to 7.1",
+            "  encoded      926 syncframes, 1420400 samples, E-AC-3 at 768 kb/s",
+            "  objects      15 carried by joint object coding, the master's 16 elements folded \
+             into them, fitted to the core a decoder plays; every Evolution frame 364 bytes",
+            "  loudness     -28.5 LKFS on 5.1, the stream stating a dialnorm of -31",
+            "  wrote        /job/3.master/vf.ec3, 2844672 bytes",
+        ]);
+        assert_eq!(
+            render_summary(&joc),
+            "E-AC-3 at 768 kb/s; 15 carried by joint object coding, the master's 16 elements \
+             folded into them, fitted to the core a decoder plays; -28.5 LKFS on 5.1, the stream \
+             stating a dialnorm of -31"
+        );
+        let dts = said(&[
+            "  encoded      2775 frames, 1420400 samples: DTS-HD MA + DTS:X, the 7.1.4 heights \
+             folded into a lossless 24-bit 7.1 at −3 dB, a 2012-byte 5.1 core; lossless layer \
+             5847 kb/s",
+            "warning: the limiter acted in 3 blocks",
+        ]);
+        assert_eq!(
+            render_summary(&dts),
+            "DTS-HD MA + DTS:X, the 7.1.4 heights folded into a lossless 24-bit 7.1 at −3 dB, a \
+             2012-byte 5.1 core; lossless layer 5847 kb/s; the limiter acted in 3 blocks"
+        );
+        assert_eq!(render_summary(&[]), "");
+    }
+
+    #[test]
+    fn an_encoder_is_described_as_its_options_make_it() {
+        for x in ["", "--layout 7.1.4", "--layout=7.1.4 --bits 16"] {
+            let said = described(Encoder::Dtsx, x);
+            assert_eq!(said, Encoder::Dtsx.describe(), "{x}");
+            assert!(said.contains("DTS:X 7.1.4"), "{said}");
+        }
+        for (plain, layout) in [
+            ("--layout 7.1", "7.1"),
+            ("--layout=5.1", "5.1"),
+            ("--bits 16 --layout '5.1'", "5.1"),
+        ] {
+            assert_eq!(
+                described(Encoder::Dtsx, plain),
+                format!("DTS-HD Master Audio {layout} by harlettizer")
+            );
+            // Those options are no other encoder's.
+            for other in [Encoder::Hz, Encoder::Joc, Encoder::Iamf] {
+                assert_eq!(described(other, plain), other.describe());
+            }
+        }
+    }
+
+    #[test]
+    fn joined_words_split_into_the_same_words() {
+        let words = [
+            "--config=my settings.yaml",
+            "",
+            "it's",
+            r#"a "b" 'c'"#,
+            "\"",
+            r"a\b",
+            "plain",
+        ]
+        .map(String::from);
+        assert_eq!(split(&join(&words)).unwrap(), words);
+        assert_eq!(join(&split("--bitrate  768").unwrap()), "--bitrate 768");
+    }
+
+    #[test]
     fn every_encoder_has_a_stream_of_its_own() {
         let config = Config {
             work_dir: Some("/work".into()),
@@ -1430,6 +1821,8 @@ mod tests {
         let master = job.master_dir();
         assert_eq!(stream(&job, Encoder::Hz), master.join("vf.thd"));
         assert_eq!(stream(&job, Encoder::Dee), master.join("vf-dee.thd"));
+        assert_eq!(stream(&job, Encoder::Joc), master.join("vf.ec3"));
+        assert_eq!(stream(&job, Encoder::Dtsx), master.join("vf-dts.mka"));
         assert_eq!(stream(&job, Encoder::Iamf), master.join("vf.mka"));
         assert_eq!(stream(&job, Encoder::IamfBed), master.join("vf-bed.mka"));
     }
