@@ -430,7 +430,7 @@ fn run_logged(
                 announce(step, progress);
                 // What an encoder was handed of the master set this step
                 // replaces is not for the next one to read.
-                encode::forget_interleaved(&job);
+                encode::forget_interleaved(&job)?;
                 let dub_state = job
                     .manifest
                     .separate_dub
@@ -1743,6 +1743,24 @@ sleep 0.2
                 "film", "open", "encode", "remux", "film", "closed", "extract"
             ]
         );
+    }
+
+    /// The interleaved audio of the master set before cannot be deleted: the
+    /// new one is not made, rather than encoded from the old one's samples.
+    #[cfg(unix)]
+    #[test]
+    fn a_master_set_is_not_made_again_beside_audio_that_cannot_be_deleted() {
+        let fakes = Fakes::new("stuck-audio");
+        let mut film = fakes.film("film.mkv");
+        let job = fakes.separated(&film);
+        let stuck = job.master_dir().join("vf.atmos.audio");
+        fs::create_dir(&stuck).unwrap();
+        // Another gain on the voices is another master set.
+        film.gain_db = 1.0;
+        let (said, result) = fakes.run(&[film]);
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains(&stuck.display().to_string()), "{why}");
+        assert_eq!(said, ["film"]);
     }
 
     /// One asked to start over, or for another encoder, does not go to a

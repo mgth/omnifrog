@@ -662,11 +662,18 @@ fn interleave(job: &Job, revoiced: &Revoiced, progress: Progress) -> Result<Path
 /// Drop the interleaved CAF an earlier encode left: the master set is about
 /// to be made again, and [`interleave`] takes a CAF of the right size for
 /// the one it would write — which another gain on the voices does not
-/// change.
-pub(crate) fn forget_interleaved(job: &Job) {
+/// change. One that cannot be deleted — open in another program on Windows
+/// — is an error for the same reason: left there, it would be encoded as
+/// the new master.
+pub(crate) fn forget_interleaved(job: &Job) -> Result<()> {
     let audio = job.master_dir().join(format!("{REVOICED}.atmos.audio"));
-    let _ = fs::remove_file(&audio);
-    let _ = fs::remove_file(audio.with_extension("audio.part"));
+    for file in [audio.with_extension("audio.part"), audio] {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(&file, e)),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The CAF goes once the stream is written, unless the job is to be kept
@@ -1303,11 +1310,32 @@ mod tests {
         for file in [&audio, &part, &header] {
             fs::write(file, b"x").unwrap();
         }
-        forget_interleaved(&job);
+        forget_interleaved(&job).unwrap();
         assert!(!audio.exists() && !part.exists());
         assert!(header.exists());
         // Nothing to forget is no error.
-        forget_interleaved(&job);
+        forget_interleaved(&job).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interleaved_audio_that_cannot_be_deleted_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-stuck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = Config {
+            work_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        let job = Job::new(&config, crate::job::tests::manifest());
+        // A directory is what no platform deletes as a file.
+        for name in ["vf.atmos.audio", "vf.atmos.audio.part"] {
+            let stuck = job.master_dir().join(name);
+            fs::create_dir_all(&stuck).unwrap();
+            let e = forget_interleaved(&job).unwrap_err().to_string();
+            assert!(e.contains(&stuck.display().to_string()), "{e}");
+            fs::remove_dir(&stuck).unwrap();
+        }
+        forget_interleaved(&job).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
