@@ -493,6 +493,15 @@ fn run_logged(
                     clipped: state.clipped,
                     duplicates: state.duplicates,
                 };
+                // The encoder the film before left open for this one's
+                // TrueHD goes at once when that stream is kept: the other
+                // encoders have no use for it, and a film after this one
+                // that does opens another.
+                if !to_encode(&job).contains(&Encoder::Hz)
+                    && let Some(series) = &mut series
+                {
+                    series.batch.release();
+                }
                 let encoded = encode_each(
                     &mut job,
                     |job, encoder, progress| match encoder {
@@ -531,8 +540,7 @@ fn run_logged(
                     },
                     progress,
                 );
-                // A film whose TrueHD stream was kept never asked for the
-                // encoder the film before left open for it: it goes here.
+                // Nor does it outlive a step that failed before its turn.
                 if let Some(series) = &mut series
                     && !series.keep
                 {
@@ -1902,6 +1910,30 @@ sleep 0.2
         assert_eq!(
             said,
             ["film", "open", "encode", "remux", "film", "closed", "remux"]
+        );
+    }
+
+    /// The same with a third film the encoder is wanted for: it is not held
+    /// through the second's other encoders and its remux for that.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_is_not_held_through_a_film_whose_stream_is_kept() {
+        let fakes = Fakes::new("series-between");
+        let films = ["first.mkv", "second.mkv", "third.mkv"].map(|name| fakes.film(name));
+        for film in &films {
+            let mut job = fakes.separated(film);
+            if film.source == films[1].source {
+                record(&mut job, Encoder::Hz);
+            }
+        }
+        let (said, result) = fakes.run(&films);
+        result.unwrap();
+        assert_eq!(
+            said,
+            [
+                "film", "open", "encode", "remux", "film", "closed", "remux", "film", "open",
+                "encode", "closed", "remux"
+            ]
         );
     }
 
