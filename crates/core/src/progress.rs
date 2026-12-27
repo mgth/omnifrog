@@ -36,6 +36,15 @@ pub enum Event {
     /// waited. Hundreds in a film, worth reading only when a run did not go
     /// as it should; a front end leaves them out.
     Trace { text: String },
+    /// Something is wrong with what the run wrote, which it kept: what it
+    /// is, why, and where in the film. A front end shows it in red.
+    Warning {
+        text: String,
+        #[serde(default)]
+        why: Vec<String>,
+        #[serde(default)]
+        passages: Vec<String>,
+    },
     /// Progress of one unit of work; `total` is `None` when the server or
     /// the tool did not say.
     Fraction {
@@ -94,6 +103,22 @@ impl Event {
 
     pub fn trace(text: impl Into<String>) -> Self {
         Self::Trace { text: text.into() }
+    }
+
+    /// The lines a [`Event::Warning`] is told as, what it is first and the
+    /// rest indented under it. None for any other event.
+    pub fn warning_lines(&self) -> Vec<String> {
+        let Self::Warning {
+            text,
+            why,
+            passages,
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut lines = vec![format!("warning: {text}")];
+        lines.extend(why.iter().chain(passages).map(|line| format!("  {line}")));
+        lines
     }
 
     /// The line a [`Event::Took`] is told as: « 2/6 dialogue out of the

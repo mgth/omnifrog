@@ -137,6 +137,25 @@ says to use Dee, which re-clusters the whole scene. A harlettizer that has `--mo
 the master's waveforms where they are; one that has not is handed an interleaved CAF, some twenty
 gigabytes a film, deleted once the stream is written.
 
+harlettizer judges the overlay as it writes it: how far each voice ends up from its place, how much
+of it one element holds, at what level it comes out. A voice the original has nothing near — a
+surround of the dub, on an original whose objects are all elsewhere — goes past those bounds, and
+harlettizer refuses the stream it has just written. omnifrog keeps it: **the track is always
+written**, with a warning, in red, of which bounds it is past and of each passage to listen to, with
+how far past its limit it goes:
+
+```
+warning: TrueHD Atmos by harlettizer: written, with voices outside harlettizer's bounds
+  Rss stayed more than 30° from where it asked to be for 3.4 s without a break
+  1:24:44.6 – 1:24:48.9  Rss, Lss: 62° off its place, 32° past the limit of 30°
+```
+
+The voices heard from elsewhere come first, then the other bounds, each in the film's order.
+Passages under a second are counted and not listed. The warning is in the run's log too, beside the
+track. The list takes a harlettizer that has `--overlay-passages`; one that has not says only how
+much of the film is past a bound. A bound declined in the options (`--overlay-cost 0`) is not judged
+and warns of nothing. Dee, which re-clusters the whole scene, has no such bounds.
+
 `--encoder iamf` and `--encoder iamf-bed` write [IAMF](https://aomediacodec.github.io/iamf/) instead
 of TrueHD — the open format browsers and televisions decode — with `harlettizer iamf`, straight into
 an `.mka` of one `A_IAMF` track that the remux takes as it takes a TrueHD stream. Nothing in either
@@ -147,9 +166,9 @@ voices the master step appended:
 - **`iamf`** — strictly the TrueHD overlay's scene: the same objects, the voices projected onto them
   the same way, under the same guards (`--overlay-cost`, `--overlay-drift`, …, with the same
   defaults), the elements a voice is mixed into rounded to the original's depth as `hz` rounds them
-  (`--fold-depth`, unless `iamf_opts` gives it). A refused overlay fails the run as `hz` does, naming the option that would decline the
-  guard as an `--iamf-opts` to pass, or `--encoder iamf-bed`. Written as `3.master/vf.mka`, the
-  track named `IAMF Français`, the output `<film>.Omnifrog-<model codes>-iamf.mka`.
+  (`--fold-depth`, unless `iamf_opts` gives it). Past one of them the track is kept with a warning,
+  as `hz`'s is. Written as `3.master/vf.mka`, the track named `IAMF Français`, the output
+  `<film>.Omnifrog-<model codes>-iamf.mka`.
 
   ```
   harlettizer iamf <job>/3.master/vf.atmos --objects --overlay K --out <job>/3.master/vf.mka --progress [--mono-prefix <job>/3.master/wave] [--fold-depth BITS] <iamf_opts>
@@ -246,10 +265,9 @@ Each track carries the tags of its own encoder: its `OMNIFROG_MANIFEST` names th
 `encoder`, with its options and what it reported, exactly as a run with it alone would. The streams
 sit side by side in `3.master/` (`vf.thd`, `vf-dee.thd`, `vf.ec3`, `vf-dts.mka`, `vf.mka`,
 `vf-bed.mka`), and each is
-recorded as soon as it is written: a run that fails at the second encoder — an overlay refused,
-say — or is stopped during it keeps the first, and the next run encodes only what is missing. The
-encoders after one that fails are not tried: the run stops there, as a run with that one alone
-does. In
+recorded as soon as it is written: a run that fails at the second encoder, or is stopped during it,
+keeps the first, and the next run encodes only what is missing. The encoders after one that fails
+are not tried: the run stops there, as a run with that one alone does. In
 the same way, asking a kept job (`keep_work: true`) for one more format encodes that one alone, and
 changing the options of one encoder leaves the other's stream as it is.
 

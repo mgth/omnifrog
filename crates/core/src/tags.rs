@@ -103,6 +103,10 @@ fn published(manifest: &Manifest, track: impl Into<Track>) -> Result<String> {
     }
     for state in &mut manifest.encodes {
         state.summary = published_summary(&state.summary);
+        // Where to listen is in the run's log: hundreds of lines, in a film.
+        if let Some(outside) = &mut state.outside {
+            outside.passages.clear();
+        }
     }
     let manifest = &manifest;
     let mut value = serde_json::to_value(manifest)
@@ -427,6 +431,7 @@ mod tests {
             summary: format!("by {}", encoder.code()),
             depth,
             options: Some(manifest.encoder_options(encoder)),
+            outside: None,
         };
         manifest.encodes = vec![
             encoded(Encoder::Hz, "3.master/vf.thd", Some(24)),
@@ -677,6 +682,7 @@ mod tests {
                 summary: "FLAC; cannot write /private/r.json".into(),
                 depth: None,
                 options: Some(manifest.encoder_options(encoder)),
+                outside: None,
             })
             .to_vec();
         for encoder in encoders {

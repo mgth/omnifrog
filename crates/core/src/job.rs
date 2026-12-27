@@ -20,6 +20,7 @@ use crate::config::{
 };
 use crate::encode::same_options;
 use crate::models::Model;
+use crate::outside::Outside;
 use crate::probe::{AudioTrack, Media};
 use crate::text;
 use crate::{Error, NAME, Result, VERSION};
@@ -239,6 +240,9 @@ pub struct EncodeState {
     /// written before a stream could be kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<String>,
+    /// What the encoder found wrong with the stream, which was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<Outside>,
 }
 
 /// What the extraction left on disk, so a later run can tell whether it is
@@ -1638,6 +1642,7 @@ pub(crate) mod tests {
             summary: String::new(),
             depth: None,
             options: Some(manifest().encoder_options(encoder)),
+            outside: None,
         }
     }
 

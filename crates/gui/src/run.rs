@@ -45,6 +45,16 @@ struct Fraction {
     from: f64,
 }
 
+/// Something wrong with a track the run kept.
+struct Warning {
+    /// The film, for a run of several.
+    film: String,
+    text: String,
+    why: Vec<String>,
+    /// Where in the film, a line each.
+    passages: Vec<String>,
+}
+
 /// How long a step took, as the worker measured it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StepTime {
@@ -83,6 +93,8 @@ pub struct Run {
     pub log: VecDeque<String>,
     /// How high what is under the panel's head was when last drawn.
     height: f32,
+    /// Of every film of the run: they stay until the panel is put away.
+    warnings: Vec<Warning>,
 }
 
 impl Run {
@@ -122,6 +134,7 @@ impl Run {
             ahead: Vec::new(),
             log: VecDeque::new(),
             height: 0.0,
+            warnings: Vec::new(),
         }
     }
 
@@ -214,6 +227,9 @@ impl Run {
 
     fn take(&mut self, event: Event, at: Instant) {
         let took_line = event.took_line();
+        for line in event.warning_lines() {
+            self.push_log(line);
+        }
         match event {
             Event::Step {
                 number,
@@ -240,6 +256,16 @@ impl Run {
                 self.push_log(format!("── {number}/{total} {label}"));
             }
             Event::Message { text } => self.push_log(text),
+            Event::Warning {
+                text,
+                why,
+                passages,
+            } => self.warnings.push(Warning {
+                film: self.title.clone(),
+                text,
+                why,
+                passages,
+            }),
             // Never sent here: the task keeps traces for the run's log.
             Event::Trace { .. } => {}
             Event::Fraction {
@@ -373,6 +399,7 @@ impl Run {
             self.steps_ui(ui);
         }
         self.bars(ui);
+        self.warnings_ui(ui);
         self.outcome(ui);
         let count = match self.log.len() {
             0 => String::new(),
@@ -406,6 +433,9 @@ impl Run {
             |ui| {
                 match &self.ending {
                     None => ui.add(egui::Spinner::new().size(16.0).color(p.accent)),
+                    Some((Ending::Done(_), _)) if !self.warnings.is_empty() => {
+                        theme::status(ui, Status::Warning)
+                    }
                     Some((Ending::Done(_), _)) => theme::status(ui, Status::Ok),
                     Some((Ending::Failed(_), _)) => theme::status(ui, Status::Missing),
                     Some((Ending::Stopped, _)) => theme::status(ui, Status::Warning),
@@ -516,6 +546,60 @@ impl Run {
                 );
             }
             None => {}
+        }
+    }
+
+    /// What is wrong with the tracks that were kept, in red: why, then
+    /// where to listen.
+    fn warnings_ui(&self, ui: &mut Ui) {
+        let red = palette(ui).error;
+        let several = self.warnings.iter().any(|w| w.film != self.title);
+        for (n, warning) in self.warnings.iter().enumerate() {
+            theme::banner(ui, Status::Missing, |ui| {
+                let text = if several {
+                    format!("{} · {}", warning.film, warning.text)
+                } else {
+                    warning.text.clone()
+                };
+                ui.add(Label::new(theme::title(text).color(red)).wrap());
+                for why in &warning.why {
+                    ui.add(Label::new(RichText::new(why).color(red)).wrap());
+                }
+                if warning.passages.is_empty() {
+                    return;
+                }
+                ui.separator();
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| {
+                        let count = match warning.passages.len() {
+                            1 => "1 passage to listen to".to_string(),
+                            n => format!("{n} passages to listen to"),
+                        };
+                        ui.label(theme::title(count).color(red));
+                    },
+                    |ui| {
+                        if ui
+                            .button("Copy")
+                            .on_hover_text("copy the list of passages")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(warning.passages.join("\n"));
+                        }
+                    },
+                );
+                let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                egui::ScrollArea::vertical()
+                    .id_salt(("passages", n))
+                    .max_height(200.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, height, warning.passages.len(), |ui, rows| {
+                        for line in &warning.passages[rows] {
+                            let line = RichText::new(line).monospace().color(red);
+                            ui.add(Label::new(line).truncate());
+                        }
+                    });
+            });
         }
     }
 
@@ -938,6 +1022,28 @@ mod tests {
         );
     }
 
+    fn warning(passages: usize) -> Event {
+        Event::Warning {
+            text: "TrueHD: written, with voices outside harlettizer's bounds".into(),
+            why: vec!["Rss stayed more than 30° from where it asked to be".into()],
+            passages: (0..passages)
+                .map(|n| format!("0:00:{n:02}.0 – 0:01:{n:02}.0  Rss: 62° off its place"))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_warning_stays_through_the_films_of_a_run_and_is_in_the_log() {
+        let mut run = Run::new(Kind::Dub, "first");
+        run.event(warning(2));
+        assert_eq!(run.log.len(), 4);
+        run.begin_file("second".into(), Instant::now());
+        run.finish(Ending::Done(Vec::new()), Instant::now());
+        assert_eq!(run.warnings.len(), 1);
+        assert_eq!(run.warnings[0].film, "first");
+        assert_eq!(run.warnings[0].passages.len(), 2);
+    }
+
     #[test]
     fn the_panel_draws_in_every_state() {
         let ctx = egui::Context::default();
@@ -958,6 +1064,12 @@ mod tests {
             Instant::now(),
         );
         runs.push(done);
+        let mut kept = Run::new(Kind::Dub, "film");
+        for passages in [120, 1, 0] {
+            kept.event(warning(passages));
+        }
+        kept.finish(Ending::Done(vec!["/x/film.mka".into()]), Instant::now());
+        runs.push(kept);
         let mut failed = Run::new(Kind::Fetch, "fetch");
         failed.finish(Ending::Failed("no network".into()), Instant::now());
         runs.push(failed);

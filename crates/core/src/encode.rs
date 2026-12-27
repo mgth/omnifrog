@@ -12,9 +12,10 @@
 //! into, and that is measured on the original ([`crate::depth`]). Every
 //! other option is harlettizer's own, passed through as the configuration's
 //! `hz_opts` says: a new option of the encoder asks nothing of this program.
-//! An overlay that falls outside one of its bounds is refused, loudly, and
-//! the run fails with the encoder's own words — there is no quiet fallback
-//! to a mode nobody chose.
+//! An overlay that falls outside one of its bounds is refused, its stream
+//! written and whole: it is kept, and the run warns of what is wrong with it
+//! and where ([`crate::outside`]) — there is no fallback to a mode nobody
+//! chose.
 //!
 //! **Dee** re-clusters the whole scene into twelve, fourteen or sixteen
 //! elements, as a delivered stream carries. It runs under Wine on Linux, it
@@ -62,10 +63,11 @@ mod batch;
 pub(crate) use batch::Batch;
 
 use crate::config::{
-    Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec, option_value, set_option,
+    Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec, option_value,
 };
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
+use crate::outside::Outside;
 use crate::progress::{Event, Progress};
 use crate::run::{self, Stream};
 use crate::tools::{self, Tool};
@@ -85,6 +87,9 @@ pub struct Encoded {
     pub summary: String,
     /// What the mixed elements were rounded to, harlettizer's overlay only.
     pub depth: Option<u32>,
+    /// What the encoder found wrong with the stream, harlettizer's overlay
+    /// only.
+    pub outside: Option<Outside>,
 }
 
 /// The most elements a TrueHD stream carries, and so the most an overlay can
@@ -303,6 +308,7 @@ pub fn rendered(
         log,
         summary: render_summary(&said.lines),
         depth: None,
+        outside: None,
     })
 }
 
@@ -363,11 +369,11 @@ pub(crate) fn harlettizer_in(
             .iter()
             .any(|a| a == "--gpu" || a.starts_with("--gpu="))
     });
-    let mono = match batch.as_mut() {
-        Some(series) => series.reads_mono(&program),
-        None => reads_mono(&program),
+    let takes = match batch.as_mut() {
+        Some(series) => series.takes(&program),
+        None => Takes::of(&program),
     };
-    let audio = if mono {
+    let audio = if takes.mono {
         progress(Event::message(
             "harlettizer reads the waveforms where they are (--mono-prefix): no CAF is written",
         ));
@@ -388,25 +394,17 @@ pub(crate) fn harlettizer_in(
     if let Some(bits) = depth {
         command.args(["--fold-depth", &bits.to_string()]);
     }
+    let passages = passages_list(job, Encoder::Hz.into(), takes.passages, &options);
+    if let Some(list) = &passages {
+        command.arg(PASSAGES).arg(list);
+    }
     command.args(&options).arg("--out").arg(&out);
     progress(Event::message(format!(
         "harlettizer encode, overlay of {} voices",
         revoiced.voices
     )));
     let (said, result) = run_harlettizer(command, &log, progress, batch)?;
-    if let Err(e) = result {
-        let refusals = said.refusals();
-        if !refusals.is_empty() {
-            return Err(Error::msg(refused(
-                &refusals,
-                Encoder::Hz,
-                hz_opts,
-                &out,
-                &log,
-            )));
-        }
-        return Err(said.failure(e, &log));
-    }
+    let outside = said.kept(result, &out, &log, passages.as_deref())?;
     wrote(&out)?;
     audio.discard(config);
     Ok(Encoded {
@@ -414,6 +412,7 @@ pub(crate) fn harlettizer_in(
         log,
         summary: overlay_summary(&said.lines),
         depth,
+        outside,
     })
 }
 
@@ -521,6 +520,15 @@ pub fn iamf(
         )
         .chain(options)
         .collect();
+    let passages = match encoder {
+        Encoder::Iamf => passages_list(job, track, help.contains(PASSAGES), &options),
+        _ => None,
+    };
+    let options: Vec<String> = passages
+        .iter()
+        .flat_map(|list| [PASSAGES.to_string(), list.display().to_string()])
+        .chain(options)
+        .collect();
     let audio = if help.contains("--mono-prefix") {
         progress(Event::message(
             "harlettizer reads the waveforms where they are (--mono-prefix): no CAF is written",
@@ -549,22 +557,8 @@ pub fn iamf(
         format!("harlettizer iamf, {what}, {}", iamf_opts.trim())
     }));
     let (said, result) = run_harlettizer(command, &log, progress, None)?;
-    if let Err(e) = result {
-        // The overlay's guards are the TrueHD overlay's, and say so the
-        // same way. What to pass instead starts from the free options: the
-        // codec's own among them would leave a run of both codecs with one.
-        let refusals = said.refusals();
-        if encoder == Encoder::Iamf && !refusals.is_empty() {
-            return Err(Error::msg(refused(
-                &refusals,
-                encoder,
-                &job.manifest.iamf_opts,
-                &out,
-                &log,
-            )));
-        }
-        return Err(said.failure(e, &log));
-    }
+    // The overlay's guards are the TrueHD overlay's, and say so the same way.
+    let outside = said.kept(result, &out, &log, passages.as_deref())?;
     wrote(&out)?;
     audio.discard(config);
     let summary = match encoder {
@@ -580,6 +574,7 @@ pub fn iamf(
         log,
         summary,
         depth,
+        outside,
     })
 }
 
@@ -615,7 +610,7 @@ fn iamf_command(
 
 /// What `harlettizer iamf --help` says, or why this harlettizer cannot
 /// encode IAMF into an `.mka`: it has no `iamf` at all, or one that writes
-/// only a standalone `.iamf`. Asked of the binary, as [`reads_mono`] asks.
+/// only a standalone `.iamf`. Asked of the binary, as [`Takes::of`] asks.
 pub(crate) fn iamf_help(program: &Path) -> Result<String> {
     let out = crate::run::command(program)
         .args(["iamf", "--help"])
@@ -805,6 +800,29 @@ impl Said {
             None => e,
         }
     }
+
+    /// How a run of an overlay ended: `None` when it ended well, and what is
+    /// wrong with its stream when harlettizer refused it — which it does
+    /// once the stream is written and whole, so it is kept. Any other
+    /// failure is one.
+    fn kept(
+        &self,
+        ended: Result<()>,
+        out: &Path,
+        log: &Path,
+        passages: Option<&Path>,
+    ) -> Result<Option<Outside>> {
+        let Err(e) = ended else {
+            return Ok(None);
+        };
+        let refusals = self.refusals();
+        let whole = fs::metadata(out).is_ok_and(|m| m.len() > 0);
+        if refusals.is_empty() || refusals.len() < self.errors.len() || !whole {
+            return Err(self.failure(e, log));
+        }
+        let list = passages.and_then(|path| fs::read_to_string(path).ok());
+        Ok(Some(Outside::new(&refusals, list.as_deref())))
+    }
 }
 
 /// Run harlettizer with `--progress`, report how far it got, and write the
@@ -950,6 +968,7 @@ pub fn dee(
         log,
         summary: format!("Dee, {clusters} spatial clusters"),
         depth: None,
+        outside: None,
     })
 }
 
@@ -1004,110 +1023,6 @@ fn discard(config: &Config, audio: &Path) {
     }
 }
 
-/// The option of harlettizer's that declines the bound a refusal names;
-/// `None` for a refusal no option declines.
-fn declining(refusal: &str) -> Option<&'static str> {
-    if refusal.contains("cost the worst source") {
-        Some("--overlay-cost")
-    } else if refusal.contains("° from where it asked to be") {
-        Some("--overlay-drift")
-    } else if refusal.contains("left no element holding") {
-        Some("--overlay-spread")
-    } else if refusal.contains("movement nobody asked for") {
-        Some("--overlay-wobble")
-    } else if refusal.contains("from the level it asked for") {
-        Some("--overlay-level")
-    } else {
-        None
-    }
-}
-
-/// `options` as one argument to type in a terminal of this system, between
-/// double quotes where they do; their own quotes are then single ones, which
-/// [`split`] reads as well and every shell leaves alone there. `None` where
-/// no form is read alike by the two shells of Windows.
-fn typed(options: &str, windows: bool) -> Option<String> {
-    let word = |word: &String| match word.contains('\'') {
-        false if word.is_empty() || word.contains(|c: char| c.is_whitespace() || c == '"') => {
-            format!("'{word}'")
-        }
-        false => word.clone(),
-        true => join(std::slice::from_ref(word)),
-    };
-    let text = split(options).map_or(options.to_string(), |words| {
-        words.iter().map(word).collect::<Vec<_>>().join(" ")
-    });
-    let plain = match windows {
-        // PowerShell takes the typographic ones for quotes too; a backslash
-        // at the end would escape the closing one.
-        true => {
-            !text.contains(['"', '\u{201c}', '\u{201d}', '\u{201e}', '$', '`', '%'])
-                && !text.ends_with('\\')
-        }
-        false => !text.contains(['"', '$', '`', '\\', '!']),
-    };
-    if plain {
-        return Some(format!("\"{text}\""));
-    }
-    (!windows).then(|| crate::remote::quote(&text))
-}
-
-/// What a refused overlay tells the user: the encoder's own lines, where
-/// the stream it wrote anyway is, and what would get past each refusal.
-/// The TrueHD overlay (`encoder: hz`) and the IAMF one (`encoder: iamf`)
-/// have the same guards, under the same names.
-///
-/// The `--hz-opts` (or `--iamf-opts`) it offers keeps the options already
-/// in use — the flag replaces them, and a suggestion that dropped
-/// `--presentations` would quietly take the real folds out of the stream.
-fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log: &Path) -> String {
-    let mut text = String::from("harlettizer refused the overlay:\n");
-    for refusal in refusals {
-        text.push_str(&format!("  {refusal}\n"));
-    }
-    if out.is_file() {
-        text.push_str(&format!(
-            "The stream was written anyway and left at {} so it can be heard; the whole account \
-             is in {}.\n",
-            out.display(),
-            log.display()
-        ));
-    } else {
-        text.push_str(&format!("The whole account is in {}.\n", log.display()));
-    }
-    let flags: Vec<&str> = refusals.iter().filter_map(|r| declining(r)).collect();
-    if !flags.is_empty() {
-        let mut options = in_use.trim().to_string();
-        for flag in &flags {
-            // In place of the bound the options set, if they do.
-            set_option(&mut options, flag, Some("0"));
-        }
-        let option = if encoder.is_iamf() { "iamf" } else { "hz" };
-        let how = match typed(&options, cfg!(windows)) {
-            Some(argument) => format!("--{option}-opts {argument}"),
-            // In the settings no shell reads them.
-            None => format!("{option}_opts, in the settings: {options}"),
-        };
-        text.push_str(&format!(
-            "To accept it as it is, decline the bound that refused it — the separation is kept, \
-             only the encode runs again:\n  {how}\n"
-        ));
-    }
-    if flags.len() < refusals.len() {
-        text.push_str(
-            "Some of it no option declines (voices with no element to carry them, or samples \
-             clipped); a lower --gain-db helps the second.\n",
-        );
-    }
-    text.push_str(if encoder.is_iamf() {
-        "Or put the voices on the bed (--encoder iamf-bed), the master's other objects left as \
-         they are."
-    } else {
-        "Or encode with Dee (--encoder dee), which re-clusters the whole scene."
-    });
-    text
-}
-
 /// How the encoder is handed the master's audio.
 enum Audio {
     /// The CAF the header names.
@@ -1130,15 +1045,44 @@ impl Audio {
     }
 }
 
-/// Whether this harlettizer reads a master's waveforms from their own
-/// files. Asked of the binary rather than inferred from a version: it is
-/// what the binary says it takes that decides what can be passed to it.
-fn reads_mono(program: &Path) -> bool {
-    crate::run::command(program)
-        .args(["encode", "--help"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--mono-prefix"))
+/// What this harlettizer's `encode` can be passed. Asked of the binary
+/// rather than inferred from a version: it is what the binary says it takes
+/// that decides.
+#[derive(Debug, Clone, Copy, Default)]
+struct Takes {
+    /// A master's waveforms from their own files.
+    mono: bool,
+    /// Where to list the passages past a bound.
+    passages: bool,
+}
+
+impl Takes {
+    fn of(program: &Path) -> Self {
+        let help = crate::run::command(program)
+            .args(["encode", "--help"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        Self {
+            mono: help.contains("--mono-prefix"),
+            passages: help.contains(PASSAGES),
+        }
+    }
+}
+
+/// The option that has harlettizer list every passage past a bound.
+const PASSAGES: &str = "--overlay-passages";
+
+/// Where harlettizer lists the passages of `track`; `None` when it cannot,
+/// or when the user's options already say where.
+fn passages_list(job: &Job, track: Track, takes: bool, options: &[String]) -> Option<PathBuf> {
+    let theirs = options.iter().any(|option| option.starts_with(PASSAGES));
+    let list = job
+        .master_dir()
+        .join(format!("passages_{}_{REVOICED}.tsv", track.code()));
+    let _ = fs::remove_file(&list);
+    (takes && !theirs).then_some(list)
 }
 
 /// Link the master's waveforms, in its order, under one prefix — the names
@@ -1515,114 +1459,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_refusal_says_which_option_declines_it_and_keeps_the_rest() {
-        let cost = "error: overlay: 22.1 % of the voiced blocks cost the worst source more than 0.50 of its own gain vector, 1.514 at its worst".to_string();
-        let drift = "error: overlay: 7.0 % of the blocks a source was audible in put it more than 30° from where it asked to be, which is past the 5 % this refuses at".to_string();
-        assert_eq!(declining(&cost), Some("--overlay-cost"));
-        assert_eq!(declining(&drift), Some("--overlay-drift"));
-        let said = refused(
-            &[&cost, &drift],
-            Encoder::Hz,
-            "--presentations",
-            Path::new("/job/vf.thd"),
-            Path::new("/job/log"),
-        );
-        assert!(
-            said.contains(r#"--hz-opts "--presentations --overlay-cost 0 --overlay-drift 0""#),
-            "{said}"
-        );
-        assert!(!said.contains("no option declines"), "{said}");
-        // A bound the options set themselves is the one declined.
-        let said = refused(
-            &[&cost],
-            Encoder::Hz,
-            "--overlay-cost 0.6 --overlay-report 'a file'",
-            Path::new("/job/vf.thd"),
-            Path::new("/job/log"),
-        );
-        assert!(
-            said.contains(r#"--hz-opts "--overlay-cost 0 --overlay-report 'a file'""#),
-            "{said}"
-        );
-        let stranded = "error: overlay: 40 source-blocks (6.0 %) were audible with no element to carry them at all".to_string();
-        assert_eq!(declining(&stranded), None);
-        let said = refused(
-            &[&stranded],
-            Encoder::Hz,
-            "",
-            Path::new("/job/vf.thd"),
-            Path::new("/job/log"),
-        );
-        assert!(
-            said.contains("no option declines") && said.contains("--encoder dee"),
-            "{said}"
-        );
-        assert!(!said.contains("--hz-opts"), "{said}");
-    }
-
-    /// The options to type again reach the command as they are.
-    #[test]
-    fn options_to_type_again_come_through_the_shell() {
-        // Read alike by sh, cmd and PowerShell.
-        for (options, expected) in [
-            ("--overlay-cost 0", r#""--overlay-cost 0""#),
-            (
-                r#"--r "a file.json" --s ''"#,
-                r#""--r 'a file.json' --s ''""#,
-            ),
-        ] {
-            for windows in [false, true] {
-                assert_eq!(typed(options, windows).as_deref(), Some(expected));
-            }
+    fn a_refused_overlay_is_kept_with_what_is_wrong_with_it() {
+        use crate::outside::tests::{COST, DRIFT, LIST};
+        let dir = std::env::temp_dir().join(format!("omnifrog-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (out, log, list) = (dir.join("vf.thd"), dir.join("log"), dir.join("list.tsv"));
+        fs::write(&list, LIST).unwrap();
+        let said = |errors: &[&str]| Said {
+            lines: Vec::new(),
+            errors: errors.iter().map(|e| e.to_string()).collect(),
+            last_complaint: Some("harlettizer: vf.thd: why".into()),
+        };
+        let failed = || Err(Error::msg("exit status: 1"));
+        // Nothing to keep when no stream was left.
+        let refused = said(&[DRIFT, COST]);
+        assert!(refused.kept(failed(), &out, &log, Some(&list)).is_err());
+        fs::write(&out, b"").unwrap();
+        assert!(refused.kept(failed(), &out, &log, Some(&list)).is_err());
+        fs::write(&out, b"stream").unwrap();
+        let outside = refused.kept(failed(), &out, &log, Some(&list)).unwrap();
+        let outside = outside.expect("a warning");
+        assert_eq!((outside.refusals.len(), outside.passages.len()), (2, 2));
+        // The list is not needed to keep the stream.
+        let outside = refused.kept(failed(), &out, &log, None).unwrap();
+        assert!(outside.expect("a warning").passages.is_empty());
+        // A failure of another kind is one, whatever is on disk.
+        for errors in [&[][..], &["error: disk full"], &[COST, "error: disk full"]] {
+            assert!(said(errors).kept(failed(), &out, &log, None).is_err());
         }
-        assert_eq!(
-            typed(r#"--r "C:\a b\r.json""#, true).as_deref(),
-            Some(r#""--r 'C:\a b\r.json'""#)
-        );
-        // What one of the two Windows has would not hand over as it is.
-        for options in [
-            r#"--r "today's report.json""#,
-            r"--r $HOME\r.json",
-            r"--r %TEMP%\r.json",
-            r"--r C:\dir\",
-        ] {
-            assert_eq!(typed(options, true), None, "{options}");
-        }
-        #[cfg(unix)]
-        for options in [
-            "--overlay-cost 0",
-            r#"--overlay-report "today's report.json" --overlay-cost 0"#,
-            r#"--overlay-report 'a "file"'"#,
-            r"--overlay-report $HOME/`x`\\y!z",
-        ] {
-            let command = format!("printf %s {}", typed(options, false).unwrap());
-            let said = Command::new("sh").arg("-c").arg(&command).output().unwrap();
-            assert!(said.status.success(), "{command}");
-            let read = String::from_utf8_lossy(&said.stdout).into_owned();
-            assert_eq!(split(&read).unwrap(), split(options).unwrap());
-        }
-    }
-
-    #[test]
-    fn an_iamf_overlay_is_refused_as_the_truehd_one_is() {
-        let level = "error: overlay: 3.0 % of the voiced blocks put a source more than 3 dB from the level it asked for".to_string();
-        let said = refused(
-            &[&level],
-            Encoder::Iamf,
-            "--codec opus",
-            Path::new("/job/nowhere/vf.mka"),
-            Path::new("/job/log"),
-        );
-        assert!(
-            said.contains(r#"--iamf-opts "--codec opus --overlay-level 0""#),
-            "{said}"
-        );
-        assert!(!said.contains("--hz-opts"), "{said}");
-        assert!(said.contains("--encoder iamf-bed"), "{said}");
-        assert!(!said.contains("--encoder dee"), "{said}");
-        // No stream to point at when none was left.
-        assert!(!said.contains("written anyway"), "{said}");
-        assert!(said.contains("The whole account is in /job/log"), "{said}");
+        assert_eq!(said(&[]).kept(Ok(()), &out, &log, None).unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

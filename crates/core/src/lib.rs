@@ -28,6 +28,7 @@ pub mod job;
 pub mod loudness;
 pub mod master;
 pub mod models;
+pub mod outside;
 pub mod pipeline;
 pub mod probe;
 pub mod progress;

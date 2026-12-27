@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 pub(crate) struct Batch {
     program: PathBuf,
     supported: bool,
-    mono: bool,
+    takes: super::Takes,
     worker: Option<Worker>,
 }
 
@@ -30,7 +30,7 @@ impl Batch {
         if self.program != path {
             self.worker = None;
             self.program = path.to_owned();
-            self.mono = super::reads_mono(path);
+            self.takes = super::Takes::of(path);
             self.supported = run::command(path)
                 .args(["encode-batch", "--help"])
                 .stdin(Stdio::null())
@@ -41,9 +41,9 @@ impl Batch {
         }
     }
 
-    pub(super) fn reads_mono(&mut self, path: &Path) -> bool {
+    pub(super) fn takes(&mut self, path: &Path) -> super::Takes {
         self.probe(path);
-        self.mono
+        self.takes
     }
 
     pub(super) fn lines(

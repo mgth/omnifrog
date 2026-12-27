@@ -754,6 +754,7 @@ fn encode_each(
     }
     // The step's bar is the streams it makes: a kept one is no part of it.
     let to_encode = to_encode(job);
+    let mut warned = Vec::new();
     for (n, track) in tracks.iter().copied().enumerate() {
         if let Some(kept) = job.manifest.encodes.iter().find(|s| s.track() == track) {
             progress(Event::message(format!(
@@ -761,6 +762,7 @@ fn encode_each(
                 dir.join(&kept.stream).display(),
                 encode::described(track, &job.manifest.dts_opts)
             )));
+            warn(job, kept, &mut warned, progress);
             continue;
         }
         if tracks.len() > 1 {
@@ -779,7 +781,7 @@ fn encode_each(
             encoded.stream.display(),
             encoded.summary
         )));
-        job.manifest.encodes.push(EncodeState {
+        let state = EncodeState {
             encoder: track.encoder,
             codec: track.codec,
             stream: encoded
@@ -790,13 +792,48 @@ fn encode_each(
             summary: encoded.summary,
             depth: encoded.depth,
             options: Some(job.manifest.encoder_options(track)),
-        });
+            outside: encoded.outside,
+        };
+        warn(job, &state, &mut warned, progress);
+        job.manifest.encodes.push(state);
         job.save()?;
     }
     // In the tracks' order, whichever was made first.
     let rank = |state: &EncodeState| tracks.iter().position(|t| *t == state.track());
     job.manifest.encodes.sort_by_key(rank);
     Ok(())
+}
+
+/// Say what is wrong with a stream that was kept, if anything, whether this
+/// run or an earlier one made it. Formats that carry the same overlay are
+/// wrong in the same places, which are listed once: `warned` has each track
+/// that listed them.
+fn warn(
+    job: &Job,
+    state: &EncodeState,
+    warned: &mut Vec<(String, Vec<String>)>,
+    progress: Progress,
+) {
+    let Some(outside) = &state.outside else {
+        return;
+    };
+    let voices: Vec<String> = placement(job)
+        .map(|voices| voices.into_iter().map(|voice| voice.channel).collect())
+        .unwrap_or_default();
+    let track = state.track().describe();
+    let mut event = outside.warning(&track, &voices, job.manifest.original_begin());
+    if let Event::Warning { why, passages, .. } = &mut event
+        && !passages.is_empty()
+    {
+        match warned.iter().find(|(_, listed)| listed == passages) {
+            Some((first, _)) => {
+                *why = vec![format!("the same as {first}, in the same passages")];
+                passages.clear();
+            }
+            None => warned.push((track, passages.clone())),
+        }
+    }
+    progress(event);
 }
 
 /// `event` as part `n` of `parts` that report the same thing one after the
@@ -1163,6 +1200,7 @@ mod tests {
 
     use crate::config::IamfCodec;
     use crate::job::tests::manifest;
+    use crate::outside::Outside;
     use crate::runlog::FILE_NAME;
     use std::fs;
 
@@ -1291,7 +1329,45 @@ mod tests {
             log: job.master_dir().join("log"),
             summary: format!("by {}", track.code()),
             depth: None,
+            outside: None,
         })
+    }
+
+    #[test]
+    fn a_kept_stream_warns_in_every_run_and_lists_its_passages_once() {
+        use crate::outside::tests::{DRIFT, LIST};
+        let mut job = job_encoding("warned", "hz,iamf");
+        let outside = Outside::new(&[&DRIFT.to_string()], Some(LIST));
+        // The first run makes both, the second keeps both.
+        for run in 0..2 {
+            let events = std::sync::Mutex::new(Vec::new());
+            let progress = |event: Event| events.lock().unwrap().push(event);
+            encode_each(
+                &mut job,
+                |job, track, progress| {
+                    assert_eq!(run, 0, "{track:?} was kept");
+                    let mut encoded = written(job, track, progress)?;
+                    encoded.outside = Some(outside.clone());
+                    Ok(encoded)
+                },
+                &progress,
+            )
+            .unwrap();
+            let warnings: Vec<_> = events
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Warning { why, passages, .. } => Some((why, passages.len())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(warnings.len(), 2, "run {run}");
+            assert_eq!(warnings[0].1, 1);
+            assert_eq!(warnings[1].1, 0);
+            assert!(warnings[1].0[0].starts_with("the same as TrueHD Atmos"));
+        }
+        fs::remove_dir_all(&job.dir).unwrap();
     }
 
     #[test]
@@ -1421,6 +1497,7 @@ mod tests {
             summary: "made then".into(),
             depth: None,
             options: Some(options),
+            outside: None,
         }];
         job.manifest.iamf_codecs = "flac,opus".parse().unwrap();
         job.manifest.carry_over(&previous);
@@ -1496,6 +1573,7 @@ mod tests {
             summary: String::new(),
             depth: None,
             options: None,
+            outside: None,
         };
         // Recorded and no longer there; and one of an encoder not asked for.
         job.manifest.encodes = vec![
@@ -1560,6 +1638,7 @@ mod tests {
                 summary: String::new(),
                 depth: None,
                 options: None,
+                outside: None,
             }];
             if let Some(holds) = holds {
                 fs::write(job.dir.join(stream), holds).unwrap();
@@ -1585,6 +1664,7 @@ mod tests {
             summary: String::new(),
             depth: None,
             options: None,
+            outside: None,
         }];
         fs::write(job.dir.join("3.master/vf.thd"), b"dee's own").unwrap();
         job.manifest.carry_over(&previous);
@@ -1698,6 +1778,7 @@ mod tests {
                 summary: String::new(),
                 depth: None,
                 options: None,
+                outside: None,
             }];
             let events = std::sync::Mutex::new(Vec::new());
             encode_each(
@@ -2058,6 +2139,7 @@ sleep 0.2
             summary: String::new(),
             depth: None,
             options: Some(job.manifest.encoder_options(track)),
+            outside: None,
         });
         job.save().unwrap();
     }
@@ -2328,31 +2410,25 @@ echo "$said" > "$2"
         assert!(!Job::directory(&fakes.config, &film.source).exists());
     }
 
-    /// What a refused overlay says to pass instead is what the user passes:
-    /// the codec's options the run added would leave it with one track.
+    /// harlettizer refuses the overlay of each: both tracks are kept.
     #[cfg(unix)]
     #[test]
-    fn a_refused_iamf_is_told_to_pass_no_codec_of_the_settings() {
-        for codecs in ["flac,opus", "opus"] {
-            let mut fakes = Fakes::new(&format!("refused-{}", codecs.len()));
-            iamf_encoder(
-                &mut fakes,
-                "echo 'error: overlay: 3.0 % of the voiced blocks put a source more than 3 dB \
-                 from the level it asked for' >&2; exit 1",
-            );
-            let film = fakes.film("film.mkv");
-            fakes.separated(&film);
-            fakes.config.encoders = Encoder::Iamf.into();
-            fakes.config.iamf_codecs = codecs.parse().unwrap();
-            fakes.config.iamf_bits = Some(16);
-            fakes.config.iamf_opts = "--headphones binaural".into();
-            let (_, result) = fakes.run(std::slice::from_ref(&film));
-            let why = result.unwrap_err().to_string();
-            assert!(
-                why.contains(r#"--iamf-opts "--headphones binaural --overlay-level 0""#),
-                "{why}"
-            );
-        }
+    fn a_refused_iamf_in_both_codecs_keeps_both() {
+        let mut fakes = Fakes::new("refused-both");
+        iamf_encoder(
+            &mut fakes,
+            "echo 'error: overlay: 3.0 % of the voiced blocks put a source more than 3 dB \
+             from the level it asked for' >&2; exit 1",
+        );
+        let film = fakes.film("film.mkv");
+        let job = fakes.separated(&film);
+        fakes.config.encoders = Encoder::Iamf.into();
+        fakes.config.iamf_codecs = "flac,opus".parse().unwrap();
+        fakes.run(std::slice::from_ref(&film)).1.unwrap();
+        let saved = job.previous().0.unwrap();
+        assert_eq!(saved.encodes.len(), 2);
+        assert!(saved.encodes.iter().all(|state| on_disk(&job, state)));
+        assert_eq!(saved.outputs.len(), 2);
     }
 
     /// An Opus stream an earlier version left where the FLAC one goes is
