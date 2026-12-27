@@ -137,6 +137,14 @@ impl ModelRef {
     }
 }
 
+/// Elements separated with the same settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MadeWith {
+    #[serde(flatten)]
+    pub inference: Inference,
+    pub elements: Vec<String>,
+}
+
 /// What one of the two separations left behind, and what it measured.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SeparateState {
@@ -144,6 +152,12 @@ pub struct SeparateState {
     pub signature: String,
     /// The elements separated, by identifier or by channel name.
     pub elements: Vec<String>,
+    /// What the models were asked to run them with, which the machines of a
+    /// run and the runs of a job can differ in: the settings of the run that
+    /// made each stem, not of the one that uses it. An element averaged from
+    /// two passes made differently is in both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made_with: Vec<MadeWith>,
     /// BS.1770 loudness of the mix of voices, in LKFS; 0 = not measured,
     /// since a valid one is negative.
     pub lkfs: f64,
@@ -151,6 +165,18 @@ pub struct SeparateState {
     /// voice is placed rather than one per channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identical: Option<bool>,
+}
+
+impl SeparateState {
+    /// Whether what every element was made with is known.
+    pub fn knows_its_settings(&self) -> bool {
+        !self.elements.is_empty()
+            && self.elements.iter().all(|e| {
+                self.made_with
+                    .iter()
+                    .any(|group| group.elements.contains(e))
+            })
+    }
 }
 
 /// What the re-voiced master set is made of.
@@ -278,8 +304,9 @@ pub struct Manifest {
     /// a manifest written before it existed, which ran every element alone.
     #[serde(default)]
     pub pairs: Pairs,
-    /// What was asked to run the models; absent from a manifest written
-    /// before it existed, which ran MSST. The worker may still have fallen
+    /// What this run asks this machine to run the models with; what the
+    /// stems were made with is in [`SeparateState::made_with`]. Absent from
+    /// a manifest written before it existed, which ran MSST. The worker may still have fallen
     /// back to MSST for a model pymss cannot load, as its log says.
     #[serde(default = "Inference::msst")]
     pub inference: Inference,
@@ -459,6 +486,20 @@ impl Manifest {
         self.extract = previous.extract.clone();
         self.separate_original = previous.separate_original.clone();
         self.separate_dub = previous.separate_dub.clone();
+        // A finished separation that does not say what it was made with is
+        // from a version that had one setting for every machine: its own
+        // run's, which this one's is about to replace.
+        for state in [&mut self.separate_original, &mut self.separate_dub]
+            .into_iter()
+            .flatten()
+        {
+            if state.made_with.is_empty() && !state.elements.is_empty() {
+                state.made_with = vec![MadeWith {
+                    inference: previous.inference,
+                    elements: state.elements.clone(),
+                }];
+            }
+        }
         self.master = previous.master.clone();
         // A stream is kept for an encoder this run still names, handed the
         // options it was made with: adding IAMF to a job that has its
@@ -914,6 +955,7 @@ pub(crate) mod tests {
         SeparateState {
             signature: "sig".into(),
             elements: vec!["10".into()],
+            made_with: Vec::new(),
             lkfs,
             identical: None,
         }
@@ -1024,6 +1066,42 @@ pub(crate) mod tests {
             ..Pairs::ALL
         };
         assert_eq!(current.resume_at(Some(&before)), Some(Step::SeparateDub));
+    }
+
+    /// The stems a run finds made keep the settings they were made with,
+    /// whatever this one would have made them with.
+    #[test]
+    fn stems_kept_keep_their_settings() {
+        let batch = |batch_size| Inference {
+            batch_size,
+            ..Inference::default()
+        };
+        let made_with = |batch_size, elements: &[&str]| MadeWith {
+            inference: batch(batch_size),
+            elements: elements.iter().map(|e| e.to_string()).collect(),
+        };
+        let mut previous = manifest();
+        previous.inference = batch(4);
+        let recorded = SeparateState {
+            made_with: vec![made_with(8, &["10"])],
+            ..separated(-27.0)
+        };
+        previous.separate_original = Some(recorded.clone());
+        // One from before they were recorded: that run's own settings.
+        previous.separate_dub = Some(separated(-20.0));
+        let text = serde_json::to_string(&previous).unwrap();
+        let previous: Manifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(previous.separate_original, Some(recorded.clone()));
+
+        let mut next = manifest();
+        next.inference = batch(1);
+        assert_eq!(next.resume_at(Some(&previous)), None);
+        next.carry_over(&previous);
+        assert_eq!(next.separate_original, Some(recorded));
+        let dub = next.separate_dub.unwrap();
+        assert_eq!(dub.made_with, [made_with(4, &["10"])]);
+        assert!(dub.knows_its_settings());
+        assert!(!separated(-20.0).knows_its_settings());
     }
 
     #[test]

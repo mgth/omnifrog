@@ -53,7 +53,7 @@
 use crate::config::{Config, Pairs, Remote};
 use crate::depth;
 use crate::extract;
-use crate::job::{Job, Step};
+use crate::job::{Job, MadeWith, Step};
 use crate::loudness::{self, Voice};
 use crate::master::{Keyframe, MasterSet, Trajectories};
 use crate::models::{self, Model};
@@ -73,8 +73,10 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod follow;
+mod record;
 use follow::Machine;
 pub use follow::{Followed, Follower, Handed, follows, follows_dub};
+use record::Record;
 
 /// What another separation of this run still holds on each machine — the
 /// workers that followed the dub during the extraction, between the
@@ -107,6 +109,8 @@ pub struct Separated {
     /// What was separated, in order: an element's identifier or a
     /// channel's name.
     pub elements: Vec<String>,
+    /// What they were made with, whichever run and machine made them.
+    pub made_with: Vec<MadeWith>,
     /// How many of them a previous run had already done.
     pub resumed: usize,
     /// BS.1770 loudness of the mix of voices, or 0 when it could not be
@@ -256,8 +260,10 @@ fn original_with(
         "the original's dialogue: {}",
         report(&measure)
     )));
+    let elements: Vec<String> = elements.iter().map(u32::to_string).collect();
     Ok(Separated {
-        elements: elements.iter().map(u32::to_string).collect(),
+        made_with: made_with(job, Stage::Original, &elements),
+        elements,
         resumed,
         lkfs: measure.or_unmeasured(),
     })
@@ -428,12 +434,24 @@ fn dub_with(
     )));
     Ok((
         Separated {
+            made_with: made_with(job, Stage::Dub, &wanted),
             elements: wanted,
             resumed,
             lkfs: measure.or_unmeasured(),
         },
         analysis,
     ))
+}
+
+/// What the elements of a finished separation were made with: what was
+/// written down as they were, else what the job already said of them.
+fn made_with(job: &Job, stage: Stage, elements: &[String]) -> Vec<MadeWith> {
+    let state = match stage {
+        Stage::Original => &job.manifest.separate_original,
+        Stage::Dub => &job.manifest.separate_dub,
+    };
+    let before = state.as_ref().map_or(&[][..], |state| &state.made_with);
+    Record::open(job, stage).made_with(elements, before)
 }
 
 /// The order the dub's channels are worked through: round the room from
@@ -511,9 +529,15 @@ impl Stage {
                 extract::MUSIC_AND_EFFECTS,
                 extract::ORIGINAL_VOICE,
                 "_pair_element_",
+                "_made_element",
             ],
-            Stage::Dub => &[extract::DUB_VOICE, "_pair_channel_"],
+            Stage::Dub => &[extract::DUB_VOICE, "_pair_channel_", "_made_channel"],
         }
+    }
+
+    /// The file that says what the stems were made with (see [`record`]).
+    fn record_name(self) -> String {
+        format!("_made_{}", self.kind())
     }
 
     /// Where a pass's stem is kept while the element it serves waits for
@@ -1353,6 +1377,7 @@ fn run(
             .iter()
             .all(|output| wav::frames(&kept(pass, output.stem)) > 0)
     };
+    let record = Record::open(job, stage);
     // The units that still need this pass.
     let serves = |pass: usize| -> Vec<usize> {
         (0..units.len())
@@ -1506,9 +1531,21 @@ fn run(
                     frames: sides.iter().map(|&u| frames[u]).min().unwrap_or(0),
                 }
             };
+            // What a machine is asked to run a pass with, written down before
+            // its outputs are.
+            let note = |device: usize, pass: usize| -> Result<()> {
+                let inference = match device {
+                    0 => config.inference,
+                    d => config.remotes[d - 1].inference(config.inference),
+                };
+                let served = serves(pass);
+                let served = served.iter().map(|&u| units[u].name.as_str());
+                record.add(served, &names[pass], inference)
+            };
             // What a pass's stems become: the outputs of the units it alone
             // serves, or stems kept aside for the ones estimated twice.
-            let finish = |pass: usize, stem: &Stems| -> Result<()> {
+            let finish = |device: usize, pass: usize, stem: &Stems| -> Result<()> {
+                note(device, pass)?;
                 let step = plan.passes[pass];
                 let from = |which: Stem| match which {
                     Stem::Voice => &stem.voice,
@@ -1593,7 +1630,7 @@ fn run(
                                     *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
                                     fraction(0, 0.0);
                                 },
-                                || true,
+                                || note(0, pass).map(|()| true),
                             ),
                             None => Err(Error::msg("the worker that followed it is gone")),
                         };
@@ -1693,7 +1730,7 @@ fn run(
                         if !shared.claim(0) {
                             return Ok(false);
                         }
-                        finish(pass, &separated[0])?;
+                        finish(0, pass, &separated[0])?;
                         done_in(0, pass, started);
                         Ok(true)
                     })();
@@ -1792,7 +1829,13 @@ fn run(
                                     *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
                                     fraction(device, 0.0);
                                 },
-                                || shared.claim(device),
+                                || {
+                                    let ours = shared.claim(device);
+                                    if ours {
+                                        note(device, pass)?;
+                                    }
+                                    Ok(ours)
+                                },
                             ),
                             None => Err(Error::msg("the worker that followed it is gone")),
                         };
@@ -1893,7 +1936,7 @@ fn run(
                     }
                     // Stems that do not make outputs are given back with
                     // the claim, and the pass is made here.
-                    finish(pass, &separated)?;
+                    finish(device, pass, &separated)?;
                     done_in(device, pass, started);
                     Ok(Made::Yes)
                 };
@@ -1923,7 +1966,7 @@ fn run(
                     if let Some(rest) = joined.rest {
                         rest.finish()?;
                     }
-                    finish(pass, &separated)
+                    finish(device, pass, &separated)
                 };
                 // A tail that fails is the remote's failure, as a pass's.
                 let settle = |tail: Tail, failures: &mut u32| {

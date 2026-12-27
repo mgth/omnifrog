@@ -2282,7 +2282,7 @@ impl Stream {
         frames: &[u64],
         mastered_at: u32,
         mut made: impl FnMut(f64),
-        claim: impl FnOnce() -> bool,
+        claim: impl FnOnce() -> Result<bool>,
     ) -> Result<bool> {
         let inputs: Vec<PathBuf> = self
             .sides
@@ -2312,7 +2312,7 @@ impl Stream {
                 return Err(Error::msg("the worker made nothing of a whole element"));
             }
         }
-        if !claim() {
+        if !claim()? {
             return Ok(false);
         }
         for grown in &mut self.outputs {
@@ -3218,7 +3218,7 @@ mod tests {
             let mut found: Outputs = fs::read_dir(job.separate_dir())
                 .unwrap()
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_file())
+                .filter(|p| p.extension().is_some_and(|e| e == "wav"))
                 .map(|p| {
                     (
                         p.file_name().unwrap().to_string_lossy().into_owned(),
@@ -4720,6 +4720,21 @@ mod tests {
         });
         assert!(traced, "{}", said.lines());
         same(&followed, &whole);
+        // What it followed is said to be made with its own batch size.
+        let elements: Vec<String> = (10..14).map(|id| id.to_string()).collect();
+        let made =
+            super::super::Record::open(&bench.job("followed", Pairs::default()), Stage::Original)
+                .made_with(&elements, &[]);
+        let batch_of = |element: &str| {
+            let of: Vec<u32> = made
+                .iter()
+                .filter(|group| group.elements.iter().any(|e| e == element))
+                .map(|group| group.inference.batch_size)
+                .collect();
+            of
+        };
+        assert_eq!((batch_of("10"), batch_of("11")), (vec![1], vec![8]));
+        assert!(elements.iter().all(|e| batch_of(e).len() == 1), "{made:?}");
         // Every input and stem carried there went once it had served.
         assert_eq!(
             left_there(&bench, "in"),
@@ -5078,6 +5093,58 @@ mod tests {
         assert_eq!(left_there(&bench, "out"), Vec::<String>::new(), "{log}");
     }
 
+    /// **What each element was made with.** The remote's batch size is its
+    /// own: the elements it made say so, and still do once a later run,
+    /// set otherwise, finds them made.
+    #[cfg(unix)]
+    #[test]
+    fn an_element_keeps_the_settings_of_the_machine_that_made_it() {
+        let mut bench = Bench::new("made-with");
+        let film = Film::objects(4, 60_000);
+        bench.config.remotes = vec![far_mock(&bench, &[])];
+        bench.config.remotes[0].batch_size = 4;
+        let (_, said) = beside_remotes(&bench, &film, &[], |said| made_there(said) >= 3, |_| {});
+        assert_eq!(made_there(&said), 3, "{}", said.lines());
+        let job = bench.job("beside", Pairs::default());
+        bench.config.inference.batch_size = 2;
+        bench.config.remotes[0].batch_size = 8;
+        let none = |_: Stop| -> Result<Worker> { panic!("nothing is left to make") };
+        let again = bench.separate_started(&job, None, &Beside::default(), &none, &quiet);
+        assert_eq!(again.resumed, 4);
+        let made = |batch: u32| -> &[String] {
+            again
+                .made_with
+                .iter()
+                .find(|group| group.inference.batch_size == batch)
+                .map_or(&[], |group| &group.elements)
+        };
+        assert_eq!(again.made_with.len(), 2, "{:?}", again.made_with);
+        assert_eq!((made(1).len(), made(4).len()), (1, 3));
+        for element in made(4) {
+            assert!(
+                said.any(&format!("  [{}] {element} done in ", remote::SHELL)),
+                "{element}: {}",
+                said.lines()
+            );
+        }
+        // One made again here is this run's.
+        let gone = made(4)[0].clone();
+        fs::remove_file(
+            job.separate_dir()
+                .join(format!("{}{gone}.wav", extract::ORIGINAL_VOICE)),
+        )
+        .unwrap();
+        bench.config.remotes.clear();
+        let again = bench.separate(&job, None, &Beside::default(), &[], &quiet);
+        let of_two: Vec<_> = again
+            .made_with
+            .iter()
+            .filter(|group| group.inference.batch_size == 2)
+            .collect();
+        assert_eq!(of_two.len(), 1, "{:?}", again.made_with);
+        assert_eq!(of_two[0].elements, [gone]);
+    }
+
     /// **A remote's pairs, and the centre made twice.** The dub in pairs,
     /// its centre beside its left and its right: the remote makes two of
     /// the three passes, a block at a time. Each side of a pair's stems is
@@ -5109,13 +5176,14 @@ mod tests {
                 Some(start),
                 progress,
             )
-            .unwrap();
-            Bench::outputs(&job)
+            .map(|(done, _)| (Bench::outputs(&job), done.made_with))
+            .unwrap()
         };
         let now = |stop: Stop| Worker::start_command(mock(&[]), Some(stop), &quiet);
-        let alone = dub(&bench, "here", &now, &quiet);
+        let (alone, _) = dub(&bench, "here", &now, &quiet);
         assert!(alone.iter().any(|(name, _)| name == "voix_C.wav"));
         bench.config.remotes = vec![far_mock(&bench, &[])];
+        bench.config.remotes[0].batch_size = 4;
         let said = Arc::new(Said::default());
         let progress = said.progress();
         let late = |stop: Stop| {
@@ -5125,8 +5193,13 @@ mod tests {
             }
             Worker::start_command(mock(&[]), Some(stop), &quiet)
         };
-        let beside = dub(&bench, "beside", &late, &progress);
+        let (beside, made) = dub(&bench, "beside", &late, &progress);
         same(&beside, &alone);
+        // Two of the three passes there, and every channel's settings known.
+        assert_eq!(made.len(), 2, "{made:?}");
+        for channel in channels.iter().filter(|name| *name != "LFE") {
+            assert!(made.iter().any(|group| group.elements.contains(channel)));
+        }
         assert_eq!(made_there(&said), 2, "{}", said.lines());
         assert!(!said.any("instead"), "{}", said.lines());
         assert_eq!(left_there(&bench, "in"), Vec::<String>::new());

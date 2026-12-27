@@ -388,6 +388,7 @@ fn run_logged(
                 job.manifest.separate_original = Some(SeparateState {
                     signature,
                     elements: done.elements,
+                    made_with: done.made_with,
                     lkfs: done.lkfs,
                     identical: None,
                 });
@@ -416,6 +417,7 @@ fn run_logged(
                 job.manifest.separate_dub = Some(SeparateState {
                     signature,
                     elements: done.elements,
+                    made_with: done.made_with,
                     lkfs: done.lkfs,
                     identical: Some(analysis.identical),
                 });
@@ -884,6 +886,7 @@ fn claim(job: &mut Job, stage: separate::Stage, signature: &str) -> Result<()> {
     *state = Some(SeparateState {
         signature: signature.to_string(),
         elements: Vec::new(),
+        made_with: Vec::new(),
         lkfs: 0.0,
         identical: None,
     });
@@ -1718,6 +1721,7 @@ mod tests {
         m.separate_dub = Some(SeparateState {
             signature: String::new(),
             elements: ["L", "C", "R", "Rss", "Lss"].map(String::from).to_vec(),
+            made_with: Vec::new(),
             lkfs: 0.0,
             identical: Some(false),
         });

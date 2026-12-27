@@ -257,8 +257,9 @@ The track is written beside the film unless `--out DIR` says otherwise, as
 `<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`: one dotted segment after the film's name, so
 everything before the last dot is still the film. It carries, as tags of the track,
 `OMNIFROG_DATE`, `OMNIFROG_MODELS`, `OMNIFROG_MANIFEST` (the job's parameters and measurements,
-without a path from the machine that made it: a path given in an encoder's options is there as its
-file name alone) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
+without a path or a host name from the machines that made it: a path given in an encoder's options
+is there as its file name alone; `made_with` gives the elements each set of model settings, batch
+size included, was used on, by whichever run made them) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
 attachments, the new track (default), the original, and the dub as it was. With several encoders
 there is an `.mka` for each, or all their tracks in the one `.mkv` ([above](#several-formats-from-one-run)). A source whose audio
 starts after its picture — a disc remux can start it two seconds in — has the new track shifted by
@@ -272,7 +273,8 @@ A run is a job: one directory per film under the working directory, `<film>.omni
   depth the original was mastered at: the separation fills all 24 bits, and a lossless coder would
   carry every one),
   `voixvo_<id>.wav` (the dialogue taken out of it, kept to be measured), `voix_<channel>.wav` (the
-  dialogue of one of the dub's channels), and `voices.txt`, the report the placement was decided on;
+  dialogue of one of the dub's channels), `_made_element.json` and `_made_channel.json`, what each
+  was separated with, and `voices.txt`, the report the placement was decided on;
 - `3.master/` — the re-voiced master set `vf.atmos` and its metadata (the original's, with one
   static object per voice), `voice_<id>.wav` (each voice at its level, its duplicates cancelled), the stream `vf.thd`
   (`vf-dee.thd` from Dee, `vf.ec3` for E-AC-3, `vf-dts.mka` for DTS:X, `vf.mka` for IAMF, `vf-bed.mka` with the voices on the bed), and the encoder's log with the exact command at its head;
