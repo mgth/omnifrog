@@ -102,6 +102,14 @@ impl Tool {
         }
     }
 
+    /// Whether a failed answer to the version flag means the program does
+    /// not work. Wine's does: a launcher whose loader or installation is
+    /// broken starts, says so and fails. The others are only asked what
+    /// they are, and one that will not say may still do its work.
+    fn must_answer_its_version(self) -> bool {
+        self == Tool::Wine
+    }
+
     /// The argument that makes the program print its version, if it has one.
     fn version_flag(self) -> Option<&'static str> {
         match self {
@@ -140,6 +148,7 @@ pub fn starts(path: &Path, tool: Tool) -> Result<()> {
         Some(why) => why.to_string(),
         None => match version(path, tool) {
             Version::CannotStart(why) => format!("cannot start: {why}"),
+            Version::Failed(why) => format!("does not work: {why}"),
             Version::Started(_) | Version::NotAsked => return Ok(()),
         },
     };
@@ -217,6 +226,9 @@ pub enum Version {
     NotAsked,
     /// It could not be started at all, and why.
     CannotStart(String),
+    /// It started and failed at a question it has to answer, and what it
+    /// said of it.
+    Failed(String),
 }
 
 /// Why a program that is not started here could not be: on Unix, a file
@@ -256,6 +268,14 @@ pub fn version(path: &Path, tool: Tool) -> Version {
                 .unwrap_or_default()
                 .to_string(),
         ),
+        Ok(out) if tool.must_answer_its_version() => {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said = said.lines().map(str::trim).find(|l| !l.is_empty());
+            Version::Failed(match said {
+                Some(said) => format!("`{flag}` failed ({}): {said}", out.status),
+                None => format!("`{flag}` failed ({})", out.status),
+            })
+        }
         Ok(_) => Version::Started(String::new()),
     }
 }
@@ -303,6 +323,34 @@ mod tests {
         mode(&native, 0o755);
         assert_eq!(version(&native, Tool::Dee), Version::NotAsked);
         starts(&native, Tool::Dee).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A launcher that starts and fails: a Wine whose loader is missing.
+    /// As Wine it does not work; under another tool's name the same answer
+    /// is only a version not told.
+    #[test]
+    fn a_wine_that_fails_at_its_version_does_not_work() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-wine-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wine = dir.join("wine");
+        std::fs::write(&wine, "#!/bin/sh\necho no loader >&2\nexit 127\n").unwrap();
+        std::fs::set_permissions(&wine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Version::Failed(why) = version(&wine, Tool::Wine) else {
+            panic!("a Wine that fails passed for one that works");
+        };
+        assert!(why.contains("127") && why.contains("no loader"), "{why}");
+        let refused = starts(&wine, Tool::Wine).unwrap_err().to_string();
+        assert!(
+            refused.contains("`wine`") && refused.contains("no loader"),
+            "{refused}"
+        );
+        assert_eq!(
+            version(&wine, Tool::Ffmpeg),
+            Version::Started(String::new())
+        );
+        starts(&wine, Tool::Ffmpeg).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

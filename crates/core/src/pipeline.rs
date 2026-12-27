@@ -2166,6 +2166,9 @@ exit 1"#,
         fs::write(&library, "").unwrap();
         fs::write(&text, "not a program").unwrap();
         let windows = fakes.tools.script("dee.exe", "exit 1");
+        let broken = fakes
+            .tools
+            .script("wine-broken", "echo no loader >&2\nexit 127");
         // Programs that start, and are no harlettizer to encode with: one
         // from before the overlay, and one that fails at whatever is asked.
         let old = fakes.tools.script(
@@ -2227,6 +2230,8 @@ exit 127"#,
             (Encoder::Dee, "dee", dee, &text, "not executable"),
             (Encoder::Dee, "wine", wine, &gone, "not configured"),
             (Encoder::Dee, "wine", wine, &text, "cannot start"),
+            // A Wine that starts and fails, its loader missing.
+            (Encoder::Dee, "wine", wine, &broken, "no loader"),
         ] {
             fakes.config.tools = whole.clone();
             fakes.config.tools.dee = Some(windows.clone());
