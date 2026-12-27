@@ -19,7 +19,8 @@ use crate::models::Model;
 use crate::probe::{AudioTrack, Media};
 use crate::text;
 use crate::{Error, NAME, Result, VERSION};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -258,6 +259,27 @@ impl ExtractState {
     }
 }
 
+/// The batch size of a manifest that does not state one: the model's own,
+/// which is what ran before 1 became the default of a new configuration.
+const BATCH_BEFORE: u32 = 0;
+
+/// What a manifest from before the settings were in it ran.
+fn inference_before() -> Inference {
+    Inference {
+        batch_size: BATCH_BEFORE,
+        ..Inference::msst()
+    }
+}
+
+/// The settings as a manifest holds them, an older one without a batch size.
+fn inference_of<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Inference, D::Error> {
+    let mut written = serde_json::Map::deserialize(d)?;
+    written
+        .entry("batch_size")
+        .or_insert_with(|| BATCH_BEFORE.into());
+    serde_json::from_value(Value::Object(written)).map_err(D::Error::custom)
+}
+
 fn default_iamf_bitrate() -> u32 {
     DEFAULT_IAMF_BITRATE
 }
@@ -322,7 +344,7 @@ pub struct Manifest {
     /// stems were made with is in [`SeparateState::made_with`]. Absent from
     /// a manifest written before it existed, which ran MSST. The worker may still have fallen
     /// back to MSST for a model pymss cannot load, as its log says.
-    #[serde(default = "Inference::msst")]
+    #[serde(default = "inference_before", deserialize_with = "inference_of")]
     pub inference: Inference,
     /// What the run encodes with, a track for each: `"hz"` for one, as a
     /// manifest always said it, `["hz", "iamf"]` for several.
@@ -1123,6 +1145,55 @@ pub(crate) mod tests {
         assert_eq!(dub.made_with, [made_with(4, &["10"])]);
         assert!(dub.knows_its_settings());
         assert!(!separated(-20.0).knows_its_settings());
+    }
+
+    /// A manifest that states no batch size ran the model's own, whatever a
+    /// new configuration starts from: its stems are said to be made so,
+    /// finished or not.
+    #[test]
+    fn a_manifest_without_a_batch_size_ran_the_model_s_own() {
+        let mut old = manifest();
+        old.separate_original = Some(separated(-27.0));
+        old.separate_dub = Some(SeparateState {
+            elements: Vec::new(),
+            ..separated(0.0)
+        });
+        let old = serde_json::to_value(old).unwrap();
+        let read = |edit: &dyn Fn(&mut serde_json::Map<String, Value>)| -> Manifest {
+            let mut value = old.clone();
+            edit(value.as_object_mut().unwrap());
+            serde_json::from_str(&value.to_string()).unwrap()
+        };
+        let none = read(&|manifest| {
+            manifest.remove("inference");
+        });
+        let without = read(&|manifest| {
+            manifest.insert(
+                "inference".into(),
+                serde_json::json!({"engine": "pymss", "overlap": 35}),
+            );
+        });
+        let stated = read(&|_| {});
+        let model_s_own = |inference| Inference {
+            batch_size: 0,
+            ..inference
+        };
+        let pymss = Inference {
+            overlap: 35,
+            ..Inference::default()
+        };
+        for (previous, expected) in [
+            (none, model_s_own(Inference::msst())),
+            (without, model_s_own(pymss)),
+            (stated, Inference::default()),
+        ] {
+            assert_eq!(previous.inference, expected);
+            let mut next = manifest();
+            next.carry_over(&previous);
+            let original = next.separate_original.unwrap();
+            assert_eq!(original.settings_of("10"), Some(expected));
+            assert_eq!(next.separate_dub.unwrap().unrecorded, Some(expected));
+        }
     }
 
     #[test]
