@@ -67,7 +67,7 @@ use crate::config::{Config, Engine, Inference, Remote};
 use crate::models::{Local, Model};
 use crate::progress::{Event, Progress};
 use crate::remote::{self, Seat, Ssh};
-use crate::run::Stop;
+use crate::run::{Pulse, Stop};
 use crate::{Error, Result, wav};
 use std::collections::VecDeque;
 use std::fs;
@@ -287,6 +287,8 @@ pub struct Worker {
     /// Raised, the worker is killed wherever it is: another device made its
     /// pass first, or the step is over.
     stop: Option<Stop>,
+    /// Beats as it advances: its connection's, for one on another machine.
+    pulse: Pulse,
     /// The process was killed rather than left to end. Its streams may then
     /// stay open for a while — held by what it started, or by ssh's master
     /// connection — so the threads reading them are not waited for.
@@ -828,6 +830,10 @@ impl Worker {
             }
         }));
         let stdin = child.stdin.take();
+        let pulse = remote
+            .as_ref()
+            .map(|far| far.ssh.pulse().clone())
+            .unwrap_or_default();
         Ok(Self {
             child,
             stdin,
@@ -841,6 +847,7 @@ impl Worker {
             program,
             remote,
             stop,
+            pulse,
             killed: false,
             engine: None,
         })
@@ -849,6 +856,11 @@ impl Worker {
     /// Whether this worker was told to stop.
     pub fn stopped(&self) -> bool {
         self.stop.as_ref().is_some_and(Stop::raised)
+    }
+
+    /// When it last advanced or, on another machine, a transfer moved.
+    pub(crate) fn pulse(&self) -> &Pulse {
+        &self.pulse
     }
 
     /// The next word, waiting up to `limit` for it, and no longer than the
@@ -1065,8 +1077,20 @@ impl Worker {
     /// The worker's words about the request it was sent, until its `FIN`
     /// (see [`Worker::request`]).
     fn answer(&mut self, mut on: impl FnMut(Word)) -> Result<()> {
+        // How far into this request it said it was: saying the same again
+        // is no advance, and less than before is a separation begun again.
+        let mut said = None;
         loop {
-            match self.next(QUIET_TIMEOUT) {
+            let word = self.next(QUIET_TIMEOUT);
+            match &word {
+                Ok(Word::Fraction(f)) if said != Some(*f) => {
+                    said = Some(*f);
+                    self.pulse.beat();
+                }
+                Ok(Word::Finished) => self.pulse.beat(),
+                _ => {}
+            }
+            match word {
                 Ok(Word::Finished) => return Ok(()),
                 Ok(Word::Other(line)) => {
                     if let Some(frames) = line.strip_prefix("PRIME ") {

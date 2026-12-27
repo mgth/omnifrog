@@ -572,12 +572,12 @@ The dub step continues with that worker, including its partial channel and the f
 blocks. The original takes priority again at the next block if a remote returns a pass.
 This overlap requires pymss and a dub processed one channel at a time.
 
-**Recovery.** This machine starts a second copy of a remote pass after a minute without
-progress (two minutes for a pass begun during extraction). The first copy to finish keeps its
-outputs. A remote that does not answer what it is within two minutes is left out, a transfer that
-moves no byte for a minute fails, and when the step ends or fails everything still running over
-SSH is stopped. Over there, a worker whose connection went is stopped within ten seconds, so the
-card and the lock are free again.
+**Recovery.** This machine starts a second copy of a remote pass after a minute in which nothing
+moved there, neither the worker nor a transfer (two minutes for a pass begun during extraction). The
+first copy to finish keeps its outputs. A remote that does not answer what it is within two minutes
+is left out, a transfer that moves no byte for a minute fails, and when the step ends or fails
+everything still running over SSH is stopped. Over there, a worker whose connection went is stopped
+within ten seconds, so the card and the lock are free again.
 
 The inputs go there and the stems come back over SSH, through the connection the first command
 opens and keeps (on Unix). Use the same build on all machines, as the worker protocol changed. Under

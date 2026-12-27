@@ -59,7 +59,7 @@ use crate::master::{Keyframe, MasterSet, Trajectories};
 use crate::models::{self, Model};
 use crate::progress::{Event, Progress};
 use crate::remote::{self, Seat, Ssh};
-use crate::run::Stop;
+use crate::run::{Pulse, Stop};
 use crate::wav;
 use crate::worker::{
     Grid, Joined, Last, Lock, REST_SUFFIX, Started, Stems, VOICE_SUFFIX, Whole, Worker,
@@ -789,7 +789,8 @@ pub fn mode_dub(pairs: Pairs) -> &'static str {
 const BUSY_RETRY: Duration = Duration::from_secs(60);
 /// Failures in a row after which a remote is left out of the step.
 const REMOTE_FAILURES: u32 = 2;
-/// Restart an ordinary pass locally after a minute without progress.
+/// Restart an ordinary pass locally after a minute in which nothing moved
+/// on the remote that has it ([`Pulse`]).
 /// A remote finishing work from extraction gets longer, since restarting
 /// that pass would also throw away the blocks it has already made.
 const STALL: Duration = if cfg!(test) {
@@ -805,7 +806,7 @@ const TAIL_PATIENCE: Duration = if cfg!(test) {
 
 /// The passes still to make, shared by this machine (0) and the remotes.
 /// The local worker can advance the dub while the last remote passes
-/// progress. On a stall, whichever copy finishes first claims the pass.
+/// go on. On a stall, whichever copy finishes first claims the pass.
 struct Shared {
     stall: Duration,
     queue: Mutex<Queue>,
@@ -835,6 +836,8 @@ struct Queue {
     /// Per device: the passes it followed during the extraction and has not
     /// begun yet ([`Shared::begin`]).
     pending: Vec<usize>,
+    /// Per device: what beats while it works ([`Shared::listen`]).
+    pulses: Vec<Vec<Pulse>>,
     /// Passes this run has to make.
     total: usize,
     /// Passes taken in this run, for « pair 3/12 ».
@@ -849,11 +852,22 @@ struct Queue {
 #[derive(Debug, Clone, Copy)]
 struct Run {
     pass: usize,
-    /// How far into it the device is.
+    /// The furthest into it the device said it was: what is shown, and not
+    /// whether it still moves — a pass begun again there starts over.
     fraction: f64,
-    last_progress: Instant,
+    since: Instant,
     /// How long it is left to the device before another makes it again.
     patience: Duration,
+}
+
+impl Queue {
+    /// When `device`, on `run`, was last seen to move.
+    fn moved(&self, device: usize, run: &Run) -> Instant {
+        self.pulses[device]
+            .iter()
+            .filter_map(Pulse::last)
+            .fold(run.since, Instant::max)
+    }
 }
 
 /// A pass a device takes.
@@ -881,6 +895,7 @@ impl Shared {
                 claimed: vec![None; passes],
                 numbers: vec![0; passes],
                 pending: vec![0; devices],
+                pulses: vec![Vec::new(); devices],
                 taken: 0,
                 finished: 0,
                 failed: None,
@@ -899,6 +914,12 @@ impl Shared {
     /// What stops `device`'s programs.
     fn stop(&self, device: usize) -> Stop {
         self.stops[device].clone()
+    }
+
+    /// `pulse` beats while `device` works: its connection's, and that of the
+    /// worker it was handed on, which transfers begun before still go by.
+    fn listen(&self, device: usize, pulse: &Pulse) {
+        self.queue().pulses[device].push(pulse.clone());
     }
 
     /// The next pass for `device`; `None` when the step is over or failed,
@@ -940,18 +961,20 @@ impl Shared {
                 return None;
             }
             let now = Instant::now();
-            let others: Vec<(usize, Run)> = queue
+            // Each with when it was last seen to move.
+            let others: Vec<(usize, Run, Instant)> = queue
                 .running
                 .iter()
                 .enumerate()
                 .filter_map(|(d, run)| run.map(|run| (d, run)))
                 .filter(|(d, run)| *d != device && queue.claimed[run.pass].is_none())
+                .map(|(d, run)| (d, run, queue.moved(d, &run)))
                 .collect();
             let oldest = others
                 .iter()
-                .filter(|(_, run)| now >= run.last_progress + run.patience)
-                .min_by_key(|(_, run)| run.last_progress);
-            if let Some(&(beside, run)) = oldest {
+                .filter(|(_, run, moved)| now >= *moved + run.patience)
+                .min_by_key(|(_, _, moved)| *moved);
+            if let Some(&(beside, run, _)) = oldest {
                 return Some(self.start(&mut queue, device, run.pass, Some(beside)));
             }
             if queue.running.iter().all(Option::is_none)
@@ -971,7 +994,7 @@ impl Shared {
             }
             let soonest = others
                 .iter()
-                .map(|(_, run)| (run.last_progress + run.patience).saturating_duration_since(now))
+                .map(|(_, run, moved)| (*moved + run.patience).saturating_duration_since(now))
                 .min();
             queue = match soonest {
                 Some(left) => {
@@ -998,7 +1021,7 @@ impl Shared {
         queue.running[device] = Some(Run {
             pass,
             fraction: 0.0,
-            last_progress: Instant::now(),
+            since: Instant::now(),
             patience: self.stall,
         });
         queue.stop_once_written[device] = false;
@@ -1010,23 +1033,13 @@ impl Shared {
         }
     }
 
-    /// A followed block is credited to the tails total separately.
-    fn tail_progress(&self, device: usize) {
-        if let Some(run) = &mut self.queue().running[device] {
-            run.last_progress = Instant::now();
-        }
-    }
-
     /// `device` is this far into its pass; returns the passes done in this
     /// run, the ones under way counted by their fraction — a pass two
     /// devices are on, once, as far as the further one.
     fn at(&self, device: usize, fraction: f64) -> f64 {
         let mut queue = self.queue();
-        if let Some(run) = &mut queue.running[device]
-            && fraction > run.fraction
-        {
-            run.last_progress = Instant::now();
-            run.fraction = fraction;
+        if let Some(run) = &mut queue.running[device] {
+            run.fraction = run.fraction.max(fraction);
         }
         let runs: Vec<Run> = queue.running.iter().flatten().copied().collect();
         let under_way: f64 = runs
@@ -1725,6 +1738,7 @@ fn run(
                 let who = &remote.host;
                 let ssh = Ssh::new(who).stopped_by(shared.stop(device));
                 let stop = ssh.stop().clone();
+                shared.listen(device, ssh.pulse());
                 let mut failures = 0;
                 let mut said_busy = false;
                 let mut peak: Option<f64> = None;
@@ -1750,6 +1764,7 @@ fn run(
                 if let Some(mut began) = began {
                     if let Some(mut running) = began.take_worker() {
                         running.set_stop(Some(stop.clone()));
+                        shared.listen(device, running.pulse());
                         worker = Some(Box::new(running));
                     }
                     for stream in began.streams() {
@@ -1775,9 +1790,6 @@ fn run(
                                 mastered_at,
                                 |made| {
                                     *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
-                                    if made > 0.0 {
-                                        shared.tail_progress(device);
-                                    }
                                     fraction(device, 0.0);
                                 },
                                 || shared.claim(device),
@@ -2396,23 +2408,31 @@ mod tests {
     }
 
     #[test]
-    fn only_forward_progress_extends_the_stall_deadline() {
+    fn a_pass_begun_again_keeps_its_device_while_it_moves() {
         let shared = Shared::new([0].into(), 1, 2);
+        let pulse = Pulse::default();
+        shared.listen(1, &pulse);
         assert_eq!(shared.take(1, false), next(0, 1));
-        shared.queue().running[1].as_mut().unwrap().last_progress -= STALL;
-        shared.at(1, 0.5);
-        let mut blocks = 0;
+        shared.at(1, 0.8);
+        // Its time is out, but for what moved since.
+        shared.queue().running[1].as_mut().unwrap().since -= STALL;
+        pulse.beat();
+        let mut looks = 0;
         let took = shared.take_or_advance(0, true, None, || {
-            blocks += 1;
-            // Advancing the dub must leave the queue unlocked. The remote
-            // stops making progress and repeats its last fraction.
-            shared.queue().running[1].as_mut().unwrap().last_progress -= STALL;
-            shared.at(1, 0.3);
-            shared.at(1, 0.5);
-            true
+            looks += 1;
+            // Begun again there, it is behind what it had made: what is
+            // shown stays, and it is left to it.
+            if looks < 5 {
+                pulse.beat();
+            }
+            assert_eq!(shared.at(1, 0.1 * f64::from(looks)), 0.8);
+            looks < 5
         });
-        assert_eq!(blocks, 1);
+        // Nothing moved after the fourth: once the patience is out, it is
+        // made here, whatever fraction was said.
+        assert_eq!(looks, 5);
         assert_eq!(took, again(0, 1, 1));
+        assert!(pulse.last().unwrap().elapsed() >= STALL);
     }
 
     #[test]

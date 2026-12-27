@@ -2408,6 +2408,10 @@ mod tests {
     /// `<base>:<block>`, `*` for any: the block the mock hangs on, as a GPU
     /// that stalls.
     const MOCK_HANG: &str = "OMNIFROG_MOCK_HANG";
+    /// `<base>:<block>`, `*` for any: the block the mock is slow on, longer
+    /// than another machine waits for one that stalled, and says how far it
+    /// is all along; `whole`, every whole separation.
+    const MOCK_CREEP: &str = "OMNIFROG_MOCK_CREEP";
     /// Set, the mock does not follow: it refuses `GRID`, as MSST or a CPU
     /// does.
     const MOCK_WHOLE_ONLY: &str = "OMNIFROG_MOCK_WHOLE_ONLY";
@@ -2574,6 +2578,7 @@ mod tests {
         let args: Vec<String> = std::env::args().collect();
         let fail = std::env::var(MOCK_FAIL).ok();
         let hang = std::env::var(MOCK_HANG).ok();
+        let creep = std::env::var(MOCK_CREEP).ok();
         let whole_only = std::env::var_os(MOCK_WHOLE_ONLY).is_some();
         let hold = std::env::var_os(MOCK_HOLD).is_some();
         let log = std::env::var_os(MOCK_LOG).map(PathBuf::from);
@@ -2611,6 +2616,14 @@ mod tests {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{line}");
             let _ = out.flush();
+        };
+        // Never past a half: after most of an element in blocks, a whole one
+        // is behind them from its first word to its last.
+        let crept = || {
+            for step in 1..=10 {
+                std::thread::sleep(super::super::TAIL_PATIENCE / 8);
+                say(&format!("GLOB {}", f64::from(step) / 20.0));
+            }
         };
         // The test harness has printed « test …mock_worker ... » with no end
         // of line: this one ends it, so that what follows is on lines of its
@@ -2710,6 +2723,9 @@ mod tests {
                     {
                         await_file(flag);
                     }
+                    if creep.as_deref() == Some("whole") {
+                        crept();
+                    }
                     for input in &fields[2..] {
                         let format =
                             wav::read_header(Path::new(input)).map_err(|e| e.to_string())?;
@@ -2786,6 +2802,9 @@ mod tests {
                     }
                     if hits(&hang, base, k) {
                         std::thread::sleep(Duration::from_secs(600));
+                    }
+                    if hits(&creep, base, k) {
+                        crept();
                     }
                     let from = k * STEP;
                     let ready = held >= from + STEP + AHEAD;
@@ -4854,6 +4873,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_remote_slow_on_what_it_followed_is_not_stalled() {
+        let mut bench = Bench::new("far-creeps");
+        let film = Film::objects(4, 60_000);
+        let whole = bench.whole(&film, Pairs::default());
+        // Its last block, after the extraction, takes longer than the
+        // patience a followed element has, and says how far it is.
+        bench.config.remotes = vec![far_mock(&bench, &[(MOCK_CREEP, "11:7".to_string())])];
+        let (_, followed, said) = follow(
+            &bench,
+            &film,
+            Pairs::default(),
+            Vec::new(),
+            2_000,
+            Duration::from_millis(2),
+            true,
+        );
+        let far = remote::SHELL;
+        assert!(
+            said.any(&format!("[{far}] element 11 (7 of its 8 blocks made)")),
+            "{}",
+            said.lines()
+        );
+        assert!(!said.any("(11) again, beside"), "{}", said.lines());
+        same(&followed, &whole);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_remote_that_hangs_during_the_extraction_is_let_go_when_it_ends() {
         let mut bench = Bench::new("far-stalls");
         let film = Film::objects(4, 60_000);
@@ -5111,6 +5158,30 @@ mod tests {
         assert!(!said.any("made here instead"), "{}", said.lines());
         assert_eq!(left_there(&bench, "in"), Vec::<String>::new());
         assert_eq!(left_there(&bench, "out"), Vec::<String>::new());
+    }
+
+    /// **A remote that begins an element again, whole, late in its blocks.**
+    /// It stays behind what its blocks had made for longer than a stall, and
+    /// moves all along: this machine, with nothing else to make, leaves it
+    /// the element.
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_that_makes_an_element_whole_after_its_blocks_is_not_stalled() {
+        let mut bench = Bench::new("far-creeps-whole");
+        let film = Film::objects(2, 60_000);
+        let whole = bench.whole(&film, Pairs::default());
+        let env = [
+            (MOCK_FAIL, "*:6".to_string()),
+            (MOCK_CREEP, "whole".to_string()),
+        ];
+        bench.config.remotes = vec![far_mock(&bench, &env)];
+        let fell_back = "separated whole there instead";
+        let (outputs, said) =
+            beside_remotes(&bench, &film, &[], |said| said.any(fell_back), |_| {});
+        same(&outputs, &whole);
+        assert!(said.any(fell_back), "{}", said.lines());
+        assert!(!said.any("again, beside"), "{}", said.lines());
+        assert!(made_there(&said) >= 1, "{}", said.lines());
     }
 
     /// **A remote whose worker dies under a block of a whole pass**, and

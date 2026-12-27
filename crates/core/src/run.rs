@@ -9,9 +9,9 @@ use crate::{Error, Result};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,24 @@ impl Stop {
 
     pub fn raised(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// When something last moved: bytes of a transfer, a worker further into
+/// what it was asked. It says that a machine is alive, not how far it is: a
+/// pass begun again goes back in what it made, and moves all the same.
+/// Clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct Pulse(Arc<Mutex<Option<Instant>>>);
+
+impl Pulse {
+    pub fn beat(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+
+    /// `None` when nothing moved yet.
+    pub fn last(&self) -> Option<Instant> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 

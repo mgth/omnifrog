@@ -67,7 +67,7 @@
 use crate::config::{Config, Inference};
 use crate::models::{self, Model};
 use crate::progress::Event;
-use crate::run::Stop;
+use crate::run::{Pulse, Stop};
 use crate::worker::{self, Lock};
 use crate::{Error, Result};
 use std::fs;
@@ -171,6 +171,9 @@ pub struct Ssh {
     /// Raised, every command under way through this one is killed: the step
     /// is over, or another device made the pass first.
     stop: Stop,
+    /// Beats as the transfers move, and as the worker reached through this
+    /// connection advances.
+    pulse: Pulse,
     /// The agent's socket, given to ssh when this process has no
     /// `SSH_AUTH_SOCK` (see [`agent`]).
     agent: Option<PathBuf>,
@@ -190,6 +193,7 @@ impl Ssh {
             host: host.to_string(),
             control,
             stop: Stop::new(),
+            pulse: Pulse::default(),
             agent,
         }
     }
@@ -202,6 +206,19 @@ impl Ssh {
 
     pub fn stop(&self) -> &Stop {
         &self.stop
+    }
+
+    /// When something last moved through this connection or a clone of it.
+    pub fn pulse(&self) -> &Pulse {
+        &self.pulse
+    }
+
+    /// What a transfer moves, counted from nothing.
+    fn moved(&self) -> Arc<Moved> {
+        Arc::new(Moved {
+            bytes: AtomicU64::new(0),
+            pulse: self.pulse.clone(),
+        })
     }
 
     /// `ssh` running `line` in the remote's shell; the streams are the
@@ -311,14 +328,14 @@ impl Ssh {
             .spawn()
             .map_err(|e| self.failed("could not start", e.to_string()))?;
         let err = read_all(child.stderr.take());
-        let sent = Arc::new(AtomicU64::new(0));
+        let sent = self.moved();
         let feed = child.stdin.take().map(|mut stdin| {
             let sent = Arc::clone(&sent);
             // The pipe closes when the copy ends, which is the end of the
             // file for `cat` over there; a killed ssh ends the copy too.
             std::thread::spawn(move || copy_counting(&mut source, &mut stdin, &sent))
         });
-        let moved = || sent.load(Ordering::Relaxed);
+        let moved = || sent.bytes();
         let what = |detail: &str| format!("sending {}: {}", from.display(), detail.trim());
         // Killed, nothing more is waited for (see `run`).
         let status = self
@@ -348,12 +365,12 @@ impl Ssh {
             .spawn()
             .map_err(|e| self.failed("could not start", e.to_string()))?;
         let err = read_all(child.stderr.take());
-        let got = Arc::new(AtomicU64::new(0));
+        let got = self.moved();
         let drain = child.stdout.take().map(|mut stdout| {
             let got = Arc::clone(&got);
             std::thread::spawn(move || copy_counting(&mut stdout, &mut file, &got))
         });
-        let moved = || got.load(Ordering::Relaxed);
+        let moved = || got.bytes();
         let what = |detail: &str| format!("fetching {from}: {}", detail.trim());
         let outcome = match self.watch(&mut child, None, Some(&moved)) {
             // Killed, nothing more is waited for (see `run`).
@@ -398,7 +415,7 @@ impl Ssh {
             .spawn()
             .map_err(|e| self.failed("could not start", e.to_string()))?;
         let err = read_all(child.stderr.take());
-        let got = Arc::new(AtomicU64::new(0));
+        let got = self.moved();
         let drain = child.stdout.take().map(|stdout| {
             let count = Arc::clone(&got);
             std::thread::spawn(move || {
@@ -411,7 +428,7 @@ impl Ssh {
                 made
             })
         });
-        let moved = || got.load(Ordering::Relaxed);
+        let moved = || got.bytes();
         let what = |detail: &str| format!("fetching {from}: {}", detail.trim());
         // Killed, nothing more is waited for (see `run`).
         let status = self
@@ -938,23 +955,43 @@ fn joined(reader: Option<JoinHandle<String>>) -> String {
         .unwrap_or_default()
 }
 
+/// The bytes a transfer moved: what the watch of it sees move, each of them
+/// a beat of its connection's [`Pulse`].
+struct Moved {
+    bytes: AtomicU64,
+    pulse: Pulse,
+}
+
+impl Moved {
+    fn add(&self, bytes: usize) {
+        if bytes > 0 {
+            self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.pulse.beat();
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
 /// A stream that keeps `count` up to date with what was read of it: what
 /// the watch of a transfer sees move.
 struct Counted<R> {
     inner: R,
-    count: Arc<AtomicU64>,
+    count: Arc<Moved>,
 }
 
 impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buffer)?;
-        self.count.fetch_add(read as u64, Ordering::Relaxed);
+        self.count.add(read);
         Ok(read)
     }
 }
 
 /// `io::copy`, keeping `count` up to date as it goes.
-fn copy_counting(from: &mut impl Read, to: &mut impl Write, count: &AtomicU64) -> io::Result<u64> {
+fn copy_counting(from: &mut impl Read, to: &mut impl Write, count: &Moved) -> io::Result<u64> {
     let mut buffer = vec![0u8; 1 << 20];
     let mut total = 0;
     loop {
@@ -966,7 +1003,7 @@ fn copy_counting(from: &mut impl Read, to: &mut impl Write, count: &AtomicU64) -
         };
         to.write_all(&buffer[..n])?;
         total += n as u64;
-        count.store(total, Ordering::Relaxed);
+        count.add(n);
     }
     to.flush()?;
     Ok(total)
@@ -1225,11 +1262,13 @@ mod tests {
     #[test]
     fn a_copy_counts_what_it_moved_as_it_goes() {
         let data = vec![7u8; (1 << 20) * 3 + 5];
-        let count = AtomicU64::new(0);
+        let count = Ssh::new(SHELL).moved();
+        assert!(count.pulse.last().is_none());
         let mut out = Vec::new();
         let copied = copy_counting(&mut data.as_slice(), &mut out, &count).unwrap();
         assert_eq!(copied, data.len() as u64);
-        assert_eq!(count.load(Ordering::Relaxed), data.len() as u64);
+        assert_eq!(count.bytes(), data.len() as u64);
+        assert!(count.pulse.last().is_some());
         assert_eq!(out, data);
     }
 
