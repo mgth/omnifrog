@@ -460,6 +460,54 @@ pub fn require_iamf(config: &Config, encoder: Encoder) -> Result<PathBuf> {
     Ok(program)
 }
 
+/// The Dee a run encodes with, and the Wine that runs it when it is a
+/// Windows program on another system.
+fn require_dee(config: &Config) -> Result<(PathBuf, Option<PathBuf>)> {
+    let program =
+        tools::require(config, Tool::Dee).map_err(|why| needed(Encoder::Dee, Tool::Dee, why))?;
+    let wine = if tools::needs_wine(&program) {
+        let wine = tools::require(config, Tool::Wine)
+            .map_err(|why| needed(Encoder::Dee, Tool::Wine, why))?;
+        Some(wine)
+    } else {
+        None
+    };
+    Ok((program, wine))
+}
+
+/// Refuse a run that has a stream of `encoder`'s to make when what makes it
+/// is missing or cannot run, saying what to set and where: asked before the
+/// run starts, so hours of separation are not spent to learn it at the end.
+pub fn require(config: &Config, encoder: Encoder) -> Result<()> {
+    let starts =
+        |path: &Path, tool| tools::starts(path, tool).map_err(|why| needed(encoder, tool, why));
+    match encoder {
+        Encoder::Hz => {
+            let tool = Tool::Harlettizer;
+            let program = tools::require(config, tool).map_err(|why| needed(encoder, tool, why))?;
+            starts(&program, tool)
+        }
+        Encoder::Iamf | Encoder::IamfBed => require_iamf(config, encoder)
+            .map(|_| ())
+            .map_err(|why| needed(encoder, Tool::Harlettizer, why)),
+        Encoder::Dee => {
+            let (program, wine) = require_dee(config)?;
+            starts(&program, Tool::Dee)?;
+            wine.map_or(Ok(()), |wine| starts(&wine, Tool::Wine))
+        }
+    }
+}
+
+/// `why` a tool is no use, with which encoder of the run needs it and where
+/// its path is set.
+fn needed(encoder: Encoder, tool: Tool, why: Error) -> Error {
+    let (code, name) = (encoder.code(), tool.name());
+    Error::msg(format!(
+        "{why}. This run has a stream to make with encoder: {code}, which needs {name}: set its \
+         path on the window's Setup tab, or as `tools: {{ {name}: … }}` in the configuration file"
+    ))
+}
+
 /// Everything harlettizer said, sorted the way a failure is reported.
 struct Said {
     /// Every line that was not a progress report, for the log.
@@ -553,7 +601,7 @@ pub fn dee(
     clusters: usize,
     progress: Progress,
 ) -> Result<Encoded> {
-    let program = tools::require(config, Tool::Dee)?;
+    let (program, wine) = require_dee(config)?;
     let dir = job.master_dir();
     if !dir.to_string_lossy().is_ascii() {
         return Err(Error::msg(format!(
@@ -586,8 +634,7 @@ pub fn dee(
     )
     .map_err(|e| Error::io(&xml, e))?;
 
-    let mut command = if tools::needs_wine(&program) {
-        let wine = tools::require(config, Tool::Wine)?;
+    let mut command = if let Some(wine) = wine {
         let mut c = crate::run::command(wine);
         c.arg(&program);
         c

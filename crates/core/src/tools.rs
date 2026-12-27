@@ -83,6 +83,12 @@ impl Tool {
         }
     }
 
+    /// Whether only an encoder runs it: a run with no stream of that
+    /// encoder's to make does without.
+    pub fn encodes(self) -> bool {
+        matches!(self, Tool::Harlettizer | Tool::Dee | Tool::Wine)
+    }
+
     fn configured(self, config: &Config) -> Option<&PathBuf> {
         let t = &config.tools;
         match self {
@@ -122,6 +128,24 @@ pub fn require(config: &Config, tool: Tool) -> Result<PathBuf> {
     find(config, tool).ok_or_else(|| Error::ToolMissing {
         tool: tool.name().to_string(),
     })
+}
+
+/// Refuse a program that is there and cannot run: a library or an archive
+/// chosen by mistake, or a build for another system. Dee has no version to
+/// ask, so only its name is looked at.
+pub fn starts(path: &Path, tool: Tool) -> Result<()> {
+    let why = match not_a_program(path) {
+        Some(why) => why.to_string(),
+        None => match version(path, tool) {
+            Version::CannotStart(why) => format!("cannot start: {why}"),
+            Version::Started(_) | Version::NotAsked => return Ok(()),
+        },
+    };
+    Err(Error::msg(format!(
+        "`{}`: {} — {why}",
+        tool.name(),
+        path.display()
+    )))
 }
 
 /// `<exe dir>/tools/<name>` or `<exe dir>/<name>`, with the platform's

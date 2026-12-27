@@ -33,7 +33,8 @@ omnifrog dub first.mkv second.mkv --encoder hz --hz-opts "--presentations --gpu 
 
 Jobs run in order with separate outputs, logs and resume points. The CLI
 prints the output paths of each success, one a line. Use distinct names for the work
-directories. An error stops the series. Earlier outputs remain available.
+directories. An error stops the series, as does a file whose encoder is
+missing, before any work on that file. Earlier outputs remain available.
 
 For GPU encoding with the hz encoder, encodes that follow one another,
 as when a series resumes files that were already separated, share one
@@ -76,7 +77,8 @@ would rather not type it:
   already has its own), builds the Python environment for that device (the same as `setup`) and
   downloads the two models. It lists what `doctor` lists, with a *Choose…* for every tool and
   where to get a missing one, the two models, and the work and model folders. A first launch on a
-  machine that is not ready opens on this tab.
+  machine that is not ready opens on this tab. A missing encoder does not hold *Start* back:
+  only a run that has a stream to make with it is refused, before anything of it starts.
 - **Film.** Choose or drop a file: its audio tracks, the original and the dub preselected as
   `dub` would take them (a scene only as the original, a channel track only as the dub); `.mka`
   or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, IAMF

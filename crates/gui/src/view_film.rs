@@ -18,10 +18,18 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let (what, then) = if app.can_start() {
+            (
+                "⚠ An encoder is not ready:",
+                " Only a run that has a stream to make with it is refused.",
+            )
+        } else {
+            ("⚠ Not ready to run:", "")
+        };
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(Color32::from_rgb(220, 170, 60), "⚠ Not ready to run:");
-                ui.label(format!("missing {missing}."));
+                ui.colored_label(Color32::from_rgb(220, 170, 60), what);
+                ui.label(format!("missing {missing}.{then}"));
                 if ui.button("Open Setup").clicked() {
                     app.tab = Tab::Setup;
                 }
@@ -408,7 +416,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(12.0);
     let why_not = if app.busy() {
         Some("a task is running")
-    } else if !app.ready() {
+    } else if !app.can_start() {
         Some("the setup is not complete")
     } else if app.original.is_none() || app.dub.is_none() {
         Some("choose the original and the dub")
