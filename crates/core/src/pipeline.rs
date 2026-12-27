@@ -628,11 +628,28 @@ fn on_disk(job: &Job, state: &EncodeState) -> bool {
 /// again. [`Manifest::carry_over`] decided whether the record is to be
 /// trusted; what is left is that the run names its encoder, and that it is
 /// on disk where this version writes that encoder's stream, a file no other
-/// encoder of the run writes over.
+/// encoder of the run writes over — or where an earlier version did, for
+/// the step to move there. Nothing is touched here.
 fn reusable(job: &Job, state: &EncodeState) -> bool {
+    let stream = job.dir.join(&state.stream);
     job.manifest.encoders.contains(state.encoder)
-        && job.dir.join(&state.stream) == encode::stream(job, state.encoder)
+        && (stream == encode::stream(job, state.encoder)
+            || Some(stream) == encode::former_stream(job, state.encoder))
         && on_disk(job, state)
+}
+
+/// Move the stream of `state` to where this version writes its encoder's,
+/// if it is not there: where it is may be another encoder's to write.
+fn settle(job: &Job, state: &mut EncodeState) -> Result<()> {
+    let (from, to) = (
+        job.dir.join(&state.stream),
+        encode::stream(job, state.encoder),
+    );
+    if from != to {
+        std::fs::rename(&from, &to).map_err(|e| Error::io(&from, e))?;
+        state.stream = to.strip_prefix(&job.dir).unwrap_or(&to).to_path_buf();
+    }
+    Ok(())
 }
 
 /// The encode step: a stream from each encoder the run names, one after
@@ -653,14 +670,25 @@ fn encode_each(
 ) -> Result<()> {
     let encoders = job.manifest.encoders.clone();
     let dir = job.dir.clone();
-    let (kept, dropped): (Vec<EncodeState>, Vec<EncodeState>) =
-        std::mem::take(&mut job.manifest.encodes)
-            .into_iter()
-            .partition(|state| reusable(job, state));
+    let recorded = job.manifest.encodes.clone();
+    let mut kept = Vec::new();
+    for mut state in recorded
+        .iter()
+        .filter(|state| reusable(job, state))
+        .cloned()
+    {
+        match settle(job, &mut state) {
+            Ok(()) => kept.push(state),
+            Err(why) => progress(Event::message(format!(
+                "{why} — the stream could not be moved, so {} encodes it again",
+                state.encoder.code()
+            ))),
+        }
+    }
     job.manifest.encodes = kept;
     // On disk before an encoder writes where a record pointed: what it
     // leaves when it fails halfway would pass for the stream recorded.
-    if !dropped.is_empty() {
+    if job.manifest.encodes != recorded {
         job.save()?;
     }
     for (n, encoder) in encoders.iter().enumerate() {
@@ -1346,7 +1374,7 @@ mod tests {
 
     #[test]
     fn no_record_points_at_a_stream_while_it_is_written() {
-        // Gone, empty, or recorded somewhere this version does not write.
+        // Gone, empty, or recorded somewhere no version writes it.
         for (name, stream, holds) in [
             ("record-gone", "3.master/vf.thd", None),
             ("record-empty", "3.master/vf.thd", Some("")),
@@ -1370,24 +1398,105 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stream_another_encoder_would_write_over_is_not_kept() {
-        // A job kept by a version that put Dee's stream at `vf.thd`, where
-        // harlettizer's goes, now asked for both: kept there, it would be
-        // written over and both tracks would be harlettizer's.
-        let mut job = job_encoding("shared-stream", "hz,dee");
-        job.manifest.encodes = vec![EncodeState {
+    /// A job 0.1.0 finished with Dee, its stream at `vf.thd` and recorded
+    /// without its options, as a run naming `encoders` picks it up.
+    fn job_left_by_an_earlier_dee(name: &str, encoders: &str) -> Job {
+        let mut job = job_encoding(name, encoders);
+        let mut previous = job.manifest.clone();
+        previous.encoders = Encoder::Dee.into();
+        previous.done = Step::Remux.number();
+        previous.encodes = vec![EncodeState {
             encoder: Encoder::Dee,
             stream: "3.master/vf.thd".into(),
             summary: String::new(),
             depth: None,
             options: None,
         }];
-        fs::write(job.dir.join("3.master/vf.thd"), b"dee").unwrap();
+        fs::write(job.dir.join("3.master/vf.thd"), b"dee's own").unwrap();
+        job.manifest.carry_over(&previous);
+        job.save().unwrap();
+        job
+    }
+
+    /// The streams `job` records on disk, and what each file holds.
+    fn recorded(job: &Job) -> Vec<(Encoder, PathBuf, String)> {
+        let saved = job.previous().0.unwrap();
+        saved
+            .encodes
+            .into_iter()
+            .map(|state| {
+                let holds = fs::read_to_string(job.dir.join(&state.stream)).unwrap();
+                (state.encoder, state.stream, holds)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dee_stream_an_earlier_version_left_is_moved_and_not_made_again() {
+        // Dee is not asked again, wherever it is named: it may not even be
+        // installed any more.
+        for (name, encoders, other, path) in [
+            ("dee-iamf", "dee,iamf", Encoder::Iamf, "3.master/vf.mka"),
+            ("dee-hz", "dee,hz", Encoder::Hz, "3.master/vf.thd"),
+            ("hz-dee", "hz,dee", Encoder::Hz, "3.master/vf.thd"),
+        ] {
+            let mut job = job_left_by_an_earlier_dee(name, encoders);
+            assert_eq!(encode_checked(&mut job), [other], "{encoders}");
+            job.save().unwrap();
+            let mut expected = vec![
+                (
+                    Encoder::Dee,
+                    PathBuf::from("3.master/vf-dee.thd"),
+                    "dee's own".to_string(),
+                ),
+                (other, PathBuf::from(path), other.code().to_string()),
+            ];
+            if encoders.starts_with("hz") {
+                expected.reverse();
+            }
+            assert_eq!(recorded(&job), expected, "{encoders}");
+            fs::remove_dir_all(&job.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dee_stream_moved_is_recorded_before_the_next_encoder_starts() {
+        let mut job = job_left_by_an_earlier_dee("dee-moved", "hz,dee");
+        let failed = encode_each(
+            &mut job,
+            |job, encoder, _| {
+                fs::write(encode::stream(job, encoder), b"partial").unwrap();
+                Err(Error::msg("stopped"))
+            },
+            &|_| {},
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            recorded(&job),
+            [(
+                Encoder::Dee,
+                PathBuf::from("3.master/vf-dee.thd"),
+                "dee's own".to_string()
+            )]
+        );
+        fs::remove_dir_all(&job.dir).unwrap();
+    }
+
+    #[test]
+    fn a_dee_stream_that_cannot_be_moved_is_made_again() {
+        // Kept recorded where it is, harlettizer would write over it and
+        // both tracks would be harlettizer's.
+        let mut job = job_left_by_an_earlier_dee("dee-stuck", "hz,dee");
+        let taken = encode::stream(&job, Encoder::Dee);
+        fs::create_dir_all(taken.join("in-the-way")).unwrap();
         let asked = std::cell::RefCell::new(Vec::new());
         encode_each(
             &mut job,
             |job, encoder, progress| {
+                if asked.borrow().is_empty() {
+                    assert!(job.previous().0.unwrap().encodes.is_empty());
+                    fs::remove_dir_all(&taken).unwrap();
+                }
                 asked.borrow_mut().push(encoder);
                 written(job, encoder, progress)
             },
@@ -1395,22 +1504,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*asked.borrow(), [Encoder::Hz, Encoder::Dee]);
-        let streams: Vec<&Path> = job
-            .manifest
-            .encodes
-            .iter()
-            .map(|state| state.stream.as_path())
-            .collect();
-        assert_eq!(
-            streams,
-            [
-                Path::new("3.master/vf.thd"),
-                Path::new("3.master/vf-dee.thd")
-            ]
-        );
-        for state in &job.manifest.encodes {
-            let stream = fs::read_to_string(job.dir.join(&state.stream)).unwrap();
-            assert_eq!(stream, state.encoder.code());
+        for (encoder, _, holds) in recorded(&job) {
+            assert_eq!(holds, encoder.code());
         }
         fs::remove_dir_all(&job.dir).unwrap();
     }

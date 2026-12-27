@@ -111,6 +111,13 @@ pub fn stream(job: &Job, encoder: Encoder) -> PathBuf {
     job.master_dir().join(name)
 }
 
+/// Where 0.1.0, which knew one encoder a run, wrote the stream of `encoder`
+/// when it is not where [`stream`] says: Dee's was at `vf.thd`, now
+/// harlettizer's alone. A job it finished still records it there.
+pub(crate) fn former_stream(job: &Job, encoder: Encoder) -> Option<PathBuf> {
+    (encoder == Encoder::Dee).then(|| stream(job, Encoder::Hz))
+}
+
 /// The option of `harlettizer iamf` that says what becomes of the voices:
 /// `--overlay` panned onto the master's objects, `--voices-to-bed` put on
 /// the bed. `None` for an encoder that is not IAMF.
