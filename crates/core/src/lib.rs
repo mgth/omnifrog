@@ -78,7 +78,7 @@ pub enum Error {
     ToolNotThere {
         tool: String,
         path: PathBuf,
-        what: &'static str,
+        what: String,
     },
     #[error("{program} failed ({status}): {detail}")]
     Command {

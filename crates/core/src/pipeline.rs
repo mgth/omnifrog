@@ -2177,6 +2177,26 @@ exit 1"#,
         assert_eq!(said, ["film", "remux", "remux"]);
     }
 
+    /// A decoder the configuration names and that is not there: the run
+    /// stops at its probe, with the path, and is not carried on to be told
+    /// that its film has no spatial track.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_configured_decoder_is_not_there_is_told_so() {
+        let mut fakes = Fakes::new("decoder-gone");
+        let gone = fakes.tools.dir().join("gone");
+        fakes.config.tools.harletty = Some(gone.clone());
+        let film = fakes.film("new.mkv");
+        let (said, result) = fakes.run(std::slice::from_ref(&film));
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("`harletty` is configured as"), "{why}");
+        assert!(why.contains(&gone.display().to_string()), "{why}");
+        assert!(why.contains("which does not exist"), "{why}");
+        assert!(!why.contains("spatial"), "{why}");
+        assert_eq!(said, ["film"], "{why}");
+        assert!(!Job::directory(&fakes.config, &film.source).exists());
+    }
+
     /// A work directory Dee cannot open stops a run that has a Dee stream
     /// to make before anything of it runs, be the film separated already or
     /// new, and nothing on disk changes: not after the separation, at the

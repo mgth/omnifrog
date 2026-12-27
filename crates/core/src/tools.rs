@@ -136,7 +136,10 @@ pub fn find(config: &Config, tool: Tool) -> Option<PathBuf> {
 
 /// The program, or why there is none: a path the configuration names and
 /// that leads to no file is said to be that, since it is the one place
-/// looked at — not passed off as a tool nobody configured.
+/// looked at — not passed off as a tool nobody configured. What stands in
+/// the way is told apart: nothing there, something that is no file, or a
+/// path that cannot be followed — a directory closed to this user, a mount
+/// that is gone — with what the system said of it.
 pub fn require(config: &Config, tool: Tool) -> Result<PathBuf> {
     if let Some(found) = find(config, tool) {
         return Ok(found);
@@ -145,10 +148,10 @@ pub fn require(config: &Config, tool: Tool) -> Result<PathBuf> {
     Err(match tool.configured(config).map(|path| expand(path)) {
         Some(path) => Error::ToolNotThere {
             tool: tool_name,
-            what: if path.exists() {
-                "is not a file"
-            } else {
-                "does not exist"
+            what: match std::fs::metadata(&path) {
+                Ok(_) => "is not a file".to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "does not exist".to_string(),
+                Err(e) => format!("cannot be reached: {e}"),
             },
             path,
         },
@@ -399,6 +402,36 @@ mod tests {
         );
         starts(&wine, Tool::Ffmpeg).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that is there, in a directory this user may not enter:
+    /// it is not said to be missing, and what the system answered is kept.
+    #[test]
+    fn a_configured_path_that_cannot_be_reached_is_not_said_to_be_missing() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-tool-shut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shut = dir.join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        let tool = shut.join("ffprobe");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut config = Config::default();
+        config.tools.ffprobe = Some(tool.clone());
+        let found = require(&config, Tool::Ffprobe);
+        // Opened again before anything is checked, so a failure leaves
+        // nothing behind that cannot be removed.
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Whoever may enter every directory finds the program: nothing to
+        // tell apart for them.
+        if let Err(why) = found {
+            let why = why.to_string();
+            assert!(why.contains("`ffprobe` is configured as"), "{why}");
+            assert!(why.contains(&tool.display().to_string()), "{why}");
+            assert!(why.contains("which cannot be reached: "), "{why}");
+            assert!(!why.contains("does not exist"), "{why}");
+        }
     }
 
     #[test]
