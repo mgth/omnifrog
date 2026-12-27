@@ -2195,6 +2195,9 @@ exit 1"#,
             ),
             (Encoder::Dee, "dee", dee, &gone, "not configured"),
             (Encoder::Dee, "dee", dee, &library, "a library"),
+            // Dee is not started to be asked anything: a native one
+            // without the permission to run is seen as it is.
+            (Encoder::Dee, "dee", dee, &text, "not executable"),
             (Encoder::Dee, "wine", wine, &gone, "not configured"),
             (Encoder::Dee, "wine", wine, &text, "cannot start"),
         ] {
