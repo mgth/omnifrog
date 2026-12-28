@@ -5,7 +5,7 @@ use crate::edit::settle;
 use crate::run::clock;
 use crate::view_formats;
 use egui::{Color32, RichText, Ui};
-use omnifrog_core::config::{Encoder, Encoders};
+use omnifrog_core::config::{Encoder, Encoders, Track};
 use omnifrog_core::encode::dts_is_x;
 use std::time::Duration;
 
@@ -163,6 +163,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.heading("Output");
     let form = &mut app.form;
     let drawn = app.config.clone();
+    // By the tracks, not the formats: an IAMF in both codecs is two.
+    let tracks = Track::of(&drawn.encoders, &drawn.iamf_codecs, &drawn.iamf_opts).len();
     let config = &mut app.config;
     egui::Grid::new("options")
         .num_columns(2)
@@ -170,18 +172,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.label("Write");
             ui.horizontal(|ui| {
-                // A run with several formats writes a track for each.
-                let (mka, mkv) = if config.encoders.len() > 1 {
-                    (
-                        ".mka — each new track alone",
-                        ".mkv — the whole film with them",
-                    )
-                } else {
-                    (
-                        ".mka — the new track alone",
-                        ".mkv — the whole film with it",
-                    )
-                };
+                let (mka, mkv) = written_as(tracks);
                 ui.radio_value(&mut form.mkv, false, mka);
                 ui.add_enabled_ui(!form.trial, |ui| {
                     ui.radio_value(&mut form.mkv, true, mkv)
@@ -271,11 +262,10 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                          master's elements as IAMF objects, no TrueHD anywhere",
                     );
                 });
-                if config.encoders.len() > 1 {
-                    ui.weak(
-                        "one run, a track for each format: the film is separated once and \
-                         encoded as each",
-                    );
+                if tracks > 1 {
+                    ui.weak(format!(
+                        "one run, {tracks} tracks: the film is separated once and encoded as each",
+                    ));
                 }
                 view_formats::ui(ui, config);
             });
@@ -436,6 +426,21 @@ fn format_switch(
     changed
 }
 
+/// What the two choices of file say, for a run of this many tracks.
+fn written_as(tracks: usize) -> (&'static str, &'static str) {
+    if tracks > 1 {
+        (
+            ".mka — each new track alone",
+            ".mkv — the whole film with them",
+        )
+    } else {
+        (
+            ".mka — the new track alone",
+            ".mkv — the whole film with it",
+        )
+    }
+}
+
 /// The label of the DTS switch and what it says of it, for the
 /// configuration's `dts_opts`: nothing else in the window shows them, and a
 /// layout named there leaves the DTS:X extension out.
@@ -519,6 +524,22 @@ mod tests {
             output.textures_delta.clear();
         }
         changed
+    }
+
+    /// The choices of file count the tracks a run writes: one format in two
+    /// codecs is two, and free options that name the codec leave one.
+    #[test]
+    fn the_files_offered_are_told_by_the_tracks_written() {
+        let offered = |encoders: &str, codecs: &str, free: &str| {
+            let (encoders, codecs) = (encoders.parse().unwrap(), codecs.parse().unwrap());
+            written_as(Track::of(&encoders, &codecs, free).len()).0
+        };
+        let (one, each) = (written_as(1).0, written_as(2).0);
+        assert_ne!(one, each);
+        assert_eq!(offered("iamf", "flac", ""), one);
+        assert_eq!(offered("iamf", "flac,opus", ""), each);
+        assert_eq!(offered("iamf", "flac,opus", "--codec opus"), one);
+        assert_eq!(offered("hz,iamf", "flac,opus", "--codec opus"), each);
     }
 
     #[test]

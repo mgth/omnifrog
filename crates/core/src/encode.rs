@@ -61,7 +61,7 @@
 mod batch;
 pub(crate) use batch::Batch;
 
-use crate::config::{Config, Encoder, IamfCodec, Track, iamf_bits_for};
+use crate::config::{Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec};
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
 use crate::progress::{Event, Progress};
@@ -116,29 +116,27 @@ pub fn overlay_fits(elements: usize) -> Result<()> {
 /// Opus IAMF, `vf-opus.mka`, beside the FLAC one.
 pub fn stream(job: &Job, track: impl Into<Track>) -> PathBuf {
     let track = track.into();
-    let opus = match track.codec {
-        Some(IamfCodec::Opus) => "-opus",
-        _ => "",
-    };
+    let codec = track.codec_part();
     let name = match track.encoder {
         Encoder::Hz => format!("{REVOICED}.thd"),
         Encoder::Dee => format!("{REVOICED}-dee.thd"),
         Encoder::Joc => format!("{REVOICED}.ec3"),
         Encoder::Dtsx => format!("{REVOICED}-dts.mka"),
-        Encoder::Iamf => format!("{REVOICED}{opus}.mka"),
-        Encoder::IamfBed => format!("{REVOICED}-bed{opus}.mka"),
+        Encoder::Iamf => format!("{REVOICED}{codec}.mka"),
+        Encoder::IamfBed => format!("{REVOICED}-bed{codec}.mka"),
     };
     job.master_dir().join(name)
 }
 
 /// Where an earlier version wrote the stream of `track` when it is not where
 /// [`stream`] says: 0.1.0, which knew one encoder a run, had Dee's at
-/// `vf.thd`, now harlettizer's alone; and an Opus IAMF was where the FLAC one
-/// is while a run had one codec. A job it finished still records it there.
+/// `vf.thd`, now harlettizer's alone; and an IAMF of another codec was where
+/// the FLAC one is while a run had one codec. A job it finished still
+/// records it there.
 pub(crate) fn former_stream(job: &Job, track: Track) -> Option<PathBuf> {
     match (track.encoder, track.codec) {
         (Encoder::Dee, _) => Some(stream(job, Encoder::Hz)),
-        (encoder, Some(IamfCodec::Opus)) => Some(stream(job, encoder)),
+        (encoder, Some(IamfCodec::Opus | IamfCodec::Lpcm)) => Some(stream(job, encoder)),
         _ => None,
     }
 }
@@ -448,10 +446,11 @@ fn fold_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> 
 
 /// The depth a FLAC stream is coded at when nothing chose it: from the
 /// original's, as measured on its waveforms. `None` when the track's codec
-/// is not FLAC, when a depth was chosen (it is among the options then), or
-/// when the original cannot tell — harlettizer then codes 24.
-fn flac_depth(job: &Job, track: Track, progress: Progress) -> Option<u32> {
-    if track.codec != Some(IamfCodec::Flac) || job.manifest.iamf_bits.is_some() {
+/// is not FLAC, when a depth was chosen or the free options say what to code
+/// with (it is among `options` then), or when the original cannot tell —
+/// harlettizer then codes 24.
+fn flac_depth(job: &Job, track: Track, options: &[String], progress: Progress) -> Option<u32> {
+    if track.codec != Some(IamfCodec::Flac) || names_codec(&options.join(" ")) {
         return None;
     }
     match depth::measured(&job.extract_dir()) {
@@ -497,7 +496,7 @@ pub fn iamf(
         Encoder::Iamf => fold_depth(job, &options, progress),
         _ => None,
     };
-    let flac_bits = flac_depth(job, track, progress);
+    let flac_bits = flac_depth(job, track, &options, progress);
     let options: Vec<String> = depth
         .map(|bits| vec!["--fold-depth".to_string(), bits.to_string()])
         .unwrap_or_default()
@@ -539,11 +538,16 @@ pub fn iamf(
     let (said, result) = run_harlettizer(command, &log, progress, None)?;
     if let Err(e) = result {
         // The overlay's guards are the TrueHD overlay's, and say so the
-        // same way.
+        // same way. What to pass instead starts from the free options: the
+        // codec's own among them would leave a run of both codecs with one.
         let refusals = said.refusals();
         if encoder == Encoder::Iamf && !refusals.is_empty() {
             return Err(Error::msg(refused(
-                &refusals, encoder, iamf_opts, &out, &log,
+                &refusals,
+                encoder,
+                &job.manifest.iamf_opts,
+                &out,
+                &log,
             )));
         }
         return Err(said.failure(e, &log));

@@ -21,7 +21,7 @@
 //! - `OMNIFROG_TOOL` — this program and its version, so a track says which
 //!   of the two tools made it.
 
-use crate::config::{Encoder, IamfCodec, Track};
+use crate::config::{Coded, Encoder, Track};
 use crate::encode::{join, split};
 use crate::job::{Manifest, SeparateState};
 use crate::models::Catalogue;
@@ -85,9 +85,8 @@ fn published(manifest: &Manifest, track: impl Into<Track>) -> Result<String> {
     let track = track.into();
     let encoder = track.encoder;
     let mut manifest = manifest.clone();
-    let codec = track.codec.unwrap_or(manifest.iamf_codecs.first());
+    let coded = Coded::of(&manifest.encoder_options(track));
     manifest.encoders = encoder.into();
-    manifest.iamf_codecs = codec.into();
     manifest.encodes.retain(|state| state.track() == track);
     manifest.extra.clear();
     for options in [
@@ -123,15 +122,19 @@ fn published(manifest: &Manifest, track: impl Into<Track>) -> Result<String> {
             object.remove(key);
         }
     }
-    if !encoder.is_iamf() {
-        for key in ["iamf_opts", "iamf_codec", "iamf_bitrate", "iamf_bits"] {
-            object.remove(key);
+    for key in ["iamf_codec", "iamf_bitrate", "iamf_bits"] {
+        object.remove(key);
+    }
+    if encoder.is_iamf() {
+        // What the stream is really coded with, free options included.
+        object.insert("iamf_codec".into(), coded.name.into());
+        for (key, value) in [("iamf_bitrate", coded.bitrate), ("iamf_bits", coded.bits)] {
+            if let Some(value) = value {
+                object.insert(key.into(), value.into());
+            }
         }
     } else {
-        object.remove(match codec {
-            IamfCodec::Flac => "iamf_bitrate",
-            IamfCodec::Opus => "iamf_bits",
-        });
+        object.remove("iamf_opts");
     }
     if let Some(name) = manifest.source.file_name() {
         object.insert(
@@ -324,6 +327,7 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::IamfCodec;
 
     #[test]
     fn a_count_of_seconds_is_the_calendar_date() {
@@ -390,6 +394,23 @@ mod tests {
         assert_eq!(tags[1]["iamf_codec"], "opus");
         assert_eq!(tags[1]["iamf_bitrate"], 64);
         assert!(tags[1].get("iamf_bits").is_none());
+        // Free options that say what to code with are what the tag says,
+        // not the settings they push aside.
+        for (free, codec, bitrate, bits) in [
+            ("--codec opus --bitrate 48", "opus", Some(48), None),
+            ("--codec opus", "opus", Some(96), None),
+            ("--codec flac", "flac", None, None),
+            ("--codec lpcm --bits 32", "lpcm", None, Some(32)),
+        ] {
+            manifest.iamf_opts = free.into();
+            let [track] = manifest.tracks()[..] else {
+                panic!("one track: {free}");
+            };
+            let tag: Value = serde_json::from_str(&published(&manifest, track).unwrap()).unwrap();
+            assert_eq!(tag["iamf_codec"], codec, "{free}");
+            assert_eq!(tag.get("iamf_bitrate").and_then(Value::as_i64), bitrate);
+            assert_eq!(tag.get("iamf_bits").and_then(Value::as_i64), bits);
+        }
     }
 
     #[test]

@@ -294,6 +294,10 @@ fn run_logged(
             }
         }
     }
+    // The encode step moves the streams it keeps itself, before it writes.
+    if from.is_none_or(|from| from > Step::Encode) {
+        settle_kept(&mut job, progress);
+    }
     job.save()?;
     log.open(&job.log_path());
     let outcome = Outcome {
@@ -689,6 +693,21 @@ fn settle(job: &Job, state: &mut EncodeState) -> Result<()> {
         state.stream = to.strip_prefix(&job.dir).unwrap_or(&to).to_path_buf();
     }
     Ok(())
+}
+
+/// Move the streams of a run that encodes nothing to where this version
+/// writes them. One that cannot be moved stays where its record says: it is
+/// whole there, and nothing of this run writes over it.
+fn settle_kept(job: &mut Job, progress: Progress) {
+    let mut encodes = std::mem::take(&mut job.manifest.encodes);
+    for state in &mut encodes {
+        if let Err(why) = settle(job, state) {
+            progress(Event::message(format!(
+                "{why} — the stream could not be moved, and is used where it is"
+            )));
+        }
+    }
+    job.manifest.encodes = encodes;
 }
 
 /// The encode step: a stream for each track of the run — each encoder it
@@ -2138,6 +2157,128 @@ sleep 0.2
                 "film", "open", "encode", "remux", "film", "closed", "extract"
             ]
         );
+    }
+
+    /// A harlettizer whose `iamf` writes its stream, the codec it was asked
+    /// for in it, or does what `instead` says.
+    #[cfg(unix)]
+    fn iamf_encoder(fakes: &mut Fakes, instead: &str) {
+        let program = fakes.tools.script(
+            "harlettizer-iamf",
+            &format!(
+                r#"if [ "$1" = --version ]; then exit; fi
+if [ "$2" = --help ]; then
+  echo "--overlay <N>"; echo "--voices-to-bed <N>"; echo "--out <OUT>  .mka"; echo --mono-prefix
+  exit
+fi
+said="$*"
+while [ "$1" != --out ]; do shift; done
+echo "$said" > "$2"
+{instead}"#
+            ),
+        );
+        fakes.config.tools.harlettizer = Some(program);
+    }
+
+    /// Free options that say what to code with are the track's codec, in
+    /// both modes: its stream is where a setting would have it, and a run
+    /// whose settings then ask for the same keeps it and adds the other.
+    #[cfg(unix)]
+    #[test]
+    fn an_iamf_coded_by_its_free_options_is_the_track_a_setting_makes() {
+        let mut fakes = Fakes::new("free-codec");
+        iamf_encoder(&mut fakes, "");
+        let film = fakes.film("film.mkv");
+        let master = fakes.separated(&film).master_dir();
+        fakes.config.encoders = "iamf,iamf-bed".parse().unwrap();
+        fakes.config.iamf_codecs = "flac,opus".parse().unwrap();
+        fakes.config.iamf_bits = Some(16);
+        fakes.config.iamf_opts = "--codec opus --bitrate 48".into();
+        fakes.run(std::slice::from_ref(&film)).1.unwrap();
+        for name in ["vf-opus.mka", "vf-bed-opus.mka"] {
+            let said = fs::read_to_string(master.join(name)).unwrap();
+            assert!(said.contains("--codec opus --bitrate 48"), "{said}");
+            fs::write(master.join(name), "kept").unwrap();
+        }
+        assert!(!master.join("vf.mka").exists());
+        // The same Opus, by the settings.
+        fakes.config.iamf_opts = String::new();
+        fakes.config.iamf_bitrate = 48;
+        fakes.run(std::slice::from_ref(&film)).1.unwrap();
+        for (flac, opus) in [("vf.mka", "vf-opus.mka"), ("vf-bed.mka", "vf-bed-opus.mka")] {
+            assert_eq!(fs::read_to_string(master.join(opus)).unwrap(), "kept");
+            let said = fs::read_to_string(master.join(flac)).unwrap();
+            assert!(said.contains("--bits 16"), "{said}");
+        }
+    }
+
+    /// What a refused overlay says to pass instead is what the user passes:
+    /// the codec's options the run added would leave it with one track.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_iamf_is_told_to_pass_no_codec_of_the_settings() {
+        for codecs in ["flac,opus", "opus"] {
+            let mut fakes = Fakes::new(&format!("refused-{}", codecs.len()));
+            iamf_encoder(
+                &mut fakes,
+                "echo 'error: overlay: 3.0 % of the voiced blocks put a source more than 3 dB \
+                 from the level it asked for' >&2; exit 1",
+            );
+            let film = fakes.film("film.mkv");
+            fakes.separated(&film);
+            fakes.config.encoders = Encoder::Iamf.into();
+            fakes.config.iamf_codecs = codecs.parse().unwrap();
+            fakes.config.iamf_bits = Some(16);
+            fakes.config.iamf_opts = "--headphones binaural".into();
+            let (_, result) = fakes.run(std::slice::from_ref(&film));
+            let why = result.unwrap_err().to_string();
+            assert!(
+                why.contains(r#"--iamf-opts "--headphones binaural --overlay-level 0""#),
+                "{why}"
+            );
+        }
+    }
+
+    /// An Opus stream an earlier version left where the FLAC one goes is
+    /// moved by the next run even when it encodes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_encodes_nothing_still_moves_an_opus_stream() {
+        for remux in [false, true] {
+            let mut fakes = Fakes::new(&format!("moved-{remux}"));
+            iamf_encoder(&mut fakes, "");
+            let film = fakes.film("film.mkv");
+            let mut job = fakes.separated(&film);
+            fakes.config.encoders = "iamf,iamf-bed".parse().unwrap();
+            fakes.config.iamf_codecs = IamfCodec::Opus.into();
+            fakes.run(std::slice::from_ref(&film)).1.unwrap();
+            job.manifest = job.previous().0.unwrap();
+            // As the earlier version left it.
+            for (state, (from, to)) in job.manifest.encodes.iter_mut().zip([
+                ("3.master/vf-opus.mka", "3.master/vf.mka"),
+                ("3.master/vf-bed-opus.mka", "3.master/vf-bed.mka"),
+            ]) {
+                fs::rename(job.dir.join(from), job.dir.join(to)).unwrap();
+                fs::write(job.dir.join(to), "opus of then").unwrap();
+                state.codec = None;
+                state.stream = to.into();
+            }
+            job.save().unwrap();
+            let output = &job.manifest.outputs[0];
+            if remux {
+                fs::remove_file(output).unwrap();
+            }
+            let (said, result) = fakes.run(std::slice::from_ref(&film));
+            result.unwrap();
+            assert_eq!(said.contains(&"remux".to_string()), remux, "{said:?}");
+            assert!(output.is_file());
+            let saved = job.previous().0.unwrap();
+            for (state, name) in saved.encodes.iter().zip(["vf-opus.mka", "vf-bed-opus.mka"]) {
+                assert_eq!(state.stream, Path::new("3.master").join(name));
+                let stream = fs::read_to_string(job.dir.join(&state.stream)).unwrap();
+                assert_eq!(stream, "opus of then");
+            }
+        }
     }
 
     /// The recorded stream is gone, and the encoder that makes it again

@@ -15,8 +15,8 @@
 //! of that track.
 
 use crate::config::{
-    Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, IamfCodecs, Inference, Pairs,
-    Track, rate_part,
+    Coded, Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, IamfCodecs, Inference,
+    Pairs, Track, rate_part,
 };
 use crate::models::Model;
 use crate::probe::{AudioTrack, Media};
@@ -220,9 +220,8 @@ pub struct MasterState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncodeState {
     pub encoder: Encoder,
-    /// The codec of an IAMF stream; absent for the other encoders, where the
-    /// free options chose it, and from a manifest written when a run had one
-    /// codec, which is then the stream's.
+    /// The codec of an IAMF stream; absent for the other encoders, and from
+    /// a manifest written when a run had one codec, whose options say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<IamfCodec>,
     /// Relative to the job's directory: a raw TrueHD stream, or an `.mka`
@@ -587,18 +586,18 @@ impl Manifest {
         // stands for its stream only if that job got past its encode.
         let encoded = previous.done >= Step::Encode.number();
         let tracks = self.tracks();
-        let before = previous.tracks();
         self.encodes = previous
             .encodes
             .iter()
             .cloned()
             .map(|mut state| {
-                // Recorded when a run had one codec: that one.
+                // Recorded when a run had one codec: the one its options say.
                 if state.encoder.is_iamf() && state.codec.is_none() {
-                    state.codec = before
-                        .iter()
-                        .find(|track| track.encoder == state.encoder)
-                        .and_then(|track| track.codec);
+                    let options = match &state.options {
+                        Some(options) => options.clone(),
+                        None => previous.encoder_options(state.encoder),
+                    };
+                    state.codec = Coded::of(&options).codec();
                 }
                 state
             })
@@ -618,7 +617,7 @@ impl Manifest {
             .collect();
         // Other encoders, other tracks: what was written for them is not
         // what this run is to write, and nothing to compare it against.
-        self.outputs = if before == tracks {
+        self.outputs = if previous.tracks() == tracks {
             previous.outputs.clone()
         } else {
             Vec::new()
@@ -820,10 +819,9 @@ impl Job {
             return "dts".into();
         }
         let codec = match encoder {
-            Encoder::Iamf | Encoder::IamfBed => track
-                .codec
-                .unwrap_or(self.manifest.iamf_codecs.first())
-                .name_part(self.manifest.iamf_bitrate, &self.manifest.iamf_opts),
+            Encoder::Iamf | Encoder::IamfBed => {
+                Coded::of(&self.manifest.encoder_options(track)).name_part()
+            }
             Encoder::Joc => rate_part(&self.manifest.encoder_options(track)),
             _ => String::new(),
         };
@@ -1393,6 +1391,11 @@ pub(crate) mod tests {
         assert_eq!(names(&m), ["Some.Film.Omnifrog-uhav-ubb7-joc.mka"]);
         m.joc_opts = "--bitrate 640".into();
         assert_eq!(names(&m), ["Some.Film.Omnifrog-uhav-ubb7-joc-640.mka"]);
+        // The encoder's own rate is 448, and its track not the 768 one.
+        for options in ["", "--dialnorm -27"] {
+            m.joc_opts = options.into();
+            assert_eq!(names(&m), ["Some.Film.Omnifrog-uhav-ubb7-joc-448.mka"]);
+        }
     }
 
     #[test]

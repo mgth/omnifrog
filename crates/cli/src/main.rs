@@ -899,6 +899,8 @@ fn cmd_config() -> Result<()> {
             Some(bits) => format!("flac, {bits} bits"),
             None => "flac, at the original's depth".to_string(),
         },
+        // Not one a configuration can name.
+        IamfCodec::Lpcm => IamfCodec::Lpcm.code().to_string(),
     };
     for iamf in config.iamf_codecs.iter() {
         println!("iamf_codec:  {}", codec(iamf));
