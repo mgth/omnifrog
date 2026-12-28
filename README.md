@@ -322,7 +322,8 @@ starts after its picture — a disc remux can start it two seconds in — has th
 the same amount, so it plays where the original does.
 
 `--seconds N` reads N seconds of the film, from `--start TIME` if it is given (seconds or
-`h:mm:ss`): a trial, to listen to before the whole film. The passage is at the end of its name,
+`h:mm:ss`): a trial, to listen to before the whole film. `--start TIME` alone is a trial too, to the
+end of the film; `--start 0` alone is the whole film, and writes its track. The passage is at the end of its name,
 `…-hz-trial-300s.mka`, `…-hz-trial-300s-from-1h02m03.mka` (a fraction of a second after a `_`:
 `…-from-1h02m03_5.mka`), so it is written beside the film's track and the trials of other passages,
 never over them. Where that makes the name too long for a file, the film's part of it is cut and

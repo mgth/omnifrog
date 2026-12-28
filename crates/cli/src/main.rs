@@ -78,7 +78,7 @@ enum Command {
         /// Read only this many seconds of the film, for a trial: it has a track and a work directory of its own, beside the film's
         #[arg(long)]
         seconds: Option<f64>,
-        /// Read from this point of the film rather than its beginning, for a trial of a scene, on its own as with --seconds: seconds or [h:]mm:ss; the run starts at the original's first keyframe at or after it
+        /// Read from this point of the film rather than its beginning, for a trial of a scene, on its own as with --seconds, to the end of the film without it: seconds or [h:]mm:ss (0 alone is the whole film, not a trial); the run starts at the original's first keyframe at or after it
         #[arg(long, value_parser = parse_time)]
         start: Option<f64>,
         /// Offset of the dub's voices against the original's dialogue, in dB

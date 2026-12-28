@@ -2669,6 +2669,14 @@ grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
             fakes.config.encoders = Encoder::Iamf.into();
             fakes.config.keep_work = keep_work;
             let film = fakes.film("film.mkv");
+            // From the beginning to the end is the film, not a trial of it.
+            let from = |start| Options {
+                start: Some(start),
+                ..film.clone()
+            };
+            let dir = film.job_dir(&fakes.config);
+            assert_eq!(from(0.0).job_dir(&fakes.config), dir);
+            assert_ne!(from(0.5).job_dir(&fakes.config), dir);
             let trial = passage(&film, 300.0, Some(3723.0));
             let (whole, part) = (fakes.separated(&film), fakes.separated(&trial));
             assert_ne!(whole.dir, part.dir);
