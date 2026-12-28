@@ -402,14 +402,19 @@ enum Takes {
     OneOf(&'static [&'static str]),
     /// One of these, or nothing.
     Maybe(&'static [&'static str]),
+    /// A dynamic range.
+    Range,
 }
-use Takes::{Maybe, Nothing, Number, OneOf, Value, Whole, Within};
+use Takes::{Maybe, Nothing, Number, OneOf, Range, Value, Whole, Within};
 
 type Known = &'static [(&'static str, Takes)];
 
-const EVERY: Known = &[("--config", Value), ("--frames", Whole)];
+const EVERY: Known = &[("--config", Value), ("--frames", Within(1, i32::MAX))];
 /// Of the three commands that run on a GPU.
-const ON_GPU: Known = &[("--gpu", Value), ("--gpu-verify", Nothing)];
+const ON_GPU: Known = &[
+    ("--gpu", OneOf(&["hip", "cuda"])),
+    ("--gpu-verify", Nothing),
+];
 /// Of the two that overlay the voices.
 const OVERLAID: Known = &[
     ("--curves", Nothing),
@@ -434,7 +439,7 @@ const OVERLAID: Known = &[
 const TRUEHD: Known = &[
     ("--beds", OneOf(&["auto", "pinned", "free"])),
     ("--cluster", Whole),
-    ("--drc", Value),
+    ("--drc", Range),
     ("--fast", Nothing),
     ("--fold-depth", Within(17, 24)),
     ("--fold-hold", Number),
@@ -461,8 +466,8 @@ const DTS: Known = &[
 const IAMF: Known = &[
     ("--bitrate", Whole),
     ("--bits", Whole),
-    ("--codec", Value),
-    ("--elements", Whole),
+    ("--codec", OneOf(&["flac", "opus", "lpcm"])),
+    ("--elements", Within(3, 28)),
     ("--fold-depth", Within(16, 24)),
     ("--frame-size", Whole),
     ("--headphones", OneOf(&["stereo", "binaural"])),
@@ -470,6 +475,14 @@ const IAMF: Known = &[
     ("--opus-batch", Within(1, 16)),
     ("--positions", OneOf(&["cart16", "cart8", "polar"])),
 ];
+
+/// The dynamic ranges the stream's field holds, in dB: nine signed bits, in
+/// sixty-fourths of a power of two.
+const DRC: std::ops::Range<f64> = -24.08..24.03;
+
+/// The options that take a value starting with a hyphen in a word of its
+/// own; to the others it has to be glued, `--overlay-level=-3`.
+const HYPHENATED: &[&str] = &["--dialnorm", "--drc", "--overlay-beds"];
 
 /// The command of harlettizer's that writes `encoder`, and its options but
 /// for the ones the run gives it ([`supplied`]).
@@ -520,6 +533,13 @@ fn judge(flag: &str, takes: Takes, value: Option<&str>) -> Result<(), String> {
         Number => "a number".to_string(),
         Whole if value.parse::<u64>().is_ok() => return Ok(()),
         Whole => "a whole number".to_string(),
+        Range if matches!(value, "measured" | "off") => return Ok(()),
+        Range if value.parse::<f64>().is_ok_and(|db| DRC.contains(&db)) => return Ok(()),
+        Range => "measured, off or a number of dB, -24 to 24".to_string(),
+        Within(least, i32::MAX) if value.parse::<u64>().is_ok_and(|n| n >= least as u64) => {
+            return Ok(());
+        }
+        Within(least, i32::MAX) => format!("a whole number, {least} or more"),
         Within(least, most) => match value.parse::<i32>() {
             Ok(n) if (least..=most).contains(&n) => return Ok(()),
             _ => format!("{least} to {most}"),
@@ -577,6 +597,13 @@ fn unshown(encoder: Encoder, options: &str, controls: &[&str]) -> Result<usize, 
         }
         seen.push(flag);
         judge(flag, takes, value)?;
+        if let Some(value) = value
+            && glued.is_none()
+            && value.starts_with('-')
+            && !HYPHENATED.contains(&flag)
+        {
+            return Err(format!("{flag} {value}: write {flag}={value}"));
+        }
     }
     for (flag, needed) in NEEDS {
         if seen.contains(flag) && !seen.contains(needed) {
@@ -1611,6 +1638,26 @@ mod tests {
             (Encoder::Dtsx, "--bits 16", "7.1.4 is 24 bits"),
             (Encoder::Iamf, "--codec --positions", "--codec has no value"),
             (Encoder::Iamf, "--codec wav", "flac, opus or lpcm"),
+            (Encoder::Iamf, "--codec FLAC", "flac, opus or lpcm"),
+            (Encoder::Iamf, "--codec Opus", "flac, opus or lpcm"),
+            (Encoder::Iamf, "--elements 2", "3 to 28"),
+            (Encoder::Hz, "--drc auto", "measured, off or"),
+            (Encoder::Hz, "--drc 90", "measured, off or"),
+            (Encoder::Hz, "--gpu HIP", "hip or cuda"),
+            (Encoder::Hz, "--frames 0", "1 or more"),
+            // Which the encoder reads as another option.
+            (
+                Encoder::Hz,
+                "--overlay-level -3",
+                "write --overlay-level=-3",
+            ),
+            (
+                Encoder::Iamf,
+                "--overlay-cost -1",
+                "write --overlay-cost=-1",
+            ),
+            (Encoder::Hz, "--fold-hold -1", "write --fold-hold=-1"),
+            (Encoder::Hz, "--config -x", "write --config=-x"),
             (Encoder::Iamf, "--codec opus --bits 16", "not go with Opus"),
             (Encoder::Iamf, "--codec flac --bitrate 64", "with FLAC"),
         ] {
@@ -1649,6 +1696,10 @@ mod tests {
             (Encoder::Iamf, "--frame-size 4096"),
             (Encoder::Iamf, "--codec lpcm --frame-size 8192"),
             (Encoder::Iamf, "--codec lpcm --bits 32 --fold-depth 16"),
+            (Encoder::Hz, "--drc -3.5 --overlay-beds -1"),
+            (Encoder::Hz, "--drc=24 --overlay-level=-3"),
+            (Encoder::Hz, "--drc measured --fold-hold 0.5"),
+            (Encoder::Iamf, "--dialnorm -27"),
         ] {
             let config = Config {
                 hz_opts: options.into(),
