@@ -1047,6 +1047,15 @@ impl Track {
         tracks
     }
 
+    /// What it takes of an IAMF's free options: in a run of both codecs,
+    /// not the other's.
+    pub fn iamf_opts(self, codecs: &IamfCodecs, free: &str) -> String {
+        match self.codec {
+            Some(codec) if codecs.only().is_none() && !names_codec(free) => codec.taken(free),
+            _ => free.to_string(),
+        }
+    }
+
     /// What tells its files from another track's in the job's directory:
     /// the encoder's code, and the codec of an IAMF that is not FLAC,
     /// `iamf-opus`.
@@ -1249,6 +1258,23 @@ pub fn iamf_bits_for(original: u32) -> u32 {
 }
 
 impl Config {
+    /// The options harlettizer is handed for `track`, as
+    /// [`crate::job::Manifest::encoder_options`] says them of a job; none
+    /// for Dee, which takes none.
+    pub fn encoder_options(&self, track: Track) -> String {
+        match track.encoder {
+            Encoder::Hz => self.hz_opts.clone(),
+            Encoder::Joc => self.joc_opts.clone(),
+            Encoder::Dtsx => self.dts_opts.clone(),
+            Encoder::Iamf | Encoder::IamfBed => {
+                let codec = track.codec.unwrap_or(self.iamf_codecs.first());
+                let free = track.iamf_opts(&self.iamf_codecs, &self.iamf_opts);
+                codec.options(self.iamf_bitrate, self.iamf_bits, &free)
+            }
+            Encoder::Dee => String::new(),
+        }
+    }
+
     /// Where the configuration file is: `$OMNIFROG_CONFIG`, else the
     /// platform's configuration directory.
     pub fn path() -> PathBuf {

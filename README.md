@@ -89,10 +89,9 @@ would rather not type it:
   bitrate, its codecs, what it runs on), and unfolds its settings with a click. A control there
   writes its option into the format's own `…_opts`; *Options*, folded at the end of the settings,
   shows them and takes any other. An option no control shows is counted under the format's name,
-  and one harlettizer would refuse is said there: another format's, without its value, with one it
-  does not take,
-  given twice, given by omnifrog already (`--joc`, `--overlay`, `--out`), without the one it needs
-  (`--gpu-verify` and `--gpu`), or against the rest of the run (`--cluster`, which no overlay takes).
+  and one given by omnifrog already (`--joc`, `--overlay`, `--out`) is said there. So is what
+  harlettizer has against them, in its own words, whole among the settings: the one installed is
+  [asked](#options-harlettizer-refuses).
   Then the voices' offset, the duplicates, where the track goes, start over.
   `omnifrog-gui FILM.mkv` opens with it.
 - **Progress.** The six steps, each with the time it took once it is done (those an earlier run did
@@ -348,6 +347,19 @@ Running the same film again picks up where the last one stopped, and a parameter
 it back to the earliest step that parameter decides — another model does not re-extract the film,
 another track does. Inside a step the resume is per element: an interruption costs the one element
 that was in flight, never the ones already done. `--restart` starts over.
+
+### Options harlettizer refuses
+
+No list of harlettizer's options is kept in omnifrog. Before anything of a run starts, from the
+window or from the command line, the harlettizer that is installed is handed the options of each
+track to encode, with the command of the run and a master that does not exist: it refuses them or
+stops at the master, in a fraction of a second, and what it could write goes to a temporary
+directory. A refusal stops the run there, with harlettizer's own message. An encoder that does not
+answer within five seconds, or whose answer is neither, is said in a warning, and the run goes on.
+
+What harlettizer checks once it has read the master is only found out at the encode: a `--drc` out of
+the stream's range, a `--bitrate` too low for an E-AC-3. The run then fails, and says where what it
+separated is kept: run the film again with other options, and it starts at the encode.
 
 The models are stereo and the elements mono: by default each element is separated alone, written on
 both sides. `--pairs` (or `pairs:` in the configuration) hands the model two at once, which halves

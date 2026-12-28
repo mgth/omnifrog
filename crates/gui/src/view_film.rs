@@ -364,7 +364,8 @@ fn formats(app: &mut App, ui: &mut Ui) {
                 "The run writes a track for each format that is on."
             },
         );
-        view_formats::ui(ui, &mut app.config);
+        let judged = app.judged();
+        view_formats::ui(ui, &mut app.config, &judged);
     });
     if settle(ui, &mut app.edit, drawn, &mut app.config) {
         app.save_config();

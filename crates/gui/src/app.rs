@@ -5,8 +5,9 @@ use crate::run::{Kind, Run};
 use crate::task::{self, Request};
 use crate::theme::{self, icon, palette};
 use egui::{Button, RichText, Ui};
-use omnifrog_core::config::{Config, Inference};
+use omnifrog_core::config::{Config, Inference, Track};
 use omnifrog_core::doctor::{self, Check, Status};
+use omnifrog_core::judge;
 use omnifrog_core::models::Catalogue;
 use omnifrog_core::probe::{self, Media};
 use omnifrog_core::remote::{self, Agent, Verdict};
@@ -43,7 +44,13 @@ pub enum Loaded {
         result: Result<Media, String>,
         chosen: Option<(u32, u32)>,
     },
+    Judged(Question, Judged),
 }
+
+/// The harlettizer configured and the options of each track it writes.
+pub type Question = (Option<PathBuf>, Vec<(Track, String)>);
+/// What it says of them.
+pub type Judged = Vec<(Track, judge::Verdict)>;
 
 /// What the film tab asks of a run, beside the tracks. The format and its
 /// options are the configuration's, kept from one session to the next.
@@ -78,6 +85,9 @@ pub struct App {
     background_work: bool,
     pub catalogue: Option<Catalogue>,
     pub device: Option<(Device, Recommendation)>,
+    /// What the encoder said of the options it was last asked about.
+    judged: Option<(Question, Judged)>,
+    judging: bool,
     pub checks: Option<Vec<Check>>,
     pub checking: bool,
     /// Checks asked for while others ran, on a configuration since
@@ -159,6 +169,8 @@ impl App {
             device: None,
             checks: None,
             checking: false,
+            judged: None,
+            judging: false,
             recheck_pending: false,
             remotes: None,
             remotes_pending: false,
@@ -210,8 +222,43 @@ impl App {
             return;
         }
         self.checking = true;
+        // The tools may be others under the same name.
+        self.judged = None;
         let config = self.config.clone();
         self.background(move || Loaded::Checks(doctor::run(&config)));
+    }
+
+    fn question(&self) -> Question {
+        let config = &self.config;
+        (config.tools.harlettizer.clone(), judge::asked(config))
+    }
+
+    /// Ask the encoder about the options of the configuration when they are
+    /// not those it was last asked about; one question at a time.
+    fn judge(&mut self) {
+        let question = self.question();
+        if self.judging || self.judged.as_ref().is_some_and(|(q, _)| *q == question) {
+            return;
+        }
+        self.judging = true;
+        let config = self.config.clone();
+        self.background(move || {
+            let said = question
+                .1
+                .iter()
+                .map(|(track, options)| (*track, judge::options(&config, *track, options)))
+                .collect();
+            Loaded::Judged(question, said)
+        });
+    }
+
+    /// What the encoder says of the options as they are now; nothing until
+    /// it answered.
+    pub fn judged(&self) -> Judged {
+        match &self.judged {
+            Some((question, said)) if *question == self.question() => said.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// Ask every remote of the configuration what it is, all at once: a
@@ -524,6 +571,10 @@ impl App {
                         self.check_remotes();
                     }
                 }
+                Loaded::Judged(question, said) => {
+                    self.judging = false;
+                    self.judged = Some((question, said));
+                }
                 Loaded::Checks(checks) => {
                     // A first launch on a machine not set up opens where
                     // that is done, unless a film was asked for.
@@ -642,6 +693,9 @@ fn tab_button(ui: &mut Ui, current: &mut Tab, tab: Tab, icon: &str, name: &str) 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.drain();
+        if self.tab == Tab::Film {
+            self.judge();
+        }
         let tab = self.tab;
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw

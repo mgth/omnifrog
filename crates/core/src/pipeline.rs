@@ -7,6 +7,7 @@
 
 use crate::config::{Config, Encoder, Encoders, IamfCodecs, Pairs, Track};
 use crate::job::{EncodeState, Job, Manifest, MasterState, SeparateState, Step};
+use crate::judge::{self, Verdict};
 use crate::master::{MasterSet, Revoiced, Trajectories};
 use crate::models::Catalogue;
 use crate::probe::{AudioTrack, Media};
@@ -288,11 +289,33 @@ fn run_logged(
         let mut asked = Vec::new();
         for track in to_encode(&job) {
             // Options that do not read stop the encode: here, not there.
-            encode::split(&job.manifest.encoder_options(track))?;
+            let options = job.manifest.encoder_options(track);
+            encode::split(&options)?;
             // An IAMF in both codecs is one encoder.
             if !asked.contains(&track.encoder) {
                 encode::require(config, &job, track.encoder)?;
                 asked.push(track.encoder);
+            }
+            if track.encoder == Encoder::Dee {
+                continue;
+            }
+            // Nor are options harlettizer has something against.
+            let name = encode::described(track, &job.manifest.dts_opts);
+            match judge::options(config, track, &options) {
+                Verdict::Taken => {}
+                Verdict::Refused(why) => {
+                    return Err(Error::msg(format!(
+                        "{name}: harlettizer refuses `{options}`, and nothing was started:\n{why}"
+                    )));
+                }
+                Verdict::Unknown(why) => progress(Event::Warning {
+                    text: format!(
+                        "{name}: harlettizer could not be asked about `{options}` before the \
+                         run, which goes on; if it refuses them, it will be at the encode"
+                    ),
+                    why: vec![why],
+                    passages: Vec::new(),
+                }),
             }
         }
     }
@@ -574,7 +597,13 @@ fn run_logged(
                 {
                     series.batch.release();
                 }
-                encoded?;
+                encoded.map_err(|why| {
+                    Error::msg(format!(
+                        "{why}\nWhat was separated is kept in {}. Run the film again, with other \
+                         options if those were refused, and it starts at the encode.",
+                        job.dir.display()
+                    ))
+                })?;
             }
             Step::Remux => {
                 announce(step, progress);
@@ -3157,5 +3186,135 @@ exit 127"#,
             ..film
         };
         assert!(only_encodes(&fakes.config, &several));
+    }
+
+    /// The encoder is asked about its options with the command the encode
+    /// then runs, but for its master, where it writes and what is measured.
+    #[cfg(unix)]
+    #[test]
+    fn the_options_are_judged_with_the_command_of_the_encode() {
+        let mut fakes = Fakes::new("same-command");
+        let seen = fakes.tools.dir().join("seen");
+        let body = format!(
+            r#"case "$*" in *--help*) echo "--out <OUT>  .mka --overlay --voices-to-bed --joc --layout"
+  echo "--mono-prefix --overlay-passages"; exit ;; --version) exit ;; esac
+echo "$*" >> '{0}'
+case "$2" in */no-such-master.atmos) echo "$2: none" >&2; exit 1 ;; esac
+while [ "$1" != --out ]; do shift; done
+echo stream > "$2""#,
+            seen.display()
+        );
+        fakes.config.tools.harlettizer = Some(fakes.tools.script("any-harlettizer", &body));
+        fakes.config.encoders = "hz,joc,dtsx,iamf,iamf-bed".parse().unwrap();
+        fakes.config.iamf_codecs = "flac,opus".parse().unwrap();
+        fakes.config.hz_opts = "--thorough --fold-depth 21".into();
+        fakes.config.joc_opts = "--bitrate 640".into();
+        fakes.config.dts_opts = "--layout 5.1".into();
+        fakes.config.iamf_opts = "--positions polar".into();
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        run(&fakes.config, &film, &|_| {}).unwrap();
+        let seen = fs::read_to_string(&seen).unwrap();
+        // Paths by their file's name; the depths are measured by the run.
+        let plain = |line: &str| {
+            let mut words: Vec<String> = Vec::new();
+            for word in line.split(' ') {
+                words.push(match (words.last().map(String::as_str), word) {
+                    (Some("--fold-depth"), "21") => "21".into(),
+                    (Some("--fold-depth" | "--bits"), _) => "<bits>".into(),
+                    (Some("--overlay-passages"), _) => "<list>".into(),
+                    (_, path) => path
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .replace("no-such-master", "vf"),
+                });
+            }
+            // Not given when the original does not say its depth.
+            words.join(" ").replace(" --bits <bits>", "")
+        };
+        let (asked, ran): (Vec<&str>, Vec<&str>) = seen
+            .lines()
+            .partition(|line| line.contains("no-such-master"));
+        let asked: Vec<String> = asked.into_iter().map(plain).collect();
+        assert_eq!(ran.len(), 7, "{ran:?}");
+        for line in ran.into_iter().map(plain) {
+            assert!(asked.contains(&line), "{line}\nnot among\n{asked:#?}");
+        }
+    }
+
+    /// Options the encoder refuses stop a run before anything is made, and
+    /// leave the job as it was; an encoder that cannot tell stops nothing.
+    #[cfg(unix)]
+    #[test]
+    fn options_the_encoder_refuses_are_refused_before_the_run_starts() {
+        let mut fakes = Fakes::new("refused-options");
+        iamf_encoder(&mut fakes, "");
+        fakes.config.encoders = Encoder::Iamf.into();
+        let answers = |fakes: &mut Fakes, name: &str, says: &str| {
+            let own = fakes.config.tools.harlettizer.clone().unwrap();
+            let body = format!(
+                "case \"$*\" in *no-such-master*--nope*) {says} ;; esac\nexec '{}' \"$@\"",
+                own.display()
+            );
+            fakes.config.tools.harlettizer = Some(fakes.tools.script(name, &body));
+        };
+        answers(
+            &mut fakes,
+            "refuses",
+            "echo \"error: unexpected argument '--nope' found\" >&2; exit 2",
+        );
+        fakes.config.iamf_opts = "--nope".into();
+        // A new film, whose separation would start.
+        let film = fakes.film("new.mkv");
+        let (said, result) = fakes.run(std::slice::from_ref(&film));
+        let why = result.unwrap_err().to_string();
+        assert!(
+            why.contains("\nerror: unexpected argument '--nope' found"),
+            "{why}"
+        );
+        assert!(why.contains("nothing was started"), "{why}");
+        assert_eq!(said, ["film"]);
+        assert!(
+            !Job::directory(&fakes.config, &film.source)
+                .join("manifest.json")
+                .exists()
+        );
+
+        // Beside the first, which is asked no more: one that crashes.
+        answers(&mut fakes, "crashes", "echo out of memory >&2; exit 101");
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        let warned = std::sync::Mutex::new(Vec::new());
+        run(&fakes.config, &film, &|event| {
+            warned.lock().unwrap().extend(event.warning_lines());
+        })
+        .unwrap();
+        let warned = warned.into_inner().unwrap().join("\n");
+        assert!(
+            warned.contains("could not be asked about `--nope`"),
+            "{warned}"
+        );
+        assert!(warned.contains("out of memory"), "{warned}");
+    }
+
+    /// What the encoder only finds out at the encode costs no separation:
+    /// the failure says so, and the next run starts there.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_encode_says_that_the_separation_is_kept() {
+        let mut fakes = Fakes::new("kept-separation");
+        iamf_encoder(&mut fakes, "case \"$said\" in *' 90'*) exit 1 ;; esac");
+        fakes.config.encoders = Encoder::Iamf.into();
+        fakes.config.keep_work = false;
+        fakes.config.iamf_opts = "--dialnorm 90".into();
+        let film = fakes.film("film.mkv");
+        let job = fakes.separated(&film);
+        let why = run(&fakes.config, &film, &|_| {}).unwrap_err().to_string();
+        assert!(why.contains("What was separated is kept in"), "{why}");
+        assert!(why.contains(&job.dir.display().to_string()), "{why}");
+        fakes.config.iamf_opts = "--dialnorm -9".into();
+        let done = run(&fakes.config, &film, &|_| {}).unwrap();
+        assert_eq!(done.resumed_at, Some(Step::Encode));
     }
 }

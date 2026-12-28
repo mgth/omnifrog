@@ -16,7 +16,7 @@
 
 use crate::config::{
     Coded, Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, IamfCodecs, Inference,
-    Pairs, Track, dee_clusters, dts_part, names_codec, rate_part,
+    Pairs, Track, dee_clusters, dts_part, rate_part,
 };
 use crate::encode::same_options;
 use crate::models::Model;
@@ -503,12 +503,7 @@ impl Manifest {
     /// The free options `track` is encoded with, of an IAMF: `iamf_opts`,
     /// and in a run of both codecs only what the track's takes of them.
     pub fn iamf_opts_of(&self, track: Track) -> String {
-        match track.codec {
-            Some(codec) if self.iamf_codecs.only().is_none() && !names_codec(&self.iamf_opts) => {
-                codec.taken(&self.iamf_opts)
-            }
-            _ => self.iamf_opts.clone(),
-        }
+        track.iamf_opts(&self.iamf_codecs, &self.iamf_opts)
     }
 
     /// The options `track` is encoded with in this run: `hz_opts` for

@@ -123,17 +123,19 @@ pub fn overlay_fits(elements: usize) -> Result<()> {
 /// streams of a run that names several sit beside one another; so has the
 /// Opus IAMF, `vf-opus.mka`, beside the FLAC one.
 pub fn stream(job: &Job, track: impl Into<Track>) -> PathBuf {
-    let track = track.into();
+    job.master_dir().join(stream_name(track.into()))
+}
+
+fn stream_name(track: Track) -> String {
     let codec = track.codec_part();
-    let name = match track.encoder {
+    match track.encoder {
         Encoder::Hz => format!("{REVOICED}.thd"),
         Encoder::Dee => format!("{REVOICED}-dee.thd"),
         Encoder::Joc => format!("{REVOICED}.ec3"),
         Encoder::Dtsx => format!("{REVOICED}-dts.mka"),
         Encoder::Iamf => format!("{REVOICED}{codec}.mka"),
         Encoder::IamfBed => format!("{REVOICED}-bed{codec}.mka"),
-    };
-    job.master_dir().join(name)
+    }
 }
 
 /// Where an earlier version wrote the stream of `track` when it is not where
@@ -404,23 +406,16 @@ pub(crate) fn harlettizer_in(
         Audio::Interleaved(interleave(job, revoiced, progress)?)
     };
     let _ = fs::remove_file(&out);
-    let mut command = crate::run::command(&program);
-    command.arg("encode").arg(&revoiced.header).args([
-        "--overlay",
-        &revoiced.voices.to_string(),
-        "--progress",
-    ]);
-    if let Audio::Mono(prefix) = &audio {
-        command.arg("--mono-prefix").arg(prefix);
-    }
-    if let Some(bits) = depth {
-        command.args(["--fold-depth", &bits.to_string()]);
-    }
     let passages = passages_list(job, Encoder::Hz.into(), takes.passages, hz_opts);
-    if let Some(Listed { path, ours: true }) = &passages {
-        command.arg(PASSAGES).arg(path);
-    }
-    command.args(&options).arg("--out").arg(&out);
+    let command = overlay_command(
+        &program,
+        &revoiced.header,
+        revoiced.voices,
+        &out,
+        &audio,
+        &measured(depth, None, passages.as_ref()),
+        &options,
+    );
     progress(Event::message(format!(
         "harlettizer encode, overlay of {} voices",
         revoiced.voices
@@ -443,6 +438,102 @@ pub(crate) fn harlettizer_in(
     })
 }
 
+/// `harlettizer encode <master> --overlay <voices> --progress
+/// [--mono-prefix <p>] <measured> <options> --out <thd>`.
+fn overlay_command(
+    program: &Path,
+    header: &Path,
+    voices: usize,
+    out: &Path,
+    audio: &Audio,
+    measured: &[String],
+    options: &[String],
+) -> Command {
+    let mut command = crate::run::command(program);
+    command.arg("encode").arg(header);
+    command.args(["--overlay", &voices.to_string(), "--progress"]);
+    if let Audio::Mono(prefix) = audio {
+        command.arg("--mono-prefix").arg(prefix);
+    }
+    command.args(measured).args(options).arg("--out").arg(out);
+    command
+}
+
+/// The options this program adds to the user's, for what it measured on
+/// the original, and where it reads the passages.
+fn measured(depth: Option<u32>, bits: Option<u32>, passages: Option<&Listed>) -> Vec<String> {
+    let listed = passages.filter(|list| list.ours);
+    [
+        ("--fold-depth", depth.map(|bits| bits.to_string())),
+        ("--bits", bits.map(|bits| bits.to_string())),
+        (PASSAGES, listed.map(|list| list.path.display().to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(flag, value)| Some([flag.to_string(), value?]))
+    .flatten()
+    .collect()
+}
+
+/// The command a run encodes `track` with, given these options, as if its
+/// master were at `header` and everything it writes in `dir`: what is only
+/// measured during the run has a likely value.
+pub(crate) fn command_for(
+    program: &Path,
+    track: Track,
+    options: &[String],
+    header: &Path,
+    dir: &Path,
+) -> Result<Command> {
+    let encoder = track.encoder;
+    let (mono, passages) = match encoder {
+        Encoder::Hz => {
+            let takes = Takes::of(program);
+            (takes.mono, takes.passages)
+        }
+        Encoder::Iamf | Encoder::IamfBed => {
+            let help = iamf_help(program)?;
+            let passages = encoder == Encoder::Iamf && help.contains(PASSAGES);
+            (help.contains("--mono-prefix"), passages)
+        }
+        _ => {
+            let help = render_help(program, encoder)?;
+            (help.contains("--mono-prefix"), false)
+        }
+    };
+    let audio = match mono {
+        true => Audio::Mono(dir.join("wave")),
+        false => Audio::Interleaved(dir.join("wave.caf")),
+    };
+    let listed = Listed {
+        path: dir.join("passages.tsv"),
+        ours: true,
+    };
+    let overlaid = matches!(encoder, Encoder::Hz | Encoder::Iamf);
+    let depth = (overlaid && !gives_fold_depth(options)).then_some(24);
+    let bits = depth_is_measured(track, options).then_some(24);
+    let passages = passages && option_value(&join(options), PASSAGES).is_none();
+    let measured = measured(depth, bits, passages.then_some(&listed));
+    let out = dir.join(stream_name(track));
+    Ok(match encoder {
+        Encoder::Hz => overlay_command(program, header, 1, &out, &audio, &measured, options),
+        Encoder::Iamf | Encoder::IamfBed => {
+            let options: Vec<String> = measured.iter().chain(options).cloned().collect();
+            iamf_command(program, header, encoder, 1, &out, &audio, &options)
+        }
+        _ => render_command(program, header, encoder, &out, &audio, options),
+    })
+}
+
+/// Whether the options say what the mixed elements are rounded to.
+fn gives_fold_depth(options: &[String]) -> bool {
+    options.iter().any(|o| o.starts_with("--fold-depth"))
+}
+
+/// Whether `track` is a FLAC whose depth nothing chose.
+fn depth_is_measured(track: Track, options: &[String]) -> bool {
+    track.codec == Some(IamfCodec::Flac) && !names_codec(&options.join(" "))
+}
+
 /// The depth the elements an overlay mixes a voice into are rounded to:
 /// the original's, measured, unless the options already say it — they are
 /// the user's, and a flag given twice is an error rather than a preference.
@@ -454,7 +545,7 @@ fn fold_depth(
     coded: Option<u32>,
     progress: Progress,
 ) -> Option<u32> {
-    if options.iter().any(|o| o.starts_with("--fold-depth")) {
+    if gives_fold_depth(options) {
         return None;
     }
     let (bits, why) = depth::of_original(&job.extract_dir());
@@ -479,7 +570,7 @@ fn fold_depth(
 /// with (it is among `options` then), or when the original cannot tell —
 /// harlettizer then codes 24.
 fn flac_depth(job: &Job, track: Track, options: &[String], progress: Progress) -> Option<u32> {
-    if track.codec != Some(IamfCodec::Flac) || names_codec(&options.join(" ")) {
+    if !depth_is_measured(track, options) {
         return None;
     }
     match depth::measured(&job.extract_dir()) {
@@ -536,25 +627,12 @@ pub fn iamf(
         }
         _ => None,
     };
-    let options: Vec<String> = depth
-        .map(|bits| vec!["--fold-depth".to_string(), bits.to_string()])
-        .unwrap_or_default()
-        .into_iter()
-        .chain(
-            flac_bits
-                .map(|bits| vec!["--bits".to_string(), bits.to_string()])
-                .unwrap_or_default(),
-        )
-        .chain(options)
-        .collect();
     let passages = match encoder {
         Encoder::Iamf => passages_list(job, track, help.contains(PASSAGES), iamf_opts),
         _ => None,
     };
-    let options: Vec<String> = passages
-        .iter()
-        .filter(|list| list.ours)
-        .flat_map(|list| [PASSAGES.to_string(), list.path.display().to_string()])
+    let options: Vec<String> = measured(depth, flac_bits, passages.as_ref())
+        .into_iter()
         .chain(options)
         .collect();
     let audio = if help.contains("--mono-prefix") {

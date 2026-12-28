@@ -36,8 +36,9 @@ pub enum Event {
     /// waited. Hundreds in a film, worth reading only when a run did not go
     /// as it should; a front end leaves them out.
     Trace { text: String },
-    /// Something is wrong with what the run wrote, which it kept: what it
-    /// is, why, and where in the film. A front end shows it in red.
+    /// Something is wrong with what the run wrote, which it kept, or could
+    /// not be checked before it: what it is, why, and where in the film. A
+    /// front end shows it in red.
     Warning {
         text: String,
         #[serde(default)]
