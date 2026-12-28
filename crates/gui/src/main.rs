@@ -10,6 +10,8 @@
 
 mod app;
 mod child;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod edit;
 mod run;
 mod task;
@@ -39,6 +41,8 @@ fn main() -> std::process::ExitCode {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
+            #[cfg(target_os = "linux")]
+            desktop::follow(&cc.egui_ctx);
             Ok(Box::new(app::App::new(&cc.egui_ctx, film)))
         }),
     ) {

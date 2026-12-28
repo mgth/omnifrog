@@ -100,9 +100,10 @@ would rather not type it:
   it was left unwatched. *Stop* ends the run with everything it started; the next run of the same
   film picks up at the step it was in.
 
-The window follows the system's light or dark theme. Its text is Adwaita Sans, cut down to the
-Latin, Greek and Cyrillic letters (SIL Open Font License, in `crates/gui/assets/fonts`), and its
-icons are Phosphor's (MIT), from the `egui-phosphor` crate.
+The window follows the system's light or dark theme; on Linux it asks the desktop portal, and is
+dark where there is none. Its text is Adwaita Sans, cut down to the Latin, Greek and Cyrillic
+letters (SIL Open Font License, in `crates/gui/assets/fonts`), and its icons are Phosphor's (MIT),
+from the `egui-phosphor` crate.
 
 The long work — the setup, the downloads, a run — is done by a second copy of the program
 (`omnifrog-gui --worker`, one JSON request on its standard input, one reply per line on its

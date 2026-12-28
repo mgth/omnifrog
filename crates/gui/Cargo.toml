@@ -31,6 +31,11 @@ egui = "0.36.2"
 egui-phosphor = { version = "0.14", default-features = false, features = ["regular"] }
 rfd = "0.16"
 
+# The desktop's light or dark setting, which winit does not read on Linux;
+# already here through `rfd` and `accesskit`.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
 # A cancelled run stops with everything it started: the worker leads a
 # process group (Unix) or sits in a job object (Windows), killed as one.
 [target.'cfg(unix)'.dependencies]
