@@ -146,9 +146,26 @@ impl Asked {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let child = command.spawn()?;
+        // Begun only once it is in its job: what it starts is in it too,
+        // however soon.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        }
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = command.spawn()?;
+        #[cfg(all(windows, test))]
+        thread::sleep(tests::BEFORE_THE_JOB.get());
         #[cfg(windows)]
         let job = Self::job_of(&child);
+        #[cfg(windows)]
+        if let Err(why) = Self::resume(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(why);
+        }
         Ok(Self {
             child,
             #[cfg(windows)]
@@ -156,8 +173,52 @@ impl Asked {
         })
     }
 
-    /// A job with `child` in it. What a program starts is in its job too;
-    /// this one has only just begun, and started nothing yet.
+    /// Let `child`, created suspended, begin. The library keeps no handle on
+    /// its thread, which is found by the process it belongs to.
+    #[cfg(windows)]
+    fn resume(child: &Child) -> std::io::Result<()> {
+        use std::io::Error;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+        // SAFETY: plain Win32 calls; each handle is owned from the moment it
+        // is known to be one, and the entry says its own size.
+        unsafe {
+            let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if threads == INVALID_HANDLE_VALUE {
+                return Err(Error::last_os_error());
+            }
+            let threads = OwnedHandle::from_raw_handle(threads);
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(threads.as_raw_handle(), &mut entry);
+            while more != 0 {
+                if entry.th32OwnerProcessID == child.id() {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if thread.is_null() {
+                        return Err(Error::last_os_error());
+                    }
+                    let thread = OwnedHandle::from_raw_handle(thread);
+                    // How many times it was suspended: not at all for a
+                    // thread something else put there.
+                    match ResumeThread(thread.as_raw_handle()) {
+                        u32::MAX => return Err(Error::last_os_error()),
+                        0 => {}
+                        _ => return Ok(()),
+                    }
+                }
+                more = Thread32Next(threads.as_raw_handle(), &mut entry);
+            }
+        }
+        Err(Error::other("its first thread was not found"))
+    }
+
+    /// A job with `child` in it. What a program starts is in its job too.
     #[cfg(windows)]
     fn job_of(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -509,6 +570,14 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(windows)]
+    thread_local! {
+        /// How long a program waits, created, for its job: a machine so busy
+        /// that it would have started others meanwhile.
+        pub(super) static BEFORE_THE_JOB: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
     #[test]
     fn a_program_that_ends_is_its_status() {
         let mut command = if cfg!(windows) {
@@ -580,7 +649,8 @@ mod tests {
     /// **Nothing a question started outlives it.** Asked, this test starts
     /// itself again and ends; that second one keeps the outputs and writes to
     /// a file for as long as it lives. It is stopped with the question, and a
-    /// program started apart is not.
+    /// program started apart is not. On Windows the job comes late: the
+    /// program must not have begun without it.
     #[test]
     fn what_a_question_started_is_stopped_with_it() {
         const ROLE: &str = "OMNIFROG_TEST_ASKED";
@@ -614,6 +684,8 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        #[cfg(windows)]
+        BEFORE_THE_JOB.set(Duration::from_secs(2));
         let why = answer(again("asked", &left), Duration::from_secs(5)).err();
         let why = why.unwrap().to_string();
         assert!(why.ends_with("no answer within 5 s"), "{why}");
