@@ -72,21 +72,21 @@ pub fn dub_part(media: &Media, chosen: &AudioTrack) -> Option<String> {
 /// whichever of its codes the track carries: `fra` is `fre` here.
 fn language_part(track: &AudioTrack) -> String {
     let language = track.language.as_deref();
-    let code = match iso3(language) {
-        "und" => primary(language),
-        code => code.to_string(),
-    };
-    let code = match TWO_CODES
-        .iter()
-        .find(|(_, other, two)| code == *other || code == *two)
-    {
-        Some((code, ..)) => code.to_string(),
-        None => code,
-    };
-    match code.as_str() {
+    let code = primary(language);
+    let code = languages()
+        .find(|codes| codes.contains(&code.as_str()))
+        .map_or(code.as_str(), |codes| codes[0]);
+    match code {
         "" | "und" => String::new(),
         _ => name_part(&format!("{code} {}", region(language).unwrap_or_default())),
     }
+}
+
+/// Each language of [`LANGUAGES`], its codes apart.
+fn languages() -> impl Iterator<Item = Vec<&'static str>> {
+    LANGUAGES
+        .split(',')
+        .map(|codes| codes.split_whitespace().collect())
 }
 
 fn title_part(track: &AudioTrack) -> String {
@@ -232,30 +232,29 @@ const LEAVE_AS_IS: [&str; 34] = [
     "tur", "ara", "heb", "hin", "tha", "ukr", "rum", "ron",
 ];
 
-/// The languages ISO 639-2 gives two codes, all of them: the bibliographic
-/// one, the terminological one, and the ISO 639-1 one.
-const TWO_CODES: [(&str, &str, &str); 20] = [
-    ("alb", "sqi", "sq"),
-    ("arm", "hye", "hy"),
-    ("baq", "eus", "eu"),
-    ("bur", "mya", "my"),
-    ("chi", "zho", "zh"),
-    ("cze", "ces", "cs"),
-    ("dut", "nld", "nl"),
-    ("fre", "fra", "fr"),
-    ("geo", "kat", "ka"),
-    ("ger", "deu", "de"),
-    ("gre", "ell", "el"),
-    ("ice", "isl", "is"),
-    ("mac", "mkd", "mk"),
-    ("mao", "mri", "mi"),
-    ("may", "msa", "ms"),
-    ("per", "fas", "fa"),
-    ("rum", "ron", "ro"),
-    ("slo", "slk", "sk"),
-    ("tib", "bod", "bo"),
-    ("wel", "cym", "cy"),
-];
+/// The codes of each language that has several: the ISO 639-2 one Matroska
+/// carries, the other where there are two, the ISO 639-1 one, and those since
+/// withdrawn.
+const LANGUAGES: &str = "\
+    aar aa, abk ab, afr af, aka ak, alb sqi sq, amh am, ara ar, arg an, arm hye hy, asm as, \
+    ava av, ave ae, aym ay, aze az, bak ba, bam bm, baq eus eu, bel be, ben bn, bis bi, \
+    bos bs, bre br, bul bg, bur mya my, cat ca, cha ch, che ce, chi zho zh, chu cu, chv cv, \
+    cor kw, cos co, cre cr, cze ces cs, dan da, div dv, dut nld nl, dzo dz, eng en, epo eo, \
+    est et, ewe ee, fao fo, fij fj, fin fi, fre fra fr, fry fy, ful ff, geo kat ka, \
+    ger deu de, gla gd, gle ga, glg gl, glv gv, gre ell el, grn gn, guj gu, hat ht, hau ha, \
+    heb he iw, her hz, hin hi, hmo ho, hrv hr scr, hun hu, ibo ig, ice isl is, ido io, iii ii, \
+    iku iu, ile ie, ina ia, ind id in, ipk ik, ita it, jav jv jw, jpn ja, kal kl, kan kn, \
+    kas ks, kau kr, kaz kk, khm km, kik ki, kin rw, kir ky, kom kv, kon kg, kor ko, kua kj, \
+    kur ku, lao lo, lat la, lav lv, lim li, lin ln, lit lt, ltz lb, lub lu, lug lg, \
+    mac mkd mk, mah mh, mal ml, mao mri mi, mar mr, may msa ms, mlg mg, mlt mt, mon mn, \
+    nau na, nav nv, nbl nr, nde nd, ndo ng, nep ne, nno nn, nob nb, nor no, nya ny, oci oc, \
+    oji oj, ori or, orm om, oss os, pan pa, per fas fa, pli pi, pol pl, por pt, pus ps, \
+    que qu, roh rm, rum ron ro mol mo, run rn, rus ru, sag sg, san sa, sin si, slo slk sk, \
+    slv sl, sme se, smo sm, sna sn, snd sd, som so, sot st, spa es, srd sc, srp sr scc, \
+    ssw ss, sun su, swa sw, swe sv, tah ty, tam ta, tat tt, tel te, tgk tg, tgl tl, tha th, \
+    tib bod bo, tir ti, ton to, tsn tn, tso ts, tuk tk, tur tr, twi tw, uig ug, ukr uk, \
+    urd ur, uzb uz, ven ve, vie vi, vol vo, wel cym cy, wln wa, wol wo, xho xh, yid yi ji, \
+    yor yo, zha za, zul zu";
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -421,13 +420,26 @@ pub(crate) mod tests {
         assert_eq!(named("fra", "VFQ", "eng"), "dub-vfq");
         assert_eq!(named("fra-CA", "VFQ", "eng"), "dub-fre_ca");
         assert_eq!(named("fra-CA", "VFQ", "fr-CA"), "dub-vfq");
-        for (one, other, two) in TWO_CODES {
-            for (a, b) in [(one, other), (other, one), (two, other), (other, two)] {
-                assert_eq!(named(a, "Kino", b), "dub-kino", "{a} {b}");
+        assert_eq!(named("vi", "Kino", "vie"), "dub-kino");
+        assert_eq!(named("vi", "Kino", "eng"), "dub-vie");
+        for codes in languages() {
+            assert!(codes.len() > 1 && codes[0].len() == 3, "{codes:?}");
+            for a in &codes {
+                for b in &codes {
+                    assert_eq!(named(a, "Kino", b), "dub-kino", "{a} {b}");
+                }
+                if codes[0] != "fre" {
+                    assert_eq!(named(a, "Kino", "fre"), format!("dub-{}", codes[0]));
+                }
             }
-            if one != "fre" {
-                assert_eq!(named(other, "Kino", "eng"), format!("dub-{one}"));
-            }
+        }
+        // No code under two languages, and Matroska's is the one `iso3` gives.
+        let all: Vec<_> = languages().flatten().collect();
+        let once: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(once.len(), all.len());
+        for (two, three) in TABLE {
+            let mut known = languages();
+            assert!(known.any(|l| l[0] == three && l.contains(&two)), "{two}");
         }
     }
 
