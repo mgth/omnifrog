@@ -24,14 +24,18 @@ realfft.workspace = true
 # A connection to an ssh agent's socket that cannot wait (remote::agent).
 [target.'cfg(unix)'.dependencies]
 socket2.workspace = true
+# Stopping all that a question asked of a program started (run::answer).
+libc = "0.2"
 
 # The separation lock, on one byte of the lock file rather than on all of
 # it, so the id in the file stays readable to the run that is refused.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
 ] }
 
 [dev-dependencies]

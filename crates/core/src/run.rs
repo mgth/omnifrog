@@ -130,19 +130,100 @@ pub struct Answer {
     pub stderr: String,
 }
 
+/// A program that was asked something, and whatever it started in turn, to
+/// be stopped together: a process group of its own, or a job on Windows.
+struct Asked {
+    child: Child,
+    /// `None`: Windows made none, and only the program is stopped.
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Asked {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command.spawn()?;
+        #[cfg(windows)]
+        let job = Self::job_of(&child);
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    /// A job with `child` in it. What a program starts is in its job too;
+    /// this one has only just begun, and started nothing yet.
+    #[cfg(windows)]
+    fn job_of(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: plain Win32 calls; the job's handle is owned from the
+        // moment it is known to be one, and the child's outlives the call.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let job = OwnedHandle::from_raw_handle(job);
+            (AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0)
+                .then_some(job)
+        }
+    }
+
+    /// Its status, if it ends before `until`.
+    fn ended(&mut self, until: Instant) -> std::io::Result<Option<ExitStatus>> {
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(Some(status));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(left.min(Duration::from_millis(10)));
+        }
+    }
+
+    /// Stop it and what it started. It must not have been waited for: until
+    /// then its number, which is its group's, is nobody else's.
+    fn stop(mut self) {
+        #[cfg(unix)]
+        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: a plain system call, on the group made for the child.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: a plain Win32 call on a job this owns.
+            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Run `command`, which is only asked something, and hand over its answer:
 /// an error when it does not start, and when it, or what it started and
-/// left with its outputs, is not done `within` this time.
+/// left with its outputs, is not done `within` this time. All of it is
+/// stopped then.
 pub fn answer(mut command: Command, within: Duration) -> Result<Answer> {
     let program = std::path::PathBuf::from(command.get_program());
     let until = Instant::now() + within;
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut asked = Asked::spawn(&mut command)
         .map_err(|e| Error::msg(format!("{}: {}", program.display(), start_error(&e))))?;
     // Read apart: a read cannot be given up, but whoever waits for it can.
+    // It ends once nobody holds the other end any more.
     fn all(mut from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
         let (read, there) = mpsc::channel();
         thread::spawn(move || {
@@ -152,27 +233,27 @@ pub fn answer(mut command: Command, within: Duration) -> Result<Answer> {
         });
         there
     }
-    let stdout = all(child.stdout.take().expect("piped"));
-    let stderr = all(child.stderr.take().expect("piped"));
+    let stdout = all(asked.child.stdout.take().expect("piped"));
+    let stderr = all(asked.child.stderr.take().expect("piped"));
     let left = || until.saturating_duration_since(Instant::now());
     let said = stdout
         .recv_timeout(left())
         .and_then(|stdout| Ok((stdout, stderr.recv_timeout(left())?)));
-    let within_what_is_left = if said.is_ok() { left() } else { Duration::ZERO };
-    let ended = watch(&mut child, None, Some(within_what_is_left), None)
-        .map_err(|e| Error::io(&program, e))?;
-    match (said, ended) {
-        (Ok((stdout, stderr)), Ok(status)) => Ok(Answer {
+    if let Ok((stdout, stderr)) = said
+        && let Some(status) = asked.ended(until).map_err(|e| Error::io(&program, e))?
+    {
+        return Ok(Answer {
             status,
             stdout,
             stderr,
-        }),
-        _ => Err(Error::msg(format!(
-            "{}: no answer within {} s",
-            program.display(),
-            within.as_secs_f64()
-        ))),
+        });
     }
+    asked.stop();
+    Err(Error::msg(format!(
+        "{}: no answer within {} s",
+        program.display(),
+        within.as_secs_f64()
+    )))
 }
 
 /// A command for `program`, as every program this crate starts is made.
@@ -494,6 +575,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ended, Err(Cut::TimedOut));
+    }
+
+    /// **Nothing a question started outlives it.** Asked, this test starts
+    /// itself again and ends; that second one keeps the outputs and writes to
+    /// a file for as long as it lives. It is stopped with the question, and a
+    /// program started apart is not.
+    #[test]
+    fn what_a_question_started_is_stopped_with_it() {
+        const ROLE: &str = "OMNIFROG_TEST_ASKED";
+        const BEATS: &str = "OMNIFROG_TEST_BEATS";
+        let again = |role: &str, beats: &std::path::Path| {
+            let mut command = super::command(std::env::current_exe().unwrap());
+            command
+                .args(["run::tests::what_a_question_started_is_stopped_with_it"])
+                .args(["--exact", "--nocapture"])
+                .env(ROLE, role)
+                .env(BEATS, beats);
+            command
+        };
+        if let Ok(role) = std::env::var(ROLE) {
+            let beats = std::path::PathBuf::from(std::env::var_os(BEATS).unwrap());
+            if role == "asked" {
+                again("left", &beats).spawn().unwrap();
+                std::process::exit(0);
+            }
+            for beat in 0..600 {
+                std::fs::write(&beats, beat.to_string()).unwrap();
+                thread::sleep(Duration::from_millis(50));
+            }
+            std::process::exit(0);
+        }
+        let dir = std::env::temp_dir().join(format!("omnifrog-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (left, apart) = (dir.join("left"), dir.join("apart"));
+        let mut other = again("left", &apart)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let why = answer(again("asked", &left), Duration::from_secs(5)).err();
+        let why = why.unwrap().to_string();
+        assert!(why.ends_with("no answer within 5 s"), "{why}");
+        let last = std::fs::read_to_string(&left).expect("it was started");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(std::fs::read_to_string(&left).unwrap(), last);
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

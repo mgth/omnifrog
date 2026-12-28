@@ -2800,6 +2800,7 @@ name = "omnifrog-core"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "libc",
  "rayon",
  "rcgen",
  "realfft",
