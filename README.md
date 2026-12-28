@@ -82,7 +82,7 @@ would rather not type it:
   with it is refused, before anything of it starts.
 - **Film.** Choose or drop a file: its audio tracks, the original and the dub preselected as
   `dub` would take them (a scene only as the original, a channel track only as the dub); `.mka`
-  or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, E-AC-3
+  or `.mkv`, a trial of a passage, the formats (TrueHD by harlettizer or by Dee, E-AC-3
   with joint object coding, DTS:X, IAMF — the voices panned onto the objects or on the bed, or a
   track of each): a switch each, and the run writes a track for every one that is on; kept in the
   configuration, as `encoder`. Each format that is on says under its name what it is set to (its
@@ -296,7 +296,7 @@ omnifrog probe FILE                   the audio tracks, and which two a run woul
 omnifrog bench-vram ELEMENT.wav       device memory and time of the separation under several settings
 omnifrog remotes                      whether each machine of `remotes` can take separation passes
 omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|joc|dtsx|iamf|iamf-bed[,…]] [--seconds N]
-                     [--gain-db X] [--hz-opts "…"] [--joc-opts "…"] [--dts-opts "…"] [--iamf-opts "…"]
+                     [--start TIME] [--gain-db X] [--hz-opts "…"] [--joc-opts "…"] [--dts-opts "…"] [--iamf-opts "…"]
                      [--iamf-codec flac|opus|flac,opus] [--iamf-bitrate N] [--iamf-bits source|16|24] [--dee-elements 12|14|16]
                      [--pairs LIST] [--no-cancel-duplicates]
                      [--out DIR] [--work DIR] [--restart] [--json]
@@ -321,7 +321,20 @@ there is an `.mka` for each, or all their tracks in the one `.mkv` ([above](#sev
 starts after its picture — a disc remux can start it two seconds in — has the new track shifted by
 the same amount, so it plays where the original does.
 
-A run is a job: one directory per film under the working directory, `<film>.omnifrog`, holding
+`--seconds N` reads N seconds of the film, from `--start TIME` if it is given (seconds or
+`h:mm:ss`): a trial, to listen to before the whole film. The passage is at the end of its name,
+`…-hz-trial-300s.mka`, `…-hz-trial-300s-from-1h02m03.mka` (a fraction of a second after a `_`:
+`…-from-1h02m03_5.mka`), so it is written beside the film's track and the trials of other passages,
+never over them. Earlier versions gave a trial the film's own name: such a file is not renamed nor
+deleted, but a run of the whole film writes over it, as it always did. Move it elsewhere first to
+keep it.
+
+A run is a job: one directory per film under the working directory, `<film>.omnifrog`, and a second
+one for its trials, `<film>.omnifrog-trial`. A trial neither reads nor changes what the film's run
+left, nor the other way round, and each resumes where it stopped. The trials of a film share theirs:
+another passage starts it over. Each directory takes its own room, and is removed at the end of its
+own run, or kept with `keep_work: true`; one whose run was stopped stays until that run is finished
+or it is deleted by hand. A directory holds
 
 - `1.extract/` — the master set `vo.atmos` and its metadata, one `vo_<id>.wav` per waveform of the
   original, one `vf_<channel>.wav` per channel of the dub;
@@ -514,7 +527,7 @@ See [`crates/bench/README.md`](crates/bench/README.md).
 (`OMNIFROG_CONFIG` overrides; `OMNIFROG_DATA` moves the venv, MSST, models and work directories). Every key is optional:
 
 ```yaml
-work_dir: /mnt/fast/work         # temporaries, 30-45 GB per film, the worker's own in .separating.tmp; ASCII only if Dee encodes
+work_dir: /mnt/fast/work         # temporaries, 30-45 GB per film, its trials in a directory apart, the worker's own in .separating.tmp; ASCII only if Dee encodes
 models_dir: ~/models             # checkpoints, configs, replacement modules
 python: ~/venv/bin/python        # set by `setup`
 msst_dir: ~/msst                 # set by `setup`

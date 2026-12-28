@@ -75,10 +75,10 @@ enum Command {
         /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; joc writes E-AC-3 with joint object coding, the lossy Atmos; dtsx writes DTS-HD Master Audio with DTS:X, a fixed 7.1.4; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-bed with the voices on the bed. Several, apart by commas, write a track each from one run: --encoder hz,joc,iamf
         #[arg(long, value_name = "hz|dee|joc|dtsx|iamf|iamf-bed[,…]", value_parser = parse_encoders)]
         encoder: Option<Encoders>,
-        /// Read only this many seconds of the film, for a trial run
+        /// Read only this many seconds of the film, for a trial: it has a track and a work directory of its own, beside the film's
         #[arg(long)]
         seconds: Option<f64>,
-        /// Read from this point of the film rather than its beginning, for a trial of a scene: seconds or [h:]mm:ss; the run starts at the original's first keyframe at or after it
+        /// Read from this point of the film rather than its beginning, for a trial of a scene, on its own as with --seconds: seconds or [h:]mm:ss; the run starts at the original's first keyframe at or after it
         #[arg(long, value_parser = parse_time)]
         start: Option<f64>,
         /// Offset of the dub's voices against the original's dialogue, in dB

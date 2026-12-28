@@ -579,7 +579,7 @@ fn folders(app: &mut App, ui: &mut Ui) {
         for (label, hint, current, slot) in [
             (
                 "Work",
-                "the jobs' temporaries: 30 to 45 GB a film",
+                "the jobs' temporaries: 30 to 45 GB a film, and a folder apart for its trials",
                 work,
                 &mut app.config.work_dir,
             ),
@@ -622,6 +622,10 @@ fn folders(app: &mut App, ui: &mut Ui) {
                 ui,
                 &mut app.config.keep_work,
                 "a job's temporaries after it succeeds",
+            )
+            .on_hover_text(
+                "a film has two folders there, its own and its trials': each goes when its run \
+                 succeeds, unless they are kept",
             )
             .changed();
         });

@@ -496,6 +496,13 @@ fn trial(ui: &mut Ui, form: &mut DubForm, media: &Media) {
             }
         });
     });
+    if form.trial {
+        theme::note(
+            ui,
+            "written to a file of its own, from a work folder of its own: the film's track and \
+             where its run stopped are left as they are",
+        );
+    }
 }
 
 /// Whether there is a film to start on, and so a [`start_bar`] to draw.
@@ -570,11 +577,16 @@ fn writes(app: &App) -> String {
     let form = &app.form;
     let mut text = String::new();
     let films = app.more.len() + 1;
+    let seconds = form.seconds;
+    let from = match form.start {
+        start if start > 0.0 => format!(" from {}", time_of_day(start)),
+        _ => String::new(),
+    };
     text += &match (form.trial, films) {
         (false, 1) => String::new(),
         (false, _) => format!("{films} films · "),
-        (true, 1) => format!("A trial of {:.0} s · ", form.seconds),
-        (true, _) => format!("{films} films, a trial of {:.0} s of each · ", form.seconds),
+        (true, 1) => format!("A trial of {seconds} s{from} · "),
+        (true, _) => format!("{films} films, a trial of {seconds} s of each{from} · "),
     };
     text += &view_formats::chosen(&app.config).join(", ");
     text += if form.mkv && !form.trial {
@@ -588,10 +600,14 @@ fn writes(app: &App) -> String {
     }
 }
 
-/// Seconds into the film as `h:mm:ss`.
+/// Seconds into the film as `h:mm:ss`, with the fraction of one that is
+/// asked for: a trial's file is named for it.
 fn time_of_day(seconds: f64) -> String {
-    let s = seconds.max(0.0).round() as u64;
-    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    let seconds = seconds.max(0.0);
+    let s = seconds as u64;
+    let text = seconds.to_string();
+    let rest = text.find('.').map_or("", |at| &text[at..]);
+    format!("{}:{:02}:{:02}{rest}", s / 3600, s / 60 % 60, s % 60)
 }
 
 /// `h:mm:ss`, `mm:ss` or seconds.
@@ -816,6 +832,9 @@ pub(crate) mod tests {
         app.form.trial = true;
         app.form.seconds = 60.0;
         assert!(writes(&app).starts_with("A trial of 60 s · "));
+        app.form.start = 3723.5;
+        assert!(writes(&app).starts_with("A trial of 60 s from 1:02:03.5 · "));
+        app.form.start = 0.0;
         app.more = vec!["/films/second.mkv".into(), "/films/third.mkv".into()];
         assert!(writes(&app).starts_with("3 films, a trial of 60 s of each · "));
         app.form.trial = false;
@@ -847,6 +866,8 @@ pub(crate) mod tests {
     #[test]
     fn a_time_is_read_as_it_is_written() {
         assert_eq!(time_of_day(3723.0), "1:02:03");
+        assert_eq!(time_of_day(3723.025), "1:02:03.025");
+        assert_eq!(parse_time("1:02:03.025"), Some(3723.025));
         for text in ["1:02:03", "62:03", "3723"] {
             assert_eq!(parse_time(text), Some(3723.0), "{text}");
         }

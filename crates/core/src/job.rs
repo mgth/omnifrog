@@ -528,6 +528,33 @@ impl Manifest {
         }
     }
 
+    /// Whether the run reads a passage of the film alone, to be listened
+    /// to. It is another job than the film's ([`Job::new`]).
+    pub fn is_trial(&self) -> bool {
+        self.seconds.is_some() || self.start.is_some()
+    }
+
+    /// What a trial puts in a name: its length and where it starts, exactly,
+    /// so that two passages are two files, `trial-300s-from-1h02m03`. Empty
+    /// for the whole film.
+    fn trial_part(&self) -> String {
+        if !self.is_trial() {
+            return String::new();
+        }
+        let mut part = "trial".to_string();
+        if let Some(seconds) = self.seconds {
+            part += &format!("-{}s", undotted(seconds));
+        }
+        if let Some(start) = self.start {
+            let whole = start as u64;
+            let clock = format!("{}h{:02}m{:02}", whole / 3600, whole / 60 % 60, whole % 60);
+            let text = undotted(start);
+            let rest = text.find('_').map_or("", |at| &text[at..]);
+            part += &format!("-from-{clock}{rest}");
+        }
+        part
+    }
+
     /// When the original's first extracted sample plays on the film's clock:
     /// the keyframe a run from a start point was cut at, else the track's
     /// own start. What the new track is shifted by.
@@ -771,9 +798,19 @@ fn short(name: &str, most: usize) -> String {
     format!("{head}~{hash:08x}")
 }
 
+/// Every digit of `value`, `90_5`: a dot would end the output's one segment
+/// after the film's name ([`Job::named`]).
+fn undotted(value: f64) -> String {
+    value.to_string().replace('.', "_")
+}
+
 impl Job {
     /// The job of a manifest: one directory per film under the working
-    /// directory, `<film>.omnifrog`.
+    /// directory, `<film>.omnifrog`, and another for its trials,
+    /// `<film>.omnifrog-trial`: a trial made while the film is halfway
+    /// would otherwise start its separation over. Trials share theirs, so
+    /// what a film can leave there is one of them. No film's name gives the
+    /// one the ending of the other.
     ///
     /// The suffix is what keeps it this program's own. Another tool may
     /// name its jobs after the film alone, and a working directory shared
@@ -782,12 +819,12 @@ impl Job {
     /// clean.
     pub fn new(config: &Config, manifest: Manifest) -> Self {
         Self {
-            dir: Self::directory(config, &manifest.source),
+            dir: Self::directory(config, &manifest.source, manifest.is_trial()),
             manifest,
         }
     }
 
-    pub(crate) fn directory(config: &Config, source: &Path) -> PathBuf {
+    pub(crate) fn directory(config: &Config, source: &Path, trial: bool) -> PathBuf {
         let stem = source
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -798,7 +835,10 @@ impl Job {
         } else {
             text::ascii(&stem)
         };
-        config.work_dir().join(format!("{name}.{}", crate::NAME))
+        let ending = if trial { "-trial" } else { "" };
+        config
+            .work_dir()
+            .join(format!("{name}.{}{ending}", crate::NAME))
     }
 
     /// The master set of the original, its waveforms, and the dub's
@@ -865,7 +905,8 @@ impl Job {
             .join("-")
     }
 
-    /// `<film>.Omnifrog-<code>-<code>-<encoders>.<extension>`.
+    /// `<film>.Omnifrog-<code>-<code>-<encoders>.<extension>`, a trial's
+    /// passage after the encoders ([`Manifest::trial_part`]).
     ///
     /// One dotted segment after the film's name, never two: a tool that
     /// pairs the track with its film takes everything before the *last*
@@ -873,11 +914,16 @@ impl Job {
     /// `Some.Film.Omnifrog.uhav.mka` would make it believe in a film called
     /// `Some.Film.Omnifrog`.
     fn named(&self, encoders: &str) -> String {
-        let label = ["Omnifrog", &self.manifest.model_codes(), encoders]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
+        let label = [
+            "Omnifrog",
+            &self.manifest.model_codes(),
+            encoders,
+            &self.manifest.trial_part(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
         let extension = if self.manifest.mkv { "mkv" } else { "mka" };
         format!("{}.{label}.{extension}", self.stem())
     }
@@ -1940,6 +1986,64 @@ pub(crate) mod tests {
                 "/out/Some.Film.Omnifrog-uhav-ubb7-hz+iamf-opus48.mkv"
             )]
         );
+    }
+
+    /// The names of a trial say the passage, to the last digit, after the
+    /// settings that are not the usual ones; the film's stay as they were.
+    #[test]
+    fn a_trial_is_named_for_its_passage() {
+        let config = Config {
+            work_dir: Some("/work".into()),
+            ..Config::default()
+        };
+        let trial = |seconds, start| {
+            let mut m = manifest();
+            (m.seconds, m.start) = (seconds, start);
+            Job::new(&config, m)
+        };
+        let mut names = std::collections::BTreeSet::new();
+        for (seconds, start, expected) in [
+            (None, None, "hz"),
+            (Some(300.0), None, "hz-trial-300s"),
+            (Some(300.0), Some(3723.0), "hz-trial-300s-from-1h02m03"),
+            (Some(300.0), Some(3723.25), "hz-trial-300s-from-1h02m03_25"),
+            (
+                Some(300.0),
+                Some(3723.025),
+                "hz-trial-300s-from-1h02m03_025",
+            ),
+            (Some(300.0), Some(300.0), "hz-trial-300s-from-0h05m00"),
+            (Some(90.5), Some(0.5), "hz-trial-90_5s-from-0h00m00_5"),
+            (Some(905.0), None, "hz-trial-905s"),
+            // To the end of the film.
+            (None, Some(36_000.0), "hz-trial-from-10h00m00"),
+        ] {
+            let job = trial(seconds, start);
+            let name = job.output_names().remove(0);
+            assert_eq!(name, format!("Some.Film.Omnifrog-uhav-ubb7-{expected}.mka"));
+            assert_eq!(name.rsplit_once('.').unwrap().0.matches('.').count(), 2);
+            assert!(names.insert(name));
+            let dir = match expected {
+                "hz" => "/work/Some.Film.omnifrog",
+                _ => "/work/Some.Film.omnifrog-trial",
+            };
+            assert_eq!(job.dir, Path::new(dir));
+        }
+        let mut job = trial(Some(300.0), None);
+        job.manifest.encoders = "joc,dtsx".parse().unwrap();
+        job.manifest.joc_opts = "--bitrate 640".into();
+        assert_eq!(
+            job.output_names(),
+            [
+                "Some.Film.Omnifrog-uhav-ubb7-joc-640-trial-300s.mka",
+                "Some.Film.Omnifrog-uhav-ubb7-dtsx-trial-300s.mka"
+            ]
+        );
+        // Whatever a film is called, its directory is no other's trials'.
+        for name in ["Some.Film.trial", "Some.Film.omnifrog-trial"] {
+            let film = Job::directory(&config, Path::new(name), false);
+            assert_ne!(film, job.dir);
+        }
     }
 
     #[test]
