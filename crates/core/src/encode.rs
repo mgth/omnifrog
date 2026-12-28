@@ -1022,31 +1022,34 @@ fn declining(refusal: &str) -> Option<&'static str> {
     }
 }
 
-/// `text` as one argument to type in a terminal of this system: between
-/// double quotes, which any shell reads, unless it holds what would not come
-/// through them.
-fn typed(text: &str, windows: bool) -> String {
-    if !windows {
-        return match text.contains(['"', '$', '`', '\\', '!']) {
-            true => crate::remote::quote(text),
-            false => format!("\"{text}\""),
-        };
-    }
-    // A quote is escaped there by a backslash, and the backslashes just
-    // before one are doubled; the others are what they are.
-    let mut out = String::from("\"");
-    let mut slashes = 0;
-    for c in text.chars() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => out.push_str(&"\\".repeat(std::mem::take(&mut slashes) + 1)),
-            _ => slashes = 0,
+/// `options` as one argument to type in a terminal of this system, between
+/// double quotes where they do; their own quotes are then single ones, which
+/// [`split`] reads as well and every shell leaves alone there. `None` where
+/// no form is read alike by the two shells of Windows.
+fn typed(options: &str, windows: bool) -> Option<String> {
+    let word = |word: &String| match word.contains('\'') {
+        false if word.is_empty() || word.contains(|c: char| c.is_whitespace() || c == '"') => {
+            format!("'{word}'")
         }
-        out.push(c);
+        false => word.clone(),
+        true => join(std::slice::from_ref(word)),
+    };
+    let text = split(options).map_or(options.to_string(), |words| {
+        words.iter().map(word).collect::<Vec<_>>().join(" ")
+    });
+    let plain = match windows {
+        // PowerShell takes the typographic ones for quotes too; a backslash
+        // at the end would escape the closing one.
+        true => {
+            !text.contains(['"', '\u{201c}', '\u{201d}', '\u{201e}', '$', '`', '%'])
+                && !text.ends_with('\\')
+        }
+        false => !text.contains(['"', '$', '`', '\\', '!']),
+    };
+    if plain {
+        return Some(format!("\"{text}\""));
     }
-    out.push_str(&"\\".repeat(slashes));
-    out.push('"');
-    out
+    (!windows).then(|| crate::remote::quote(&text))
 }
 
 /// What a refused overlay tells the user: the encoder's own lines, where
@@ -1079,15 +1082,15 @@ fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log
             // In place of the bound the options set, if they do.
             set_option(&mut options, flag, Some("0"));
         }
-        let option = if encoder.is_iamf() {
-            "--iamf-opts"
-        } else {
-            "--hz-opts"
+        let option = if encoder.is_iamf() { "iamf" } else { "hz" };
+        let how = match typed(&options, cfg!(windows)) {
+            Some(argument) => format!("--{option}-opts {argument}"),
+            // In the settings no shell reads them.
+            None => format!("{option}_opts, in the settings: {options}"),
         };
         text.push_str(&format!(
             "To accept it as it is, decline the bound that refused it — the separation is kept, \
-             only the encode runs again:\n  {option} {}\n",
-            typed(&options, cfg!(windows))
+             only the encode runs again:\n  {how}\n"
         ));
     }
     if flags.len() < refusals.len() {
@@ -1537,9 +1540,10 @@ mod tests {
             Path::new("/job/vf.thd"),
             Path::new("/job/log"),
         );
-        let options = r#"--overlay-cost 0 --overlay-report "a file""#;
-        let advice = format!("--hz-opts {}", typed(options, cfg!(windows)));
-        assert!(said.contains(&advice), "{said}");
+        assert!(
+            said.contains(r#"--hz-opts "--overlay-cost 0 --overlay-report 'a file'""#),
+            "{said}"
+        );
         let stranded = "error: overlay: 40 source-blocks (6.0 %) were audible with no element to carry them at all".to_string();
         assert_eq!(declining(&stranded), None);
         let said = refused(
@@ -1559,23 +1563,43 @@ mod tests {
     /// The options to type again reach the command as they are.
     #[test]
     fn options_to_type_again_come_through_the_shell() {
-        assert_eq!(typed("--overlay-cost 0", false), "\"--overlay-cost 0\"");
-        assert_eq!(typed("--overlay-cost 0", true), "\"--overlay-cost 0\"");
+        // Read alike by sh, cmd and PowerShell.
+        for (options, expected) in [
+            ("--overlay-cost 0", r#""--overlay-cost 0""#),
+            (
+                r#"--r "a file.json" --s ''"#,
+                r#""--r 'a file.json' --s ''""#,
+            ),
+        ] {
+            for windows in [false, true] {
+                assert_eq!(typed(options, windows).as_deref(), Some(expected));
+            }
+        }
         assert_eq!(
-            typed(r#"--r "C:\a b\r.json" --s "d\" --t \"#, true),
-            r#""--r \"C:\a b\r.json\" --s \"d\\\" --t \\""#
+            typed(r#"--r "C:\a b\r.json""#, true).as_deref(),
+            Some(r#""--r 'C:\a b\r.json'""#)
         );
+        // What one of the two Windows has would not hand over as it is.
+        for options in [
+            r#"--r "today's report.json""#,
+            r"--r $HOME\r.json",
+            r"--r %TEMP%\r.json",
+            r"--r C:\dir\",
+        ] {
+            assert_eq!(typed(options, true), None, "{options}");
+        }
         #[cfg(unix)]
         for options in [
             "--overlay-cost 0",
             r#"--overlay-report "today's report.json" --overlay-cost 0"#,
-            "--overlay-report 'a file'",
+            r#"--overlay-report 'a "file"'"#,
             r"--overlay-report $HOME/`x`\\y!z",
         ] {
-            let command = format!("printf %s {}", typed(options, false));
+            let command = format!("printf %s {}", typed(options, false).unwrap());
             let said = Command::new("sh").arg("-c").arg(&command).output().unwrap();
             assert!(said.status.success(), "{command}");
-            assert_eq!(String::from_utf8_lossy(&said.stdout), options);
+            let read = String::from_utf8_lossy(&said.stdout).into_owned();
+            assert_eq!(split(&read).unwrap(), split(options).unwrap());
         }
     }
 
