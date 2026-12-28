@@ -22,6 +22,7 @@ use crate::encode::same_options;
 use crate::models::Model;
 use crate::outside::Outside;
 use crate::probe::{AudioTrack, Media};
+use crate::remux::LONGEST_NAME;
 use crate::text;
 use crate::{Error, NAME, Result, VERSION};
 use serde::de::Error as _;
@@ -780,21 +781,43 @@ pub struct Job {
 /// pipeline, has no such limit.
 const WINDOWS_NAME: usize = 48;
 
-/// `name` cut to `most` characters, with a hash of the whole of it where it
-/// was cut, so two long names that start alike stay two directories. The
-/// hash is FNV-1a, spelled out rather than taken from the standard library,
-/// whose hasher may change between releases: a job has to find its
-/// directory again after an upgrade.
+/// `name` cut to `most` characters ([`cut`]).
 fn short(name: &str, most: usize) -> String {
     if name.chars().count() <= most {
         return name.to_string();
     }
+    let head: String = name.chars().take(most - HASH).collect();
+    cut(name, &head)
+}
+
+/// `film` and `rest`, the film cut ([`cut`]) where both are more than `most`
+/// bytes, which is what a file system counts.
+fn fitted(film: &str, rest: &str, most: usize) -> String {
+    let room = most.saturating_sub(rest.len());
+    if film.len() <= room {
+        return format!("{film}{rest}");
+    }
+    let mut head = room.saturating_sub(HASH);
+    while !film.is_char_boundary(head) {
+        head -= 1;
+    }
+    format!("{}{rest}", cut(film, &film[..head]))
+}
+
+/// How long the hash of [`cut`] is.
+const HASH: usize = 9;
+
+/// `head`, the beginning of `name`, with a hash of the whole of it where it
+/// was cut, so two long names that start alike stay two. The hash is FNV-1a,
+/// spelled out rather than taken from the standard library, whose hasher may
+/// change between releases: a job has to find its directory again after an
+/// upgrade.
+fn cut(name: &str, head: &str) -> String {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in name.bytes() {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    let head: String = name.chars().take(most - 9).collect();
     format!("{head}~{hash:08x}")
 }
 
@@ -835,10 +858,11 @@ impl Job {
         } else {
             text::ascii(&stem)
         };
-        let ending = if trial { "-trial" } else { "" };
-        config
-            .work_dir()
-            .join(format!("{name}.{}{ending}", crate::NAME))
+        let ending = format!(".{}", crate::NAME);
+        config.work_dir().join(match trial {
+            true => fitted(&name, &format!("{ending}-trial"), 255),
+            false => name + &ending,
+        })
     }
 
     /// The master set of the original, its waveforms, and the dub's
@@ -913,6 +937,10 @@ impl Job {
     /// dot of the name, and a film's own name is full of dots.
     /// `Some.Film.Omnifrog.uhav.mka` would make it believe in a film called
     /// `Some.Film.Omnifrog`.
+    ///
+    /// The passage makes the name longer than the film's track: the film's
+    /// part of it is cut where the two would not fit, which a run would find
+    /// out once all is encoded.
     fn named(&self, encoders: &str) -> String {
         let label = [
             "Omnifrog",
@@ -925,7 +953,11 @@ impl Job {
         .collect::<Vec<_>>()
         .join("-");
         let extension = if self.manifest.mkv { "mkv" } else { "mka" };
-        format!("{}.{label}.{extension}", self.stem())
+        let rest = format!(".{label}.{extension}");
+        match self.manifest.is_trial() {
+            true => fitted(&self.stem(), &rest, LONGEST_NAME),
+            false => self.stem() + &rest,
+        }
     }
 
     /// The files a run writes, by name. An `.mka` holds one track, so
@@ -2224,6 +2256,48 @@ pub(crate) mod tests {
         assert_ne!(cut, short(&other, WINDOWS_NAME));
         // A short name is left alone.
         assert_eq!(short("Some.Film", WINDOWS_NAME), "Some.Film");
+    }
+
+    /// A trial's name and directory hold where the film's do, in bytes and
+    /// with the temporary the track is written to first.
+    #[test]
+    fn a_trial_of_a_film_with_a_long_name_fits() {
+        let config = Config {
+            work_dir: Some("/work".into()),
+            ..Config::default()
+        };
+        let job = |stem: &str, start| {
+            let mut m = manifest();
+            m.source = format!("/films/{stem}.mkv").into();
+            if start > 0.0 {
+                (m.seconds, m.start) = (Some(300.0), Some(start));
+            }
+            Job::new(&config, m)
+        };
+        let name = |stem: &str, start| job(stem, start).output_names().remove(0);
+        let rest = |clock: &str| format!(".Omnifrog-uhav-ubb7-hz-trial-300s-from-{clock}.mka");
+        for letter in ["a", "é", "長", "🎬"] {
+            for bytes in [180, 198, 212, 240, 248] {
+                let film = letter.repeat(bytes / letter.len());
+                let tail = rest("1h02m03_5");
+                let trial = name(&film, 3723.5);
+                assert!(trial.ends_with(&tail), "{trial}");
+                assert!(trial.len() <= LONGEST_NAME, "{} {trial}", trial.len());
+                let whole = film.len() + tail.len() <= LONGEST_NAME;
+                assert_eq!(trial == format!("{film}{tail}"), whole, "{trial}");
+                // As much of the film as there is room for.
+                assert!(whole || trial.len() > LONGEST_NAME - letter.len());
+                assert_eq!(trial, name(&film, 3723.5));
+                // Another passage, and a film that ends otherwise.
+                assert_ne!(trial, name(&film, 3724.5));
+                assert_ne!(trial, name(&format!("{film}b"), 3723.5));
+                let dir = job(&film, 3723.5).dir;
+                assert!(dir.file_name().unwrap().len() <= 255, "{dir:?}");
+                // The film's own is what it was, whatever its length.
+                let own = format!("{film}.Omnifrog-uhav-ubb7-hz.mka");
+                assert_eq!(name(&film, 0.0), own);
+            }
+        }
     }
 
     #[test]

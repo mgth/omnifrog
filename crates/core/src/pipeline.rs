@@ -2734,6 +2734,24 @@ grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
         assert_eq!((again.resumed_at, again.outputs), (None, whole));
     }
 
+    /// A film whose name leaves room for its track, and not for a passage
+    /// after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_trial_of_a_film_with_a_long_name_is_written() {
+        let mut fakes = Fakes::new("long-name");
+        iamf_encoder(&mut fakes, "");
+        fakes.config.encoders = Encoder::Iamf.into();
+        for stem in ["a".repeat(198), "長".repeat(66)] {
+            let film = fakes.film(&format!("{stem}.mkv"));
+            for options in [film.clone(), passage(&film, 300.0, Some(3723.5))] {
+                fakes.separated(&options);
+                let done = run(&fakes.config, &options, &|_| {}).unwrap();
+                assert!(done.outputs[0].is_file(), "{:?}", done.outputs);
+            }
+        }
+    }
+
     /// Options with a quote left open are refused before anything runs.
     #[cfg(unix)]
     #[test]

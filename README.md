@@ -325,9 +325,10 @@ the same amount, so it plays where the original does.
 `h:mm:ss`): a trial, to listen to before the whole film. The passage is at the end of its name,
 `…-hz-trial-300s.mka`, `…-hz-trial-300s-from-1h02m03.mka` (a fraction of a second after a `_`:
 `…-from-1h02m03_5.mka`), so it is written beside the film's track and the trials of other passages,
-never over them. Earlier versions gave a trial the film's own name: such a file is not renamed nor
-deleted, but a run of the whole film writes over it, as it always did. Move it elsewhere first to
-keep it.
+never over them. Where that makes the name too long for a file, the film's part of it is cut and
+ends with `~` and a hash. Earlier versions gave a trial the film's own name: such a file is not
+renamed nor deleted, but a run of the whole film writes over it, as it always did. Move it elsewhere
+first to keep it.
 
 A run is a job: one directory per film under the working directory, `<film>.omnifrog`, and a second
 one for its trials, `<film>.omnifrog-trial`. A trial neither reads nor changes what the film's run
