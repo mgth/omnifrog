@@ -7,6 +7,7 @@ use crate::theme::{self, icon, palette};
 use egui::{Button, RichText, Ui};
 use omnifrog_core::config::{Config, Inference, Track};
 use omnifrog_core::doctor::{self, Check, Status};
+use omnifrog_core::existing::{Existing, Replace};
 use omnifrog_core::judge;
 use omnifrog_core::models::Catalogue;
 use omnifrog_core::probe::{self, Media};
@@ -45,6 +46,29 @@ pub enum Loaded {
         chosen: Option<(u32, u32)>,
     },
     Judged(Question, Judged),
+    /// The tracks made with other settings where a run asked for would
+    /// write its own.
+    Existing(Vec<Existing>),
+}
+
+/// A run asked for, until it is known what it may replace.
+pub struct Asked {
+    pub dub: task::Dub,
+    /// What to ask about; `None` while it is being looked for.
+    pub existing: Option<Vec<Existing>>,
+}
+
+impl Asked {
+    /// The run to start: `replace` is for the tracks that were shown, and
+    /// for no other.
+    pub fn answered(self, replace: bool) -> task::Dub {
+        let mut dub = self.dub;
+        if replace {
+            let shown = self.existing.unwrap_or_default();
+            dub.replace = Replace::These(shown.into_iter().map(|found| found.path).collect());
+        }
+        dub
+    }
 }
 
 /// The harlettizer configured and the options of each track it writes.
@@ -117,6 +141,7 @@ pub struct App {
     pub form: DubForm,
 
     pub run: Option<Run>,
+    pub asked: Option<Asked>,
     loaded_tx: Sender<Loaded>,
     loaded_rx: Receiver<Loaded>,
     ctx: egui::Context,
@@ -189,6 +214,7 @@ impl App {
             dub: None,
             form,
             run: None,
+            asked: None,
             loaded_tx,
             loaded_rx,
             ctx: ctx.clone(),
@@ -499,7 +525,7 @@ impl App {
     }
 
     pub fn busy(&self) -> bool {
-        self.run.as_ref().is_some_and(Run::active)
+        self.asked.is_some() || self.run.as_ref().is_some_and(Run::active)
     }
 
     /// The whole machine made ready: the recommended inference settings
@@ -526,14 +552,23 @@ impl App {
         self.start(Kind::Fetch, title, Request::Fetch { keys });
     }
 
+    /// Ask for the run of the form. It starts at once unless a track made
+    /// with other settings is in its place: that is asked about first, for
+    /// every film, and [`App::answer`] starts it.
     pub fn dub(&mut self) {
         let Some(source) = self.source.clone() else {
             return;
         };
+        if self.busy() {
+            return;
+        }
         // The worker reads the configuration from disk.
         self.save_config();
-        let request = Request::Dub(task::Dub {
-            source: source.clone(),
+        if self.config_detached {
+            return;
+        }
+        let dub = task::Dub {
+            source,
             more: self.more.clone(),
             original: self.original,
             dub: self.dub,
@@ -545,12 +580,29 @@ impl App {
             cancel_duplicates: Some(self.form.cancel_duplicates),
             out_dir: self.form.out_dir.clone(),
             restart: self.form.restart,
+            replace: Replace::Nothing,
+        };
+        let (config, jobs) = (self.config.clone(), dub.jobs());
+        self.asked = Some(Asked {
+            dub,
+            existing: None,
         });
-        let name = source
+        self.background(move || Loaded::Existing(pipeline::existing(&config, &jobs)));
+    }
+
+    /// Start the run asked for: over the tracks that were shown, or beside
+    /// them; `None` drops it.
+    pub fn answer(&mut self, replace: Option<bool>) {
+        let (Some(asked), Some(replace)) = (self.asked.take(), replace) else {
+            return;
+        };
+        let dub = asked.answered(replace);
+        let name = dub
+            .source
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.start(Kind::Dub, name, request);
+        self.start(Kind::Dub, name, Request::Dub(dub));
     }
 
     /// Not while the configuration is unreadable: the request would be
@@ -593,6 +645,12 @@ impl App {
                     }
                     if first && !self.ready() && self.source.is_none() {
                         self.tab = Tab::Setup;
+                    }
+                }
+                Loaded::Existing(found) if found.is_empty() => self.answer(Some(false)),
+                Loaded::Existing(found) => {
+                    if let Some(asked) = &mut self.asked {
+                        asked.existing = Some(found);
                     }
                 }
                 Loaded::Probe {
@@ -727,6 +785,7 @@ impl eframe::App for App {
                 .frame(theme::bar(ui))
                 .show(ui, |ui| crate::view_film::start_bar(self, ui));
         }
+        crate::view_film::ask(self, ui);
         let mut dismissed = false;
         if let Some(run) = &mut self.run {
             dismissed = crate::run::shown(ui, run).inner;
@@ -848,7 +907,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
         app.dub();
-        assert!(app.run.is_none());
+        assert!(app.run.is_none() && app.asked.is_none());
         app.reload_config();
         assert_eq!(
             app.config.tls.groups,

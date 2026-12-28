@@ -514,7 +514,9 @@ pub fn can_ask(app: &App) -> bool {
 /// write or why it cannot.
 pub fn start_bar(app: &mut App, ui: &mut Ui) {
     let detached = app.config_detached;
-    let why_not = if app.busy() {
+    let why_not = if app.asked.is_some() {
+        Some("looking at the tracks already there")
+    } else if app.busy() {
         Some("a task is running")
     } else if detached {
         Some(crate::app::DETACHED)
@@ -569,6 +571,58 @@ pub fn start_bar(app: &mut App, ui: &mut Ui) {
     }
     if reload {
         app.reload_config();
+    }
+}
+
+/// The question before a run that would write over tracks made with other
+/// settings: one for all its films, before the first starts.
+pub fn ask(app: &mut App, ui: &Ui) {
+    let Some(existing) = app.asked.as_ref().and_then(|a| a.existing.as_ref()) else {
+        return;
+    };
+    let mut answer = None;
+    let frame = egui::Frame::popup(ui.style()).inner_margin(16);
+    let modal = egui::Modal::new(egui::Id::new("existing")).frame(frame);
+    let modal = modal.show(ui.ctx(), |ui| {
+        ui.set_width(ui.available_width().min(560.0));
+        ui.label(theme::title(match existing.len() {
+            1 => "A track is already there".to_string(),
+            n => format!("{n} tracks are already there"),
+        }));
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for found in existing {
+                    let name = found.path.file_name().unwrap_or_default();
+                    ui.add_space(4.0);
+                    ui.add(Label::new(name.to_string_lossy()).wrap())
+                        .on_hover_text(found.path.display().to_string());
+                    theme::note(ui, found.why());
+                }
+            });
+        ui.add_space(8.0);
+        theme::note(
+            ui,
+            "Kept, a track stays as it is, and the new one is written beside it with a number, -v2.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if theme::action(ui, true, icon::STACK, "Keep both").clicked() {
+                answer = Some(Some(false));
+            }
+            if ui.button("Replace").clicked() {
+                answer = Some(Some(true));
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(None);
+            }
+        });
+    });
+    if modal.should_close() {
+        answer = answer.or(Some(None));
+    }
+    if let Some(answer) = answer {
+        app.answer(answer);
     }
 }
 
@@ -651,25 +705,38 @@ pub(crate) mod tests {
             };
             let mut output = ctx.run_ui(input, &mut draw);
             output.textures_delta.clear();
-            shapes = output.shapes;
+            shapes = Vec::new();
+            for shape in output.shapes {
+                let parts = match shape.shape {
+                    egui::Shape::Vec(parts) => parts,
+                    one => vec![one],
+                };
+                // A shadow may fall past the edge.
+                let shadow = |part: &egui::Shape| match part {
+                    egui::Shape::Rect(rect) => rect.blur_width > 0.0,
+                    _ => false,
+                };
+                let clip = shape.clip_rect.right();
+                let parts = parts.into_iter().filter(|part| !shadow(part));
+                shapes.extend(parts.map(|part| (clip, part)));
+            }
         }
         // Every one that runs past the edge, to be told all at once.
         let mut past = Vec::new();
         let texts: Vec<_> = shapes
             .iter()
-            .filter_map(|shape| {
+            .filter_map(|(clip, shape)| {
                 // Cards, menus and fields too, not only what is written. What
                 // draws nothing has no place: a button without a name has an
                 // empty text.
-                let rect = shape.shape.visual_bounding_rect();
-                let clip = shape.clip_rect.right();
+                let rect = shape.visual_bounding_rect();
                 let right = match rect.is_finite() {
                     false => 0.0,
                     // A field shows a part of what is typed in it.
-                    true if clip < width => rect.right().min(clip),
+                    true if *clip < width => rect.right().min(*clip),
                     true => rect.right(),
                 };
-                match &shape.shape {
+                match shape {
                     egui::Shape::Text(text) if text.galley.text().is_empty() => None,
                     egui::Shape::Text(text) => {
                         let text = text.galley.text().to_string();
@@ -937,6 +1004,75 @@ pub(crate) mod tests {
         assert!(writes(&app).starts_with("3 films, a trial of 60 s of each · "));
         app.form.trial = false;
         assert!(writes(&app).starts_with("3 films · "));
+    }
+
+    /// One question for all the films, at any width, before any starts; and
+    /// what is agreed to is what was shown.
+    #[test]
+    fn a_run_asks_before_it_replaces_a_track_made_otherwise() {
+        use omnifrog_core::existing::{Existing, Replace};
+        let asked = |existing| crate::app::Asked {
+            dub: crate::task::Dub {
+                source: "/films/first.mkv".into(),
+                more: vec!["/films/second.mkv".into()],
+                ..Default::default()
+            },
+            existing,
+        };
+        let mut app = ready(&egui::Context::default());
+        app.asked = Some(asked(None));
+        assert!(app.busy());
+        let bar = texts(1040.0, |ui| start_bar(&mut app, ui)).join("\n");
+        assert!(bar.contains("looking at the tracks already there"), "{bar}");
+        assert!(texts(1040.0, |ui| ask(&mut app, ui)).is_empty());
+
+        let found = |name: &str, differs: &[&str]| Existing {
+            path: format!("/films/{name}.mka").into(),
+            differs: differs.iter().map(|text| text.to_string()).collect(),
+        };
+        let long = "options of hz: --gpu hip, now --gpu hip --thorough --overlay-level=-3";
+        let shown = vec![found("first", &[long]), found("second", &[])];
+        app.asked = Some(asked(Some(shown.clone())));
+        for width in WIDTHS {
+            let said = texts(width, |ui| ask(&mut app, ui)).join("\n");
+            for part in [
+                "2 tracks are already there",
+                "first.mka",
+                long,
+                "second.mka",
+                "its settings are not known",
+                "Keep both",
+                "Replace",
+                "Cancel",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+        }
+        // Drawn, it waits for its answer.
+        assert!(app.asked.is_some());
+
+        // A name with nowhere to break, and a setting.
+        let endless = Existing {
+            path: long_path(),
+            differs: vec!["w".repeat(150)],
+        };
+        app.asked = Some(asked(Some(vec![endless; 3])));
+        for width in WIDTHS {
+            let said = texts(width, |ui| ask(&mut app, ui)).join("\n");
+            assert!(said.contains("3 tracks are already there"), "{said}");
+        }
+
+        let jobs = asked(Some(shown.clone())).answered(true).jobs();
+        let paths = shown.iter().map(|found| found.path.clone()).collect();
+        assert_eq!(jobs.len(), 2);
+        assert!(
+            jobs.iter()
+                .all(|job| job.replace == Replace::These(Vec::clone(&paths)))
+        );
+        let jobs = asked(Some(shown)).answered(false).jobs();
+        assert!(jobs.iter().all(|job| job.replace == Replace::Nothing));
+        app.answer(None);
+        assert!(!app.busy() && app.run.is_none());
     }
 
     /// While the window and the file disagree nothing starts, so Start says

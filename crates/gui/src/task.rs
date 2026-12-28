@@ -11,6 +11,7 @@
 //! run, not the window.
 
 use omnifrog_core::config::{Config, Encoders, Inference};
+use omnifrog_core::existing::Replace;
 use omnifrog_core::models::{self, Catalogue};
 use omnifrog_core::pipeline;
 use omnifrog_core::progress::Event;
@@ -59,6 +60,39 @@ pub struct Dub {
     pub cancel_duplicates: Option<bool>,
     pub out_dir: Option<PathBuf>,
     pub restart: bool,
+    /// The tracks made with other settings that may be replaced, once
+    /// somebody was shown them.
+    #[serde(default)]
+    pub replace: Replace,
+}
+
+impl Dub {
+    /// What the core is asked for, a film each.
+    pub fn jobs(&self) -> Vec<pipeline::Options> {
+        let options = pipeline::Options {
+            source: self.source.clone(),
+            original: self.original,
+            dub: self.dub,
+            seconds: self.seconds,
+            start: self.start,
+            mkv: self.mkv,
+            encoders: self.encoders.clone(),
+            gain_db: self.gain_db,
+            cancel_duplicates: self.cancel_duplicates,
+            out_dir: self.out_dir.clone(),
+            restart: self.restart,
+            replace: self.replace.clone(),
+            ..Default::default()
+        };
+        let mut jobs = vec![options.clone()];
+        jobs.extend(self.more.iter().map(|source| pipeline::Options {
+            source: source.clone(),
+            original: None,
+            dub: None,
+            ..options.clone()
+        }));
+        jobs
+    }
 }
 
 /// One line of a worker's standard output.
@@ -180,36 +214,7 @@ fn perform(request: &Request) -> Result<Vec<PathBuf>, String> {
         }
         Request::Dub(dub) => {
             let config = Config::load().map_err(text)?;
-            let options = pipeline::Options {
-                source: dub.source.clone(),
-                original: dub.original,
-                dub: dub.dub,
-                seconds: dub.seconds,
-                start: dub.start,
-                mkv: dub.mkv,
-                encoders: dub.encoders.clone(),
-                gain_db: dub.gain_db,
-                hz_opts: None,
-                dee_elements: None,
-                joc_opts: None,
-                dts_opts: None,
-                iamf_opts: None,
-                iamf_codecs: None,
-                iamf_bitrate: None,
-                iamf_bits: None,
-                pairs: None,
-                cancel_duplicates: dub.cancel_duplicates,
-                out_dir: dub.out_dir.clone(),
-                restart: dub.restart,
-                replace: Default::default(),
-            };
-            let mut jobs = vec![options.clone()];
-            jobs.extend(dub.more.iter().map(|source| pipeline::Options {
-                source: source.clone(),
-                original: None,
-                dub: None,
-                ..options.clone()
-            }));
+            let jobs = dub.jobs();
             let mut last = Vec::new();
             pipeline::run_series(
                 &config,
