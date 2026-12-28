@@ -102,14 +102,15 @@ pub struct NewTrack<'a> {
 /// timestamps where they belong, and still spans any film.
 const TIMESTAMP_SCALE: &str = "100000";
 
-/// Write a new track alone, as an `.mka`.
+/// Write a new track alone, as an `.mka`, beside `output` and hidden: what
+/// it returns is for [`crate::existing::put`] to give its name.
 pub fn mka(
     config: &Config,
     track: NewTrack,
     start: f64,
     output: &Path,
     progress: Progress,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let mkvmerge = tools::require(config, Tool::Mkvmerge)?;
     let temporary = temporary(output)?;
     let mut command = crate::run::command(mkvmerge);
@@ -119,11 +120,13 @@ pub fn mka(
         "--no-chapters",
     ]);
     new_track(&mut command, track, start, true);
-    merge(command, &temporary, output, progress)
+    merge(command, &temporary, progress)?;
+    Ok(temporary)
 }
 
 /// Write the full film: the source's picture, subtitles, chapters and
-/// attachments, the new tracks, the original, and the dub as it was.
+/// attachments, the new tracks, the original, and the dub as it was; beside
+/// `output` as [`mka`] does.
 pub fn mkv(
     config: &Config,
     source: &Path,
@@ -132,12 +135,13 @@ pub fn mkv(
     new: &[NewTrack],
     output: &Path,
     progress: Progress,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let mkvmerge = tools::require(config, Tool::Mkvmerge)?;
     let ids = identify(&mkvmerge, source)?;
     let temporary = temporary(output)?;
     let command = mkv_command(&mkvmerge, &ids, source, original, dub, new, &temporary)?;
-    merge(command, &temporary, output, progress)
+    merge(command, &temporary, progress)?;
+    Ok(temporary)
 }
 
 /// The mkvmerge that writes the full film into `temporary`: the source
@@ -240,9 +244,9 @@ fn dub_name(track: &TrackRef) -> String {
     format!("Français ({} {layout})", track.codec)
 }
 
-/// Run mkvmerge and move its file into place. It exits 0 when all went
+/// Run mkvmerge, which writes `temporary`. It exits 0 when all went
 /// well, 1 when it only warned — the file is written — and 2 on an error.
-fn merge(command: Command, temporary: &Path, output: &Path, progress: Progress) -> Result<()> {
+fn merge(command: Command, temporary: &Path, progress: Progress) -> Result<()> {
     let mut warnings = Vec::new();
     let (status, tail) = run::lines_status(command, |stream, line| {
         if let Some(percent) = line
@@ -277,7 +281,7 @@ fn merge(command: Command, temporary: &Path, output: &Path, progress: Progress) 
             });
         }
     }
-    fs::rename(temporary, output).map_err(|e| Error::io(output, e))
+    Ok(())
 }
 
 /// What the temporary's name has before and after the final file's.

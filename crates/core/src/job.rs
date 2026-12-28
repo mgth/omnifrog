@@ -437,6 +437,11 @@ pub struct Manifest {
         with = "one_or_many"
     )]
     pub outputs: Vec<PathBuf>,
+    /// The version of each of those names this run writes, where another's
+    /// track keeps the name itself ([`crate::existing`]); empty is the names
+    /// themselves. Decided by each run from the files that are there.
+    #[serde(skip)]
+    pub versions: Vec<u32>,
     /// Keys a later version wrote and this one does not know, kept so a
     /// job is not downgraded by being read.
     #[serde(flatten, default)]
@@ -497,6 +502,7 @@ impl Manifest {
             encodes: Vec::new(),
             out_dir: None,
             outputs: Vec::new(),
+            versions: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -543,7 +549,7 @@ impl Manifest {
     /// What a trial puts in a name: its length and where it starts, exactly,
     /// so that two passages are two files, `trial-300s-from-1h02m03`. Empty
     /// for the whole film.
-    fn trial_part(&self) -> String {
+    pub(crate) fn trial_part(&self) -> String {
         if !self.is_trial() {
             return String::new();
         }
@@ -832,6 +838,19 @@ fn undotted(value: f64) -> String {
     value.to_string().replace('.', "_")
 }
 
+/// `path` for the first version, `<name>-v2.mka` for the second, with the
+/// film's part cut where the number leaves no room for it ([`fitted`]).
+pub(crate) fn versioned(path: &Path, version: u32) -> PathBuf {
+    if version <= 1 {
+        return path.to_path_buf();
+    }
+    let part = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().display().to_string();
+    let (stem, extension) = (part(path.file_stem()), part(path.extension()));
+    let label = stem.rfind('.').unwrap_or(stem.len());
+    let rest = format!("{}-v{version}.{extension}", &stem[label..]);
+    path.with_file_name(fitted(&stem[..label], &rest, LONGEST_NAME))
+}
+
 impl Job {
     /// The job of a manifest: one directory per film under the working
     /// directory, `<film>.omnifrog`, and another for its trials,
@@ -998,9 +1017,11 @@ impl Job {
                 .map(Path::to_path_buf)
                 .unwrap_or_default(),
         };
+        let versions = self.manifest.versions.iter().copied();
         self.output_names()
             .into_iter()
-            .map(|name| dir.join(name))
+            .zip(versions.chain(std::iter::repeat(1)))
+            .map(|(name, version)| versioned(&dir.join(name), version))
             .collect()
     }
 
@@ -1032,10 +1053,14 @@ impl Job {
     /// or when its manifest cannot be read. It touches nothing, for a job
     /// whose turn has not come.
     pub(crate) fn left_at(dir: &Path) -> u32 {
-        fs::read_to_string(dir.join("manifest.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Manifest>(&text).ok())
-            .map_or(0, |manifest| manifest.done)
+        Self::left(dir).map_or(0, |manifest| manifest.done)
+    }
+
+    /// What the last run left in `dir`, if it can be read; it too touches
+    /// nothing.
+    pub(crate) fn left(dir: &Path) -> Option<Manifest> {
+        let text = fs::read_to_string(dir.join("manifest.json")).ok()?;
+        serde_json::from_str(&text).ok()
     }
 
     /// The manifest a previous run left, or `None`. An unreadable one is
@@ -1155,6 +1180,7 @@ pub(crate) mod tests {
             encodes: Vec::new(),
             out_dir: None,
             outputs: Vec::new(),
+            versions: Vec::new(),
             extra: BTreeMap::new(),
         }
     }

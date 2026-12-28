@@ -246,9 +246,8 @@ harlettizer codes 448, and the output is `…-joc-448.mka`); `dtsx` in another l
 `…-dts-51-16bit.mka`; Dee with `dee_elements` chosen, `…-dee-14.mka`. A track an earlier version
 wrote as `…-dts.mka`, or as `…-dee.mka` with its elements chosen, stays as it is, and the next run
 writes its own under the new name — but for one: a `…-dee.mka` made with its elements chosen has the
-name of the automatic count, and a run without `dee_elements` writes over it. Move it elsewhere
-first to keep both. No other option of an encoder's is in the name: a run that
-changes one writes over the track before it.
+name of the automatic count. No other option of an encoder's is in the name: what becomes of a
+track made with another is [below](#a-track-already-there).
 
 Each needs a harlettizer that has the command (`ac3` with `--joc`, `dts`); one that has not is
 refused before the run starts, and `doctor` says which it found. Auro-3D is not among them:
@@ -299,7 +298,7 @@ omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|joc|dtsx|iamf|iamf
                      [--start TIME] [--gain-db X] [--hz-opts "…"] [--joc-opts "…"] [--dts-opts "…"] [--iamf-opts "…"]
                      [--iamf-codec flac|opus|flac,opus] [--iamf-bitrate N] [--iamf-bits source|16|24] [--dee-elements 12|14|16]
                      [--pairs LIST] [--no-cancel-duplicates]
-                     [--out DIR] [--work DIR] [--restart] [--json]
+                     [--out DIR] [--work DIR] [--restart] [--replace] [--json]
                                          re-voice a film
 ```
 
@@ -312,7 +311,7 @@ A dub that is not that one is in the track's name after `dub-`, so that the two 
 its language, `…-hz-dub-eng.mka`; its title when another track has the language too,
 `…-hz-dub-vfq.mka`, `_` between its words; its number when the title says no more,
 `…-hz-dub-track-3.mka`. A track made before from such a dub keeps the name it has, which is the
-usual dub's: a run of that one writes over it.
+usual dub's.
 
 The track is written beside the film unless `--out DIR` says otherwise, as
 `<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`, some with a
@@ -334,8 +333,7 @@ end of the film; `--start 0` alone is the whole film, and writes its track. The 
 `…-from-1h02m03_5.mka`), so it is written beside the film's track and the trials of other passages,
 never over them. Where that makes the name too long for a file, the film's part of it is cut and
 ends with `~` and a hash. Earlier versions gave a trial the film's own name: such a file is not
-renamed nor deleted, but a run of the whole film writes over it, as it always did. Move it elsewhere
-first to keep it.
+renamed nor deleted, and a run of the whole film finds it [already there](#a-track-already-there).
 
 A run is a job: one directory per film under the working directory, `<film>.omnifrog`, and a second
 one for its trials, `<film>.omnifrog-trial`. A trial neither reads nor changes what the film's run
@@ -515,6 +513,27 @@ are paired by where each one is over the whole film — and the dub in pairs.
 
 Progress goes to standard error, a line per percent; `--json` makes it one JSON object per line,
 which is what a front end reads.
+
+### A track already there
+
+A name does not say every setting. So before anything is separated, a run reads in the tags of a
+track of the same name what it was made with:
+
+- the same settings: the track is the run's own. There is nothing to do while the job's directory is
+  there; once it is gone, the track is made again and replaced;
+- other settings, or none that can be read (a file without these tags): the track is kept, and the
+  new one is written beside it as `…-hz-v2.mka`, then `-v3`. The run says which file it keeps and
+  what differs. The next run with the same settings finds that one again, whatever its number.
+  `--replace` writes over the track of the usual name instead. The window keeps both.
+
+What is compared: the film and its two tracks, the passage, the models, the pairs, the engine and the
+overlap of the separation, the gain, the duplicates, and the options of the track's encoder. What is
+not: the size of the batches and of the blocks, which are about memory, and the versions of the
+programs, so a track made by an older harlettizer with the same settings counts as the same. The
+engine and the overlap never make a kept job separate again: that is still `--restart`.
+
+The file is looked at once more when the track is finished: one that came or changed during the run
+is never written over, even with `--replace`, and the new track takes the next free number.
 
 ## The test bench
 

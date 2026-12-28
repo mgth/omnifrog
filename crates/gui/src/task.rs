@@ -201,6 +201,7 @@ fn perform(request: &Request) -> Result<Vec<PathBuf>, String> {
                 cancel_duplicates: dub.cancel_duplicates,
                 out_dir: dub.out_dir.clone(),
                 restart: dub.restart,
+                replace: Default::default(),
             };
             let mut jobs = vec![options.clone()];
             jobs.extend(dub.more.iter().map(|source| pipeline::Options {
