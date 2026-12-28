@@ -515,9 +515,7 @@ fn models(app: &mut App, ui: &mut Ui) {
                 if detached {
                     ui.disable();
                 }
-                egui::ComboBox::from_id_salt(label)
-                    .width(ui.available_width().min(420.0))
-                    .truncate()
+                theme::menu(ui, label, 420.0)
                     .selected_text(current)
                     .show_ui(ui, |ui| {
                         // The models trained for this side first; the role is

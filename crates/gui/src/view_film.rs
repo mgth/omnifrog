@@ -638,7 +638,7 @@ pub(crate) mod tests {
     pub fn texts(width: f32, mut draw: impl FnMut(&mut Ui)) -> Vec<String> {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let mut texts = Vec::new();
+        let mut shapes = Vec::new();
         for _ in 0..3 {
             let size = vec2(width, 3000.0);
             let input = egui::RawInput {
@@ -647,21 +647,31 @@ pub(crate) mod tests {
             };
             let mut output = ctx.run_ui(input, &mut draw);
             output.textures_delta.clear();
-            texts = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    // A button without a name has an empty text, of no size.
-                    egui::Shape::Text(text) if !text.galley.text().is_empty() => {
-                        let right = shape.shape.visual_bounding_rect().right();
+            shapes = output.shapes;
+        }
+        let texts: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| {
+                // Cards, menus and fields too, not only what is written. What
+                // draws nothing has no place: a button without a name has an
+                // empty text.
+                let rect = shape.shape.visual_bounding_rect();
+                let right = if rect.is_finite() { rect.right() } else { 0.0 };
+                match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().is_empty() => None,
+                    egui::Shape::Text(text) => {
                         let text = text.galley.text().to_string();
                         assert!(right <= width, "{text:?} ends at {right} of {width}");
                         Some(text)
                     }
-                    _ => None,
-                })
-                .collect();
-        }
+                    shape => {
+                        // A rule across the window ends with half its thickness.
+                        assert!(right <= width + 0.5, "{shape:?} ends at {right} of {width}");
+                        None
+                    }
+                }
+            })
+            .collect();
         assert!(
             !texts
                 .iter()
@@ -748,6 +758,35 @@ pub(crate) mod tests {
             ] {
                 assert!(texts.iter().any(|t| t.contains(what)), "{what} at {width}");
             }
+        }
+    }
+
+    /// The settings of every format open, each with all it can show, in the
+    /// narrowest window: they stay in it.
+    #[test]
+    fn the_settings_of_every_format_fit_the_narrowest_window() {
+        for format in ["hz", "dee", "joc", "dtsx", "iamf,iamf-bed"] {
+            let mut app = ready(&egui::Context::default());
+            app.config.encoders = format.parse().unwrap();
+            app.config.hz_opts = "--gpu cuda --thorough --drc off".into();
+            app.config.joc_opts = "--gpu cuda --bitrate 1024 --dialnorm -24".into();
+            app.config.dts_opts = "--gpu cuda --bits 16".into();
+            app.config.iamf_codecs = "flac,opus".parse().unwrap();
+            app.config.iamf_bitrate = 256;
+            let before = app.config.clone();
+            let texts = texts(380.0, |ui| {
+                crate::view_formats::tests::unfold(ui.ctx());
+                theme::content(ui, |ui| super::ui(&mut app, ui));
+            });
+            assert_eq!(app.config, before);
+            let setting = match format {
+                "hz" => "Search",
+                "dee" => "Elements",
+                "joc" => "Bitrate",
+                "dtsx" => "Speakers",
+                _ => "Codecs",
+            };
+            assert!(texts.iter().any(|t| t == setting), "{format}: {texts:?}");
         }
     }
 

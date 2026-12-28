@@ -459,8 +459,7 @@ fn truehd(ui: &mut Ui, options: &mut String) {
         let before = effort(options);
         let mut effort = before;
         let mut picked = false;
-        egui::ComboBox::from_id_salt("hz-effort")
-            .width(theme::MENU_WIDTH)
+        theme::menu(ui, "hz-effort", theme::MENU_WIDTH)
             .selected_text(effort_label(effort))
             .show_ui(ui, |ui| {
                 for choice in ["--fast", "", "--thorough"] {
@@ -515,8 +514,7 @@ fn elements_label(elements: Option<u32>) -> String {
 
 fn dee(ui: &mut Ui, elements: &mut Option<u32>) {
     theme::row(ui, "Elements", |ui| {
-        egui::ComboBox::from_id_salt("dee-elements")
-            .width(theme::MENU_WIDTH)
+        theme::menu(ui, "dee-elements", theme::MENU_WIDTH)
             .selected_text(elements_label(*elements))
             .show_ui(ui, |ui| {
                 for choice in std::iter::once(None).chain(DEE_ELEMENTS.map(Some)) {
@@ -601,8 +599,7 @@ fn iamf(ui: &mut Ui, config: &mut Config) {
                     "lossless, about half the size of the samples",
                 );
                 ui.add_enabled_ui(config.iamf_codecs.contains(IamfCodec::Flac), |ui| {
-                    egui::ComboBox::from_id_salt("flac-bits")
-                        .width(150.0)
+                    theme::menu(ui, "flac-bits", 150.0)
                         .selected_text(bits_label(config.iamf_bits))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut config.iamf_bits, None, bits_label(None))
@@ -631,16 +628,22 @@ fn iamf(ui: &mut Ui, config: &mut Config) {
                  bitrate, …-iamf-opus64.mka",
             );
             let bitrate = config.iamf_bitrate;
+            // Where there is no room for more, the hover says of what.
+            let unit = match ui.available_width() < 155.0 {
+                true => " kbit/s",
+                false => " kbit/s a channel",
+            };
             ui.add_enabled(
                     config.iamf_codecs.contains(IamfCodec::Opus),
                     egui::DragValue::new(&mut config.iamf_bitrate)
                         .range(holding(6..=256, bitrate))
                         .speed(1.0)
-                        .suffix(" kbit/s a channel"),
+                        .suffix(unit),
                 )
                 .on_hover_text(
-                    "a coupled pair is coded at twice it and the LFE at a quarter: 64 puts a \
-                     7.1.4 bed at about 720 kbit/s; YouTube's IAMF runs at about 46",
+                    "of each channel: a coupled pair is coded at twice it and the LFE at a \
+                     quarter; 64 puts a 7.1.4 bed at about 720 kbit/s; YouTube's IAMF runs at \
+                     about 46",
                 )
                 .on_disabled_hover_text("Opus only: FLAC is lossless");
             });
@@ -750,8 +753,7 @@ fn menu(
     let mut chosen = option_value(options, flag);
     let mut picked = false;
     theme::row(ui, label, |ui| {
-        egui::ComboBox::from_id_salt(flag)
-            .width(theme::MENU_WIDTH)
+        theme::menu(ui, flag, theme::MENU_WIDTH)
             .selected_text(shown(options, flag, choices))
             .show_ui(ui, |ui| {
                 for (value, name) in choices {
@@ -926,12 +928,12 @@ impl IamfModes {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
 
     /// Unfold every setting and every field of options.
-    fn unfold(ctx: &egui::Context) {
+    pub fn unfold(ctx: &egui::Context) {
         for format in &FORMATS {
             theme::set_open(ctx, format.fold(), true);
         }

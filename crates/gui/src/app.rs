@@ -88,6 +88,8 @@ pub struct App {
     /// What the encoder said of the options it was last asked about.
     judged: Option<(Question, Judged)>,
     judging: bool,
+    /// The answer under way is of tools since checked again: not kept.
+    judging_past: bool,
     pub checks: Option<Vec<Check>>,
     pub checking: bool,
     /// Checks asked for while others ran, on a configuration since
@@ -171,6 +173,7 @@ impl App {
             checking: false,
             judged: None,
             judging: false,
+            judging_past: false,
             recheck_pending: false,
             remotes: None,
             remotes_pending: false,
@@ -222,8 +225,10 @@ impl App {
             return;
         }
         self.checking = true;
-        // The tools may be others under the same name.
+        // The tools may be others under the same name, which an answer under
+        // way does not tell.
         self.judged = None;
+        self.judging_past = self.judging;
         let config = self.config.clone();
         self.background(move || Loaded::Checks(doctor::run(&config)));
     }
@@ -573,7 +578,9 @@ impl App {
                 }
                 Loaded::Judged(question, said) => {
                     self.judging = false;
-                    self.judged = Some((question, said));
+                    if !std::mem::take(&mut self.judging_past) {
+                        self.judged = Some((question, said));
+                    }
                 }
                 Loaded::Checks(checks) => {
                     // A first launch on a machine not set up opens where
@@ -765,7 +772,7 @@ fn probe_tools(config: &Config) -> [&Option<PathBuf>; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omnifrog_core::config::{ENV_CONFIG, ENV_DATA};
+    use omnifrog_core::config::{ENV_CONFIG, ENV_DATA, Encoder};
     use std::fs;
 
     #[test]
@@ -884,6 +891,43 @@ mod tests {
         // Their result is in, and the checks asked for since have started.
         assert!(!app.recheck_pending);
         assert!(app.checking);
+    }
+
+    /// The encoder may have been replaced at the same path: what the one
+    /// before it said, come late, is not shown for the new one's.
+    #[test]
+    fn an_answer_asked_for_before_the_tools_were_checked_again_is_not_kept() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        let track = Track {
+            encoder: Encoder::Hz,
+            codec: None,
+        };
+        let said = |app: &App, why: &str| {
+            let refused = vec![(track, judge::Verdict::Refused(why.into()))];
+            app.loaded_tx
+                .send(Loaded::Judged(app.question(), refused))
+                .unwrap();
+        };
+        app.judge();
+        assert!(app.judging);
+        app.recheck();
+        said(&app, "the old encoder's");
+        app.drain();
+        assert!(app.judged().is_empty());
+        // The next frame asks the one that is there now, and keeps it.
+        app.judge();
+        assert!(app.judging);
+        said(&app, "the new one's");
+        app.drain();
+        assert_eq!(
+            app.judged(),
+            [(track, judge::Verdict::Refused("the new one's".into()))]
+        );
     }
 
     #[test]
