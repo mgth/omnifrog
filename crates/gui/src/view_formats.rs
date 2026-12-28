@@ -13,6 +13,7 @@ use omnifrog_core::config::{
     set_option, set_switch,
 };
 use omnifrog_core::encode::{dts_is_x, split};
+use std::ops::RangeInclusive;
 
 /// What a menu offers: a value of the option and what it is called; `None`
 /// leaves the option out.
@@ -276,10 +277,11 @@ fn iamf_block(ui: &mut Ui, config: &mut Config) {
                 "lossy, what a browser or a streaming service is sent; the file is named for its \
                  bitrate, …-iamf-opus64.mka",
             );
+            let bitrate = config.iamf_bitrate;
             ui.add_enabled(
                 config.iamf_codecs.contains(IamfCodec::Opus),
                 egui::DragValue::new(&mut config.iamf_bitrate)
-                    .range(6..=256)
+                    .range(holding(6..=256, bitrate))
                     .speed(1.0)
                     .suffix(" kbit/s a channel"),
             )
@@ -388,6 +390,21 @@ fn switch(ui: &mut Ui, options: &mut String, flag: &str, label: &str, about: &st
     }
 }
 
+/// The range of a control, stretched to the value it shows: one that came
+/// from the file, or is half typed in the options, is not the control's to
+/// correct. egui brings a value into the range when it is drawn, and again
+/// when its field is left.
+fn holding<T: PartialOrd + Copy>(range: RangeInclusive<T>, value: T) -> RangeInclusive<T> {
+    let (mut low, mut high) = range.into_inner();
+    if value < low {
+        low = value;
+    }
+    if value > high {
+        high = value;
+    }
+    low..=high
+}
+
 /// `--dialnorm`, left out until it is switched on.
 fn level(ui: &mut Ui, options: &mut String, label: &str, about: &str) {
     const FLAG: &str = "--dialnorm";
@@ -398,12 +415,16 @@ fn level(ui: &mut Ui, options: &mut String, label: &str, about: &str) {
     if ui.checkbox(&mut on, label).on_hover_text(about).changed() {
         set_option(options, FLAG, on.then_some(USUAL));
     }
-    if let Some(mut value) = option_value(options, FLAG).and_then(|v| v.parse::<f64>().ok()) {
+    let stated = option_value(options, FLAG).and_then(|v| v.parse::<f64>().ok());
+    if let Some(mut value) = stated.filter(|value| value.is_finite()) {
+        let range = holding(-31.0..=-1.0, value);
         let drag = ui.add(
             egui::DragValue::new(&mut value)
-                .range(-31.0..=-1.0)
+                .range(range)
                 .speed(0.2)
                 .max_decimals(0)
+                // As it is typed: rounded here, it would be when left.
+                .custom_formatter(|value, _| value.to_string())
                 .suffix(" dB"),
         );
         if drag.changed() {
@@ -482,6 +503,73 @@ mod tests {
                 || text.contains("use of ID")),
             "{texts:?}"
         );
+    }
+
+    /// A value no control would give, from the file or half typed in the
+    /// options, is left as it is by a control that shows it, drawn or gone
+    /// through with Tab; what is typed in the control is in its range.
+    #[test]
+    fn a_value_out_of_a_control_s_range_is_left_until_the_control_is_used() {
+        use egui::{Event, Key, Modifiers};
+        for (options, bitrate, codecs) in [
+            ("--dialnorm -0", 320, "flac"),
+            ("--dialnorm -40", 320, "flac,opus"),
+            ("--dialnorm -27.5", 1, "opus"),
+            ("--dialnorm NaN", 64, "flac"),
+        ] {
+            let mut config = Config {
+                encoders: "joc,iamf".parse().unwrap(),
+                iamf_codecs: codecs.parse().unwrap(),
+                iamf_bitrate: bitrate,
+                joc_opts: options.into(),
+                ..Config::default()
+            };
+            let before = config.clone();
+            let ctx = egui::Context::default();
+            let frame = |config: &mut Config, events| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |root| ui(root, config));
+                output.textures_delta.clear();
+            };
+            let press = |key| {
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            };
+            frame(&mut config, Vec::new());
+            assert_eq!(config, before);
+            for _ in 0..30 {
+                frame(&mut config, press(Key::Tab));
+                frame(&mut config, Vec::new());
+                assert_eq!(config, before);
+            }
+            // Typed in each field in turn: the bitrate's is brought in range.
+            let mut brought = false;
+            for _ in 0..30 {
+                frame(&mut config, press(Key::Tab));
+                frame(&mut config, Vec::new());
+                let field = ctx.memory(|m| m.focused()).unwrap();
+                if ctx.text_edit_focused() {
+                    frame(&mut config, vec![Event::Text("9".into())]);
+                    frame(&mut config, vec![Event::Text("99".into())]);
+                    brought |= config.iamf_bitrate == 256;
+                    frame(&mut config, press(Key::Enter));
+                }
+                // Back to it, for the next Tab to go on from there.
+                config = before.clone();
+                frame(&mut config, Vec::new());
+                ctx.memory_mut(|m| m.request_focus(field));
+                frame(&mut config, Vec::new());
+            }
+            assert_eq!(brought, codecs.contains("opus"), "{codecs}");
+        }
     }
 
     /// What is typed in any field of the blocks is written once the field

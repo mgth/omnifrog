@@ -61,7 +61,7 @@
 mod batch;
 pub(crate) use batch::Batch;
 
-use crate::config::{Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec};
+use crate::config::{Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec};
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
 use crate::progress::{Event, Progress};
@@ -364,7 +364,7 @@ pub(crate) fn harlettizer_in(
     let out = stream(job, Encoder::Hz);
     let log = job.master_dir().join(format!("harlettizer_{REVOICED}.log"));
 
-    let depth = fold_depth(job, &options, progress);
+    let depth = fold_depth(job, &options, None, progress);
 
     // The waveforms where they are, when this harlettizer reads them that
     // way; otherwise the CAF its header names.
@@ -430,11 +430,24 @@ pub(crate) fn harlettizer_in(
 /// The depth the elements an overlay mixes a voice into are rounded to:
 /// the original's, measured, unless the options already say it — they are
 /// the user's, and a flag given twice is an error rather than a preference.
-fn fold_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> {
+/// Never finer than `coded`, the depth of a lossless stream when it is known:
+/// harlettizer rounds no finer than it codes, and the record says what it did.
+fn fold_depth(
+    job: &Job,
+    options: &[String],
+    coded: Option<u32>,
+    progress: Progress,
+) -> Option<u32> {
     if options.iter().any(|o| o.starts_with("--fold-depth")) {
         return None;
     }
     let (bits, why) = depth::of_original(&job.extract_dir());
+    if let Some(coded) = coded.filter(|coded| *coded < bits) {
+        progress(Event::message(format!(
+            "mixed elements are rounded to the {coded} bits the stream is coded at"
+        )));
+        return Some(coded);
+    }
     progress(Event::message(match why {
         None => {
             format!("the original is mastered at {bits} bits; mixed elements are rounded to it")
@@ -492,11 +505,14 @@ pub fn iamf(
     let log = job
         .master_dir()
         .join(format!("harlettizer_{}_{REVOICED}.log", track.code()));
+    let flac_bits = flac_depth(job, track, &options, progress);
     let depth = match encoder {
-        Encoder::Iamf => fold_depth(job, &options, progress),
+        Encoder::Iamf => {
+            let coded = flac_bits.or(Coded::of(iamf_opts).bits);
+            fold_depth(job, &options, coded, progress)
+        }
         _ => None,
     };
-    let flac_bits = flac_depth(job, track, &options, progress);
     let options: Vec<String> = depth
         .map(|bits| vec!["--fold-depth".to_string(), bits.to_string()])
         .unwrap_or_default()

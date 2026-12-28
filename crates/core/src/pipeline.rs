@@ -2212,6 +2212,53 @@ echo "$said" > "$2"
         }
     }
 
+    /// An overlay is rounded no finer than its lossless stream is coded, and
+    /// each track records its own depth.
+    #[cfg(unix)]
+    #[test]
+    fn an_iamf_records_the_depth_its_elements_are_rounded_to() {
+        // The original at 16 bits, or silent: harlettizer's 20 then.
+        for (sixteen, bits, free, depths) in [
+            (false, None, "", &[Some(20), Some(20)][..]),
+            (false, Some(16), "", &[Some(16), Some(20)]),
+            (true, None, "", &[Some(16), Some(17)]),
+            (true, Some(24), "", &[Some(17), Some(17)]),
+            (false, None, "--bits 16", &[Some(16)]),
+            (false, None, "--codec lpcm --bits 16", &[Some(16)]),
+            (false, None, "--codec lpcm --bits 32", &[Some(20)]),
+            (false, Some(16), "--fold-depth 18", &[None, None]),
+        ] {
+            let mut fakes = Fakes::new("iamf-depth");
+            iamf_encoder(&mut fakes, "");
+            let film = fakes.film("film.mkv");
+            let job = fakes.separated(&film);
+            if sixteen {
+                let wave = job.extract_dir().join("vo_10.wav");
+                let mut bytes = fs::read(&wave).unwrap();
+                let at = bytes.len() - 2;
+                bytes[at] = 1;
+                fs::write(&wave, bytes).unwrap();
+            }
+            fakes.config.encoders = Encoder::Iamf.into();
+            fakes.config.iamf_codecs = "flac,opus".parse().unwrap();
+            fakes.config.iamf_bits = bits;
+            fakes.config.iamf_opts = free.into();
+            fakes.run(std::slice::from_ref(&film)).1.unwrap();
+            let saved = job.previous().0.unwrap();
+            let recorded: Vec<_> = saved.encodes.iter().map(|state| state.depth).collect();
+            assert_eq!(recorded, depths, "{sixteen} {bits:?} {free}");
+            for state in &saved.encodes {
+                let said = fs::read_to_string(job.dir.join(&state.stream)).unwrap();
+                let depth = state.depth.unwrap_or(18);
+                assert!(
+                    said.contains(&format!("--fold-depth {depth} "))
+                        || said.trim_end().ends_with(&format!("--fold-depth {depth}")),
+                    "{said}"
+                );
+            }
+        }
+    }
+
     /// What a refused overlay says to pass instead is what the user passes:
     /// the codec's options the run added would leave it with one track.
     #[cfg(unix)]
