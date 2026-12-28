@@ -90,7 +90,8 @@ would rather not type it:
   writes its option into the format's own `…_opts`; *Options*, folded at the end of the settings,
   shows them and takes any other. An option no control shows is counted under the format's name,
   and one harlettizer would refuse is said there: without its value, with one it does not take,
-  given twice, or given by omnifrog already (`--joc`, `--overlay`, `--out`).
+  given twice, given by omnifrog already (`--joc`, `--overlay`, `--out`), without the one it needs
+  (`--gpu-verify` and `--gpu`), or against the rest of the run (`--cluster`, which no overlay takes).
   Then the voices' offset, the duplicates, where the track goes, start over.
   `omnifrog-gui FILM.mkv` opens with it.
 - **Progress.** The six steps, each with the time it took once it is done (those an earlier run did

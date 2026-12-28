@@ -322,6 +322,9 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             if has_switch(options, "--fast") && has_switch(options, "--thorough") {
                 return Err("--fast and --thorough exclude each other".into());
             }
+            if option_value(options, "--cluster").is_some() {
+                return Err("--cluster does not go with the voices' overlay".into());
+            }
         }
         Encoder::Dee => {
             let elements = elements_label(config.dee_elements);
@@ -358,9 +361,15 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
                 });
                 parts.push(codecs.collect::<Vec<_>>().join(" + "));
             }
+            iamf_codecs_take(options, config)?;
             let on = |mode| config.encoders.contains(mode);
+            let modes = (on(Encoder::Iamf), on(Encoder::IamfBed));
+            // The bed's mode alone has no overlay.
+            if modes != (false, true) && option_value(options, "--elements").is_some() {
+                return Err("--elements does not go with the voices on the objects".into());
+            }
             parts.push(
-                match (on(Encoder::Iamf), on(Encoder::IamfBed)) {
+                match modes {
                     (true, true) => "voices on the objects, and on the bed",
                     (false, true) => "voices on the bed",
                     _ => "voices on the objects",
@@ -436,13 +445,19 @@ const SWITCHES: &[&str] = &[
     "--strict-presentations",
     "--thorough",
 ];
+/// Those that ask for another, which has to be there too.
+const NEEDS: &[(&str, &str)] = &[
+    ("--gpu-verify", "--gpu"),
+    ("--strict-presentations", "--presentations"),
+];
 /// The one whose value may be left out.
 const EITHER: &str = "--overlay-fallback";
 
 /// How many of these options of `encoder` none of the `controls` shows. An
 /// error for what the encoder would refuse: an option without its value,
-/// with one it does not take, given twice or given by the run itself, and a
-/// word that is no option's. One this version does not know is only counted.
+/// with one it does not take, given twice, given by the run itself or
+/// without the one it needs, and a word that is no option's. One this
+/// version does not know is only counted.
 fn unshown(encoder: Encoder, options: &str, controls: &[&str]) -> Result<usize, String> {
     let words = split(options).map_err(|why| why.to_string())?;
     let mut words = words.iter().peekable();
@@ -478,7 +493,37 @@ fn unshown(encoder: Encoder, options: &str, controls: &[&str]) -> Result<usize, 
             return Err(format!("{flag} has no value"));
         }
     }
+    for (flag, needed) in NEEDS {
+        if seen.contains(flag) && !seen.contains(needed) {
+            return Err(format!("{flag} needs {needed}"));
+        }
+    }
     Ok(others)
+}
+
+/// An error for an option one of the IAMF codecs of the run does not go
+/// with, of those the run hands to it: with several, each is spared the
+/// other's ([`IamfCodec::taken`]).
+fn iamf_codecs_take(options: &str, config: &Config) -> Result<(), String> {
+    let codecs: Vec<IamfCodec> = if names_codec(options) {
+        Coded::of(options).codec().into_iter().collect()
+    } else {
+        config.iamf_codecs.iter().collect()
+    };
+    for codec in &codecs {
+        let handed = match codecs.len() {
+            1 => options.to_string(),
+            _ => codec.taken(options),
+        };
+        if *codec != IamfCodec::Opus && option_value(&handed, "--opus-batch").is_some() {
+            return Err(format!("--opus-batch does not go with {}", codec.label()));
+        }
+        // What an Opus would not be handed beside another codec.
+        if *codec == IamfCodec::Opus && codec.taken(&handed) != handed {
+            return Err("--frame-size: 480, 960, 1920 or 2880 with Opus".into());
+        }
+    }
+    Ok(())
 }
 
 /// What IAMF is coded with when its options say it, in the words of the
@@ -1414,6 +1459,29 @@ mod tests {
             (Encoder::Dtsx, "--out x.mka", "given by omnifrog"),
             (Encoder::Iamf, "--overlay 2", "given by omnifrog"),
             (Encoder::Iamf, "--voices-to-bed 2", "given by omnifrog"),
+            // What goes against what the run gives it.
+            (Encoder::Hz, "--cluster 12", "--cluster does not go with"),
+            (
+                Encoder::Iamf,
+                "--elements 12",
+                "--elements does not go with",
+            ),
+            // Without the option it needs.
+            (Encoder::Hz, "--gpu-verify", "--gpu-verify needs --gpu"),
+            (Encoder::Joc, "--gpu-verify", "--gpu-verify needs --gpu"),
+            (Encoder::Dtsx, "--gpu-verify", "--gpu-verify needs --gpu"),
+            (
+                Encoder::Hz,
+                "--strict-presentations",
+                "needs --presentations",
+            ),
+            (Encoder::Iamf, "--codec flac --opus-batch 4", "with FLAC"),
+            (Encoder::Iamf, "--codec lpcm --opus-batch 4", "with LPCM"),
+            (
+                Encoder::Iamf,
+                "--codec opus --frame-size 4096",
+                "2880 with Opus",
+            ),
             (Encoder::Dtsx, "--bits 16", "7.1.4 is 24 bits"),
             (Encoder::Iamf, "--codec --positions", "--codec has no value"),
             (Encoder::Iamf, "--codec wav", "flac, opus or lpcm"),
@@ -1439,6 +1507,49 @@ mod tests {
             assert!(said.starts_with("640 kbit/s"), "{options}: {said}");
             assert!(said.ends_with(&format!("CPU{more}")), "{options}: {said}");
         }
+    }
+
+    /// With what it needs, or in a run it goes with, an option is one more.
+    #[test]
+    fn options_that_go_with_the_run_are_counted() {
+        for (encoder, options) in [
+            (Encoder::Hz, "--gpu-verify --gpu cuda"),
+            (Encoder::Hz, "--strict-presentations --presentations"),
+            (Encoder::Joc, "--gpu=cuda --gpu-verify"),
+            (Encoder::Iamf, "--codec opus --opus-batch 4"),
+            (Encoder::Iamf, "--codec opus --frame-size 960"),
+            (Encoder::Iamf, "--frame-size 4096"),
+        ] {
+            let config = Config {
+                hz_opts: options.into(),
+                joc_opts: options.into(),
+                iamf_opts: options.into(),
+                ..Config::default()
+            };
+            let said = summary(encoder, &config).unwrap();
+            assert!(said.ends_with("+ 1 option"), "{options}: {said}");
+        }
+        let iamf = |encoders: &str, codecs: &str, options: &str| {
+            let config = Config {
+                encoders: encoders.parse().unwrap(),
+                iamf_codecs: codecs.parse().unwrap(),
+                iamf_opts: options.into(),
+                ..Config::default()
+            };
+            summary(Encoder::Iamf, &config)
+        };
+        // The voices on the bed leave the number of elements free.
+        assert!(iamf("iamf-bed", "flac", "--elements 12").is_ok());
+        for encoders in ["iamf", "iamf,iamf-bed", "hz"] {
+            assert!(iamf(encoders, "flac", "--elements 12").is_err());
+        }
+        // Beside another codec, each is handed what it takes.
+        for options in ["--opus-batch 4", "--frame-size 4096"] {
+            assert!(iamf("iamf", "flac,opus", options).is_ok(), "{options}");
+        }
+        assert!(iamf("iamf", "opus", "--opus-batch 4").is_ok());
+        assert!(iamf("iamf", "flac", "--opus-batch 4").is_err());
+        assert!(iamf("iamf", "opus", "--frame-size 4096").is_err());
     }
 
     /// The formats a run writes are told in their tracks' order, IAMF once
