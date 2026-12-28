@@ -2078,6 +2078,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same trial, asked for in seconds or as a clock, has one name, and
+    /// is taken up where it stopped once its manifest is read back.
+    #[test]
+    fn a_trial_is_the_same_however_its_start_is_typed_and_once_read_back() {
+        use crate::extract::parse_clock;
+        let trial = |start| {
+            let mut m = manifest();
+            (m.seconds, m.start) = (Some(300.0), Some(start));
+            m
+        };
+        let name = |m: &Manifest| Job::new(&Config::default(), m.clone()).output_names();
+        for (clock, seconds, part) in [
+            ("1:08.04", "68.04", "from-0h01m08_04"),
+            ("1:01.029", "61.029", "from-0h01m01_029"),
+        ] {
+            let typed = trial(parse_clock(clock).unwrap());
+            assert!(name(&typed)[0].contains(part), "{:?}", name(&typed));
+            assert_eq!(name(&typed), name(&trial(parse_clock(seconds).unwrap())));
+        }
+        // What a drag or an older run left may have any digits.
+        for start in [68.04, 61.029, 61.028999999999996, 68.03999999999999] {
+            let mut left = trial(start);
+            left.done = Step::Master.number();
+            let text = serde_json::to_string(&left).unwrap();
+            let left: Manifest = serde_json::from_str(&text).unwrap();
+            assert_eq!(left.start, Some(start));
+            assert_eq!(trial(start).resume_at(Some(&left)), Some(Step::Encode));
+        }
+    }
+
     #[test]
     fn the_output_name_holds_one_dotted_segment_after_the_film() {
         let config = Config {

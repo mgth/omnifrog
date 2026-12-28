@@ -239,18 +239,7 @@ fn parse_bits(s: &str) -> Result<Bits, String> {
 
 /// Seconds, or `[h:]mm:ss` with a fraction of a second if wanted.
 fn parse_time(s: &str) -> Result<f64, String> {
-    let mut seconds = 0.0;
-    for part in s.split(':') {
-        let value: f64 = part
-            .trim()
-            .parse()
-            .map_err(|_| format!("`{s}`: seconds, or [h:]mm:ss"))?;
-        seconds = seconds * 60.0 + value;
-    }
-    if seconds < 0.0 || !seconds.is_finite() || s.split(':').count() > 3 {
-        return Err(format!("`{s}`: seconds, or [h:]mm:ss"));
-    }
-    Ok(seconds)
+    omnifrog_core::extract::parse_clock(s).ok_or_else(|| format!("`{s}`: seconds, or [h:]mm:ss"))
 }
 
 fn parse_dee_elements(text: &str) -> Result<u32, String> {

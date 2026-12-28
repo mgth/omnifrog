@@ -26,9 +26,7 @@ pipewire = ["cpal/pipewire"]
 [dependencies]
 omnifrog-core.workspace = true
 serde.workspace = true
-# A measure is read back as it was written, to the last bit: an imported
-# set is compared with the numbers of the program it came from.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json.workspace = true
 clap.workspace = true
 rayon.workspace = true
 realfft.workspace = true

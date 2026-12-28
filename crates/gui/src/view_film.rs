@@ -480,7 +480,7 @@ fn trial(ui: &mut Ui, form: &mut DubForm, media: &Media) {
                     .range(0.0..=end)
                     .speed(1.0)
                     .custom_formatter(|s, _| time_of_day(s))
-                    .custom_parser(parse_time),
+                    .custom_parser(omnifrog_core::extract::parse_clock),
             )
             .on_hover_text(
                 "where in the film the trial starts, as h:mm:ss; it starts at the original's \
@@ -610,27 +610,11 @@ fn time_of_day(seconds: f64) -> String {
     format!("{}:{:02}:{:02}{rest}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// `h:mm:ss`, `mm:ss` or seconds.
-fn parse_time(text: &str) -> Option<f64> {
-    let parts: Vec<&str> = text.trim().split(':').collect();
-    if parts.len() > 3 {
-        return None;
-    }
-    let mut seconds = 0.0;
-    for part in parts {
-        let value: f64 = part.trim().parse().ok()?;
-        if value < 0.0 {
-            return None;
-        }
-        seconds = seconds * 60.0 + value;
-    }
-    Some(seconds)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use omnifrog_core::doctor::Check;
+    use omnifrog_core::extract::parse_clock;
     use omnifrog_core::probe::{Codec, Spatial};
     use std::path::PathBuf;
 
@@ -981,11 +965,11 @@ pub(crate) mod tests {
     fn a_time_is_read_as_it_is_written() {
         assert_eq!(time_of_day(3723.0), "1:02:03");
         assert_eq!(time_of_day(3723.025), "1:02:03.025");
-        assert_eq!(parse_time("1:02:03.025"), Some(3723.025));
+        assert_eq!(parse_clock("1:02:03.025"), Some(3723.025));
         for text in ["1:02:03", "62:03", "3723"] {
-            assert_eq!(parse_time(text), Some(3723.0), "{text}");
+            assert_eq!(parse_clock(text), Some(3723.0), "{text}");
         }
-        assert_eq!(parse_time("1:2:3:4"), None);
-        assert_eq!(parse_time("-5"), None);
+        assert_eq!(parse_clock("1:2:3:4"), None);
+        assert_eq!(parse_clock("-5"), None);
     }
 }
