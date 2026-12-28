@@ -1,7 +1,7 @@
 //! The setup tab: the device and what suits it, what is installed, the
 //! two models, the folders — and one button that does all of it.
 
-use crate::app::App;
+use crate::app::{App, DETACHED};
 use crate::edit::settle;
 use crate::theme::{self, icon, palette};
 use egui::{Button, Label, RichText, Ui};
@@ -29,6 +29,19 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         ui,
         format!("Configuration file: {}", Config::path().display()),
     );
+    licenses(ui);
+}
+
+/// The notices of the fonts built into the program: whoever has it has them,
+/// however it was packed.
+fn licenses(ui: &mut Ui) {
+    let id = egui::Id::new("licenses");
+    theme::fold(ui, id, "Licenses", "the text font, the icons", |ui| {
+        for (font, text) in theme::LICENSES {
+            ui.label(theme::title(font));
+            ui.label(RichText::new(text).monospace().size(11.5));
+        }
+    });
 }
 
 fn device(app: &mut App, ui: &mut Ui) {
@@ -50,9 +63,10 @@ fn device(app: &mut App, ui: &mut Ui) {
         });
         theme::row_stacked(ui, "Configured", |ui| {
             ui.horizontal_wrapped(|ui| ui.label(app.config.inference.describe()));
+            let text = theme::with_icon(icon::CHECK, "Use what suits the device");
             if app.config.inference != advice.inference
                 && ui
-                    .button(theme::with_icon(icon::CHECK, "Use what suits the device"))
+                    .add_enabled(!app.config_detached, Button::new(text))
                     .on_hover_text(
                         "an estimate from one card; `omnifrog bench-vram` measures this one",
                     )
@@ -257,7 +271,9 @@ fn state_row(
 }
 
 fn automatic(app: &mut App, ui: &mut Ui) {
-    let enabled = !app.busy() && app.device.is_some();
+    let held = app.held();
+    let enabled = held.is_none() && app.device.is_some();
+    let held = held.unwrap_or("looking at the graphics card");
     let needed = app.checks.is_some() && !app.ready();
     theme::card(ui, icon::MAGIC_WAND, "Automatic setup", |ui| {
         let gpu = app
@@ -281,13 +297,14 @@ fn automatic(app: &mut App, ui: &mut Ui) {
                 let text = theme::with_icon(icon::MAGIC_WAND, "Set up automatically");
                 ui.add_enabled(enabled, Button::new(text))
             };
-            if set_up.clicked() {
+            if set_up.on_disabled_hover_text(held).clicked() {
                 app.auto_setup(false);
             }
             let text = theme::with_icon(icon::ARROWS_CLOCKWISE, "Rebuild the environment");
             if ui
                 .add_enabled(enabled, Button::new(text))
                 .on_hover_text("remove the venv and MSST and install them again")
+                .on_disabled_hover_text(held)
                 .clicked()
             {
                 app.auto_setup(true);
@@ -316,14 +333,18 @@ fn checks(app: &mut App, ui: &mut Ui) {
             let Some(checks) = &app.checks else {
                 return;
             };
-            let busy = app.busy();
+            let held = app.held();
+            let detached = app.config_detached;
+            let row = |ui: &mut Ui, check: &Check, asked: &mut Asked| {
+                check_row(ui, check, held, detached, asked);
+            };
             let (fine, rest): (Vec<&Check>, Vec<&Check>) = checks
                 .iter()
                 .filter(|c| c.name != "device")
                 .partition(|c| c.status == Status::Ok);
             // What needs a look first, in full; what is fine on a line.
             for check in rest {
-                check_row(ui, check, busy, &mut asked);
+                row(ui, check, &mut asked);
             }
             if let Some(refused) = &app.tool_refused {
                 theme::state(ui, Status::Missing, refused);
@@ -338,7 +359,7 @@ fn checks(app: &mut App, ui: &mut Ui) {
                 &names.join(", "),
                 |ui| {
                     for check in fine {
-                        check_row(ui, check, busy, &mut asked);
+                        row(ui, check, &mut asked);
                     }
                 },
             );
@@ -377,7 +398,9 @@ fn checks(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn check_row(ui: &mut Ui, check: &Check, busy: bool, asked: &mut Asked) {
+/// A check, with what sees to it: `held` is why nothing can be started, and
+/// `detached` whether a choice could not be saved.
+fn check_row(ui: &mut Ui, check: &Check, held: Option<&str>, detached: bool, asked: &mut Asked) {
     state_row(
         ui,
         check.status.clone(),
@@ -386,19 +409,28 @@ fn check_row(ui: &mut Ui, check: &Check, busy: bool, asked: &mut Asked) {
         124.0,
         |ui| {
             if let Some(tool) = Tool::here().find(|t| t.name() == check.name) {
+                let text = theme::with_icon(icon::FOLDER_OPEN, "Choose…");
                 if ui
-                    .button(theme::with_icon(icon::FOLDER_OPEN, "Choose…"))
+                    .add_enabled(!detached, Button::new(text))
                     .on_hover_text(format!("where {} is", tool.name()))
+                    .on_disabled_hover_text(DETACHED)
                     .clicked()
                 {
                     asked.browse = Some(tool);
                 }
             } else if check.name.starts_with("model") && check.status != Status::Ok {
-                let text = theme::with_icon(icon::DOWNLOAD_SIMPLE, "Download");
-                asked.fetch |= ui.add_enabled(!busy, Button::new(text)).clicked();
+                asked.fetch |= download(ui, held);
             }
         },
     );
+}
+
+/// The button that fetches the models; whether it was clicked.
+fn download(ui: &mut Ui, held: Option<&str>) -> bool {
+    let text = theme::with_icon(icon::DOWNLOAD_SIMPLE, "Download");
+    ui.add_enabled(held.is_none(), Button::new(text))
+        .on_disabled_hover_text(held.unwrap_or_default())
+        .clicked()
 }
 
 /// Where the tools that are missing come from.
@@ -442,7 +474,8 @@ fn models(app: &mut App, ui: &mut Ui) {
     let to_fetch = app.models_to_fetch();
     // What is on disk is read against the configuration as it was.
     let config = app.config.clone();
-    let busy = app.busy();
+    let held = app.held();
+    let detached = app.config_detached;
     theme::card(ui, icon::BRAIN, "Models", |ui| {
         for (label, hint, key, preferred) in [
             (
@@ -463,6 +496,9 @@ fn models(app: &mut App, ui: &mut Ui) {
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|_| format!("{key} (not in the catalogue)"));
             theme::row(ui, label, |ui| {
+                if detached {
+                    ui.disable();
+                }
                 egui::ComboBox::from_id_salt(label)
                     .width(ui.available_width().min(420.0))
                     .truncate()
@@ -504,8 +540,7 @@ fn models(app: &mut App, ui: &mut Ui) {
                     Status::Warning,
                     format!("Not on disk: {}", to_fetch.join(", ")),
                 );
-                let text = theme::with_icon(icon::DOWNLOAD_SIMPLE, "Download");
-                fetch = ui.add_enabled(!busy, Button::new(text)).clicked();
+                fetch = download(ui, held);
             });
         }
     });
@@ -521,7 +556,12 @@ fn folders(app: &mut App, ui: &mut Ui) {
     let mut changed = false;
     let work = app.config.work_dir();
     let models = app.config.models_dir();
+    let detached = app.config_detached;
     theme::card(ui, icon::FOLDERS, "Folders", |ui| {
+        // Nothing chosen would be saved.
+        if detached {
+            ui.disable();
+        }
         for (label, hint, current, slot) in [
             (
                 "Work",
@@ -643,6 +683,76 @@ mod tests {
         fields: bool,
         /// How many times the configuration was to be written.
         saves: u32,
+    }
+
+    /// The notices of the fonts are in the program, for whoever has it.
+    #[test]
+    fn the_licenses_of_the_fonts_can_be_read() {
+        let mut app = App::build(
+            &egui::Context::default(),
+            Ok(Config::default()),
+            None,
+            false,
+        );
+        let texts = texts(1040.0, |root| {
+            theme::set_open(root.ctx(), egui::Id::new("licenses"), true);
+            theme::content(root, |root| ui(&mut app, root));
+        })
+        .join("\n");
+        for notice in [
+            "SIL OPEN FONT LICENSE Version 1.1",
+            "The Inter Project Authors",
+            "Copyright (c) 2020-2021 Phosphor Icons",
+            "Permission is hereby granted",
+        ] {
+            assert!(texts.contains(notice), "{notice}");
+        }
+    }
+
+    /// Nothing can be started, nor chosen, while the window and the file
+    /// disagree: it would be refused without a word.
+    #[test]
+    fn nothing_is_offered_while_the_file_is_not_the_window_s() {
+        let ctx = egui::Context::default();
+        let mut app = App::build(&ctx, Ok(Config::default()), None, false);
+        assert_eq!(app.held(), None);
+        app.config_detached = true;
+        assert_eq!(app.held(), Some(DETACHED));
+        let check = |name: &str| Check {
+            name: name.into(),
+            status: Status::Missing,
+            detail: "absent".into(),
+            encoding: false,
+        };
+        // Enter on every control that takes it.
+        for (held, detached, asks) in [(None, false, true), (Some(DETACHED), true, false)] {
+            for name in ["model vo", "mkvmerge"] {
+                let check = check(name);
+                let ctx = egui::Context::default();
+                let mut asked = Asked::default();
+                for key in [None, Some(Key::Tab), Some(Key::Enter)] {
+                    let input = RawInput {
+                        events: key.map(pressed).into_iter().collect(),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        check_row(ui, &check, held, detached, &mut asked);
+                    });
+                    output.textures_delta.clear();
+                }
+                assert_eq!(asked.fetch || asked.browse.is_some(), asks, "{name}");
+            }
+        }
+    }
+
+    fn pressed(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
     }
 
     impl Window {

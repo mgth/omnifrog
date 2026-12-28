@@ -21,6 +21,14 @@ pub enum Tab {
     Setup,
 }
 
+/// Why nothing is saved or run while `config_detached`.
+pub const DETACHED: &str = "the configuration file has to be read again";
+
+/// The button that reads it again.
+pub fn reload_label() -> String {
+    theme::with_icon(icon::ARROWS_CLOCKWISE, "Reload")
+}
+
 /// What a background thread hands back.
 pub enum Loaded {
     Device(Device, Recommendation),
@@ -389,9 +397,7 @@ impl App {
                      it does not read; what was changed here since is dropped).",
                     Config::path().display()
                 ));
-                reload = ui
-                    .button(theme::with_icon(icon::ARROWS_CLOCKWISE, "Reload"))
-                    .clicked();
+                reload = ui.button(reload_label()).clicked();
             }
         });
         if reload {
@@ -429,6 +435,15 @@ impl App {
             }
         }
         keys
+    }
+
+    /// Why nothing can be started now, if so.
+    pub fn held(&self) -> Option<&'static str> {
+        if self.busy() {
+            Some("a task is running")
+        } else {
+            self.config_detached.then_some(DETACHED)
+        }
     }
 
     pub fn busy(&self) -> bool {

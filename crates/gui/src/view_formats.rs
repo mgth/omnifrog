@@ -12,8 +12,8 @@
 use crate::theme::{self, palette};
 use egui::{CursorIcon, Id, Label, RichText, Sense, Ui};
 use omnifrog_core::config::{
-    Config, DEE_ELEMENTS, Encoder, Encoders, IAMF_BITS, IamfCodec, has_switch, names_codec,
-    option_value, set_option, set_switch,
+    Coded, Config, DEE_ELEMENTS, Encoder, Encoders, IAMF_BITS, IamfCodec, has_switch, is_flag,
+    names_codec, option_value, set_option, set_switch,
 };
 use omnifrog_core::encode::{dts_is_x, split};
 use std::ops::RangeInclusive;
@@ -115,19 +115,30 @@ impl Format {
         }
     }
 
+    /// What it is while it is off, as it would be if it were on.
+    fn brief(&self, config: &Config) -> String {
+        match (self.modes[0], option_value(&config.dts_opts, "--layout")) {
+            (Encoder::Dtsx, Some(layout)) => format!("lossless channels, {layout}"),
+            _ => self.brief.to_string(),
+        }
+    }
+
     /// Where its settings' fold is remembered.
     fn fold(&self) -> Id {
         Id::new(("format", self.name))
     }
 }
 
-/// The names of the formats that are on, in their tracks' order.
+/// The names of the formats that are on, in their tracks' order, which is
+/// the configuration's: the first is the film's default track.
 pub fn chosen(config: &Config) -> Vec<&'static str> {
-    FORMATS
-        .iter()
-        .filter(|format| format.is_on(&config.encoders))
-        .map(|format| format.said(config).0)
-        .collect()
+    let mut names = Vec::new();
+    for encoder in config.encoders.iter() {
+        let format = FORMATS.iter().find(|f| f.modes.contains(&encoder));
+        let name = format.map(|format| format.said(config).0);
+        names.extend(name.filter(|name| !names.contains(name)));
+    }
+    names
 }
 
 /// Every format, a row each.
@@ -181,7 +192,7 @@ fn format_row(ui: &mut Ui, format: &Format, config: &mut Config) {
     ui.horizontal(|ui| {
         ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
         if !on {
-            let brief = RichText::new(format.brief).small().color(p.muted);
+            let brief = RichText::new(format.brief(config)).small().color(p.muted);
             ui.add(Label::new(brief).truncate().selectable(false));
             return;
         }
@@ -271,7 +282,7 @@ fn format_switch(
 /// What a format is set to, in the words of its menus, for its folded row:
 /// what decides the file first, then what differs from the usual, then how
 /// many options it has that no control shows. An error when its options do
-/// not read, which would stop the run.
+/// not read, or go against each other, which would stop the run.
 fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
     let gpu = |options: &str| match option_value(options, "--gpu") {
         Some(gpu) => format!("GPU ({gpu})"),
@@ -292,7 +303,8 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             .map(|_| format!("range: {}", shown(options, "--drc", choices)))
     };
     let mut parts = Vec::new();
-    let (options, known): (&str, &[&str]) = match encoder {
+    let mut others = 0;
+    match encoder {
         Encoder::Hz => {
             let options = config.hz_opts.as_str();
             parts.push("lossless".to_string());
@@ -305,32 +317,45 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             }
             parts.extend(drc(options, HZ_DRC));
             parts.push(gpu(options));
-            let known = &["--presentations", "--fast", "--thorough", "--drc", "--gpu"];
-            (options, known)
+            others = unshown(
+                options,
+                &["--drc", "--gpu"],
+                &["--presentations", "--fast", "--thorough"],
+            )?;
+            if has_switch(options, "--fast") && has_switch(options, "--thorough") {
+                return Err("--fast and --thorough exclude each other".into());
+            }
         }
         Encoder::Dee => {
             let elements = elements_label(config.dee_elements);
             parts.extend(["lossless".to_string(), format!("elements: {elements}")]);
-            ("", &[])
         }
         Encoder::Joc => {
             let options = config.joc_opts.as_str();
             parts.push(rate(options, JOC_RATES));
             parts.extend(dialogue(options));
             parts.push(gpu(options));
-            (options, &["--bitrate", "--dialnorm", "--gpu"])
+            others = unshown(options, &["--bitrate", "--dialnorm", "--gpu"], &[])?;
         }
         Encoder::Dtsx => {
             let options = config.dts_opts.as_str();
             parts.push(shown(options, "--layout", DTS_LAYOUTS));
             parts.push(shown(options, "--bits", DTS_BITS));
             parts.push(gpu(options));
-            (options, &["--layout", "--bits", "--gpu"])
+            others = unshown(options, &["--layout", "--bits", "--gpu"], &[])?;
+            if dts_is_x(options) && option_value(options, "--bits").is_some_and(|b| b != "24") {
+                return Err("--bits: 7.1.4 is 24 bits".into());
+            }
         }
         Encoder::Iamf | Encoder::IamfBed => {
             let options = config.iamf_opts.as_str();
+            others = unshown(
+                options,
+                &["--headphones", "--codec", "--bitrate", "--bits"],
+                &[],
+            )?;
             if names_codec(options) {
-                parts.push("codec set in the options".into());
+                parts.push(free_codec(options)?);
             } else {
                 let codecs = config.iamf_codecs.iter().map(|codec| match codec {
                     IamfCodec::Flac => format!("FLAC, {}", bits_label(config.iamf_bits)),
@@ -351,21 +376,77 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             if option_value(options, "--headphones").is_some() {
                 parts.push(shown(options, "--headphones", HEADPHONES));
             }
-            (options, &["--headphones", "--codec", "--bitrate", "--bits"])
         }
-    };
-    let words = split(options).map_err(|why| why.to_string())?;
-    let others = words
-        .iter()
-        .filter(|word| word.starts_with("--"))
-        .filter(|word| !known.contains(&word.split('=').next().unwrap_or(word)))
-        .count();
+    }
     match others {
         0 => {}
         1 => parts.push("+ 1 option".into()),
         n => parts.push(format!("+ {n} options")),
     }
     Ok(parts.join(" · "))
+}
+
+/// How many of these options no control shows: `valued` are the flags with a
+/// value that the controls read, `switches` those without. An error for one
+/// of them the encoder would refuse and the controls cannot show: without
+/// its value, with one it does not take, or given twice.
+fn unshown(options: &str, valued: &[&str], switches: &[&str]) -> Result<usize, String> {
+    let words = split(options).map_err(|why| why.to_string())?;
+    let mut words = words.iter().peekable();
+    let mut seen = Vec::new();
+    let mut others = 0;
+    while let Some(word) = words.next() {
+        let (flag, glued) = match word.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (word.as_str(), None),
+        };
+        let takes = valued.contains(&flag);
+        if !takes && !switches.contains(&flag) {
+            others += 1;
+            // Its value, if it takes one, is not an option more.
+            if is_flag(word) && glued.is_none() {
+                words.next_if(|next| !is_flag(next));
+            }
+            continue;
+        }
+        if seen.contains(&flag) {
+            return Err(format!("{flag} is given twice"));
+        }
+        seen.push(flag);
+        if takes {
+            let value = glued.or_else(|| words.next_if(|next| !is_flag(next)).map(String::as_str));
+            if value.is_none_or(str::is_empty) {
+                return Err(format!("{flag} has no value"));
+            }
+        } else if glued.is_some() {
+            return Err(format!("{flag} takes no value"));
+        }
+    }
+    Ok(others)
+}
+
+/// What IAMF is coded with when its options say it, in the words of the
+/// controls they stand for: what they leave out is the encoder's own.
+fn free_codec(options: &str) -> Result<String, String> {
+    let coded = Coded::of(options);
+    let given = |flag| option_value(options, flag);
+    let refused = |flag: &str, name: &str| Err(format!("{flag} does not go with {name}"));
+    let Some(codec) = coded.codec() else {
+        return Err(format!("--codec {}: flac, opus or lpcm", coded.name));
+    };
+    let name = codec.label();
+    if let Some(own) = coded.bitrate {
+        if given("--bits").is_some() {
+            return refused("--bits", name);
+        }
+        let rate = given("--bitrate").unwrap_or_else(|| own.to_string());
+        return Ok(format!("{name}, {rate} kbit/s a channel"));
+    }
+    if given("--bitrate").is_some() {
+        return refused("--bitrate", name);
+    }
+    let bits = given("--bits").unwrap_or_else(|| "24".into());
+    Ok(format!("{name}, {bits} bits"))
 }
 
 const HZ_DRC: Choices = &[(None, "measured"), (Some("off"), "not stated")];
@@ -529,8 +610,8 @@ fn dts(ui: &mut Ui, options: &mut String) {
 
 fn iamf(ui: &mut Ui, config: &mut Config) {
     // Options that say what to code with say it for the one track there is.
-    let free_codec = names_codec(&config.iamf_opts);
-    ui.add_enabled_ui(!free_codec, |ui| {
+    let named = names_codec(&config.iamf_opts);
+    ui.add_enabled_ui(!named, |ui| {
         theme::row_stacked(ui, "Codecs", |ui| {
             ui.horizontal(|ui| {
                 codec_switch(
@@ -585,11 +666,14 @@ fn iamf(ui: &mut Ui, config: &mut Config) {
             });
         });
     });
-    if free_codec {
+    if named {
+        let with = free_codec(&config.iamf_opts).unwrap_or_else(|why| why);
         theme::note(
             ui,
-            "the options below say what to code with (--codec, --bitrate or --bits): one track, \
-             whatever is chosen above",
+            format!(
+                "the options below say what to code with (--codec, --bitrate or --bits): one \
+                 track, whatever is chosen above — {with}"
+            ),
         );
     } else if config.iamf_codecs.only().is_none() {
         theme::note(ui, "a track in each codec");
@@ -1198,13 +1282,101 @@ mod tests {
             said(&config, Encoder::Iamf),
             "FLAC, the source's depth + Opus, 96 kbit/s a channel · voices on the objects"
         );
-        config.iamf_opts = "--codec opus --bitrate 48".into();
+        // What the options name is said as it will be coded.
+        for (options, coded) in [
+            ("--codec opus --bitrate 48", "Opus, 48 kbit/s a channel"),
+            ("--bitrate 64", "Opus, 64 kbit/s a channel"),
+            ("--codec opus", "Opus, 96 kbit/s a channel"),
+            ("--bits 16", "FLAC, 16 bits"),
+            ("--codec flac", "FLAC, 24 bits"),
+            ("--codec lpcm --bits 32", "LPCM, 32 bits"),
+        ] {
+            config.iamf_opts = options.into();
+            let expected = format!("{coded} · voices on the objects");
+            assert_eq!(said(&config, Encoder::Iamf), expected, "{options}");
+        }
+    }
+
+    /// Options the encoder would refuse are said, not shown as its default;
+    /// any other that no control shows is counted, its value with it.
+    #[test]
+    fn options_no_control_can_show_are_said() {
+        let row = |encoder, options: &str| {
+            let config = Config {
+                hz_opts: options.into(),
+                joc_opts: options.into(),
+                dts_opts: options.into(),
+                iamf_opts: options.into(),
+                ..Config::default()
+            };
+            summary(encoder, &config)
+        };
+        for (encoder, options, why) in [
+            (Encoder::Joc, "--bitrate --no-coupling", "--bitrate has no"),
+            (Encoder::Joc, "--bitrate=", "--bitrate has no value"),
+            (Encoder::Joc, "--bitrate '700", "unbalanced quote"),
+            (Encoder::Joc, "--bitrate 640 --bitrate=768", "given twice"),
+            (Encoder::Hz, "--gpu", "--gpu has no value"),
+            (Encoder::Hz, "--drc --curves", "--drc has no value"),
+            (Encoder::Hz, "--fast --thorough", "exclude each other"),
+            (Encoder::Hz, "--thorough --thorough", "given twice"),
+            (Encoder::Hz, "--fast=1", "--fast takes no value"),
+            (Encoder::Dtsx, "--layout --adpcm", "--layout has no value"),
+            (Encoder::Dtsx, "--bits 16", "7.1.4 is 24 bits"),
+            (Encoder::Iamf, "--codec --positions", "--codec has no value"),
+            (Encoder::Iamf, "--codec wav", "flac, opus or lpcm"),
+            (Encoder::Iamf, "--codec opus --bits 16", "not go with Opus"),
+            (Encoder::Iamf, "--codec flac --bitrate 64", "with FLAC"),
+        ] {
+            let said = row(encoder, options).unwrap_err();
+            assert!(said.contains(why), "{options}: {said}");
+        }
+        for (options, more) in [
+            ("--bitrate 640", ""),
+            ("--bitrate 640 --dialnorm -27", ""),
+            ("--bitrate 640 --curves", " · + 1 option"),
+            ("--fold-depth 3 --bitrate 640", " · + 1 option"),
+            ("--bitrate 640 768", " · + 1 option"),
+            ("--curves --bitrate=640 --fold-depth=3", " · + 2 options"),
+        ] {
+            let said = row(Encoder::Joc, options).unwrap();
+            assert!(said.starts_with("640 kbit/s"), "{options}: {said}");
+            assert!(said.ends_with(&format!("CPU{more}")), "{options}: {said}");
+        }
+    }
+
+    /// The formats a run writes are told in their tracks' order, IAMF once
+    /// where its first track is.
+    #[test]
+    fn the_formats_chosen_are_told_in_the_order_of_their_tracks() {
+        let mut config = Config {
+            encoders: "iamf,hz,iamf-bed,joc".parse().unwrap(),
+            ..Config::default()
+        };
         assert_eq!(
-            said(&config, Encoder::Iamf),
-            "codec set in the options · voices on the objects"
+            chosen(&config),
+            ["IAMF", "TrueHD · harlettizer", "E-AC-3 JOC"]
         );
-        config.joc_opts = "--bitrate '700".into();
-        assert!(summary(Encoder::Joc, &config).is_err());
+        config.encoders = "hz,iamf".parse().unwrap();
+        assert_eq!(chosen(&config), ["TrueHD · harlettizer", "IAMF"]);
+    }
+
+    /// A format that is off is described as it would be on.
+    #[test]
+    fn a_format_that_is_off_is_told_with_its_layout() {
+        let dts = FORMATS.iter().find(|f| f.modes == [Encoder::Dtsx]).unwrap();
+        for (options, brief) in [
+            ("", "lossless channels, 7.1.4"),
+            ("--adpcm", "lossless channels, 7.1.4"),
+            ("--layout 5.1", "lossless channels, 5.1"),
+            ("--layout=7.1 --bits 16", "lossless channels, 7.1"),
+        ] {
+            let config = Config {
+                dts_opts: options.into(),
+                ..Config::default()
+            };
+            assert_eq!(dts.brief(&config), brief, "{options}");
+        }
     }
 
     #[test]

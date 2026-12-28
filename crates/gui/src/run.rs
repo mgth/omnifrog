@@ -81,6 +81,8 @@ pub struct Run {
     /// whichever step it is reported in.
     ahead: Vec<(usize, Fraction)>,
     pub log: VecDeque<String>,
+    /// How high what is under the panel's head was when last drawn.
+    height: f32,
 }
 
 impl Run {
@@ -119,6 +121,7 @@ impl Run {
             fraction: None,
             ahead: Vec::new(),
             log: VecDeque::new(),
+            height: 0.0,
         }
     }
 
@@ -346,6 +349,24 @@ impl Run {
     /// The panel; whether the user put an ended task away.
     pub fn ui(&mut self, ui: &mut Ui) -> bool {
         let dismissed = self.head(ui);
+        // Under the head, which stays: a command that failed may end on more
+        // lines than the window has. The panel grows for them as far as a
+        // part of the window, and the rest is scrolled to.
+        let room = ui.available_height();
+        let most = ui.ctx().content_rect().height() * 0.4;
+        let body = egui::ScrollArea::vertical()
+            .id_salt("run-body")
+            .max_height(room.max(self.height.min(most)))
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.body(ui, room));
+        self.height = body.content_size.y;
+        dismissed
+    }
+
+    /// The steps, the bars, how it ended and the log, which takes what is
+    /// left of `room`.
+    fn body(&self, ui: &mut Ui, room: f32) {
+        let top = ui.cursor().top();
         if self.kind == Kind::Dub {
             self.steps_ui(ui);
         }
@@ -356,8 +377,9 @@ impl Run {
             n => format!("{n} lines"),
         };
         theme::fold(ui, egui::Id::new("run-log"), "Log", &count, |ui| {
+            let left = room - (ui.cursor().top() - top);
             egui::ScrollArea::vertical()
-                .max_height(ui.available_height().max(120.0))
+                .max_height(left.max(120.0))
                 .stick_to_bottom(true)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -366,7 +388,6 @@ impl Run {
                     }
                 });
         });
-        dismissed
     }
 
     /// What runs, for how long, and the button that ends it or, once it
@@ -611,6 +632,88 @@ pub fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The last lines of a command that failed can be more than the window
+    /// holds: the head stays in view, the panel leaves room for the tab, and
+    /// the end of the error and the log are scrolled to.
+    #[test]
+    fn a_long_error_is_scrolled_under_the_head() {
+        use egui::{Event, Modifiers, MouseWheelUnit, Shape, TouchPhase, pos2, vec2};
+        for size in [vec2(760.0, 560.0), vec2(1040.0, 820.0)] {
+            for log_open in [false, true] {
+                let ctx = egui::Context::default();
+                theme::install(&ctx);
+                theme::set_open(&ctx, egui::Id::new("run-log"), log_open);
+                let mut run = Run::new(Kind::Dub, "the film");
+                run.event(step(5));
+                for i in 0..200 {
+                    run.push_log(format!("logged {i}"));
+                }
+                let lines: Vec<_> = (1..=40).map(|i| format!("error line {i}")).collect();
+                run.finish(Ending::Failed(lines.join("\n")), Instant::now());
+                let mut top = 0.0;
+                // The texts that can be read, line by line.
+                let mut frame = |events: Vec<Event>| -> Vec<String> {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        let panel = egui::Panel::bottom("run")
+                            .resizable(true)
+                            .default_size(190.0)
+                            .min_size(90.0)
+                            .frame(theme::bar(ui))
+                            .show(ui, |ui| run.ui(ui));
+                        top = panel.response.rect.top();
+                    });
+                    output.textures_delta.clear();
+                    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), size);
+                    let mut seen = Vec::new();
+                    for shape in &output.shapes {
+                        let Shape::Text(text) = &shape.shape else {
+                            continue;
+                        };
+                        let clip = shape.clip_rect.intersect(screen);
+                        for row in &text.galley.rows {
+                            if clip.contains_rect(row.rect().translate(text.pos.to_vec2())) {
+                                seen.push(row.text());
+                            }
+                        }
+                    }
+                    seen
+                };
+                for _ in 0..5 {
+                    frame(Vec::new());
+                }
+                let seen = frame(Vec::new());
+                let sees = |seen: &[String], what: &str| seen.iter().any(|t| t.contains(what));
+                assert!(sees(&seen, "the film") && sees(&seen, icon::X), "{seen:?}");
+                assert!(sees(&seen, "error line 1"), "{seen:?}");
+                // Down over the error, a little at a time.
+                let mut all = Vec::new();
+                let mut last = Vec::new();
+                for _ in 0..80 {
+                    last = frame(vec![
+                        Event::PointerMoved(pos2(size.x / 2.0, size.y - 60.0)),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: vec2(0.0, -60.0),
+                            phase: TouchPhase::Move,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
+                    all.extend(last.clone());
+                }
+                assert!(sees(&all, "error line 40"), "{size:?} {all:?}");
+                assert!(sees(&all, "Log"), "{size:?} {all:?}");
+                assert_eq!(sees(&all, "logged 199"), log_open, "{size:?}");
+                assert!(sees(&last, "the film") && sees(&last, icon::X), "{last:?}");
+                assert!(top > size.y * 0.4, "the panel starts at {top} of {size:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_new_file_resets_the_step_bars() {

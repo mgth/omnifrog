@@ -1078,7 +1078,7 @@ const ENCODER_OPUS_BITRATE: u32 = 96;
 
 /// Whether a word is a flag of its own, `--curves`, and so not the value of
 /// the one before it, which has none then. `-27` is a value.
-fn is_flag(word: &str) -> bool {
+pub fn is_flag(word: &str) -> bool {
     word.strip_prefix("--")
         .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
 }

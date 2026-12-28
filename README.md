@@ -88,7 +88,8 @@ would rather not type it:
   configuration, as `encoder`. Each format that is on says under its name what it is set to (its
   bitrate, its codecs, what it runs on), and unfolds its settings with a click. A control there
   writes its option into the format's own `…_opts`; *Options*, folded at the end of the settings,
-  shows them and takes any other. An option no control shows is counted under the format's name.
+  shows them and takes any other. An option no control shows is counted under the format's name,
+  and one the encoder would refuse (without its value, given twice) is said there.
   Then the voices' offset, the duplicates, where the track goes, start over.
   `omnifrog-gui FILM.mkv` opens with it.
 - **Progress.** The six steps, each with the time it took once it is done (those an earlier run did
@@ -103,7 +104,8 @@ would rather not type it:
 The window follows the system's light or dark theme; on Linux it asks the desktop portal, and is
 dark where there is none. Its text is Adwaita Sans, cut down to the Latin, Greek and Cyrillic
 letters (SIL Open Font License, in `crates/gui/assets/fonts`), and its icons are Phosphor's (MIT),
-from the `egui-phosphor` crate.
+from the `egui-phosphor` crate; both notices are in the window, under *Licenses* at the bottom of
+the Setup tab.
 
 The long work — the setup, the downloads, a run — is done by a second copy of the program
 (`omnifrog-gui --worker`, one JSON request on its standard input, one reply per line on its

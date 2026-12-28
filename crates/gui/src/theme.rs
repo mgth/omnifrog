@@ -160,6 +160,13 @@ pub fn install(ctx: &egui::Context) {
     }
 }
 
+/// What the fonts below are, and the notices their licenses ask to go with
+/// them.
+pub const LICENSES: [(&str, &str); 2] = [
+    ("Adwaita Sans", include_str!("../assets/fonts/OFL.txt")),
+    ("Phosphor", include_str!("../assets/fonts/PHOSPHOR.txt")),
+];
+
 /// Adwaita Sans for the text, Phosphor for the icons, then egui's own fonts
 /// for what neither has.
 fn fonts() -> FontDefinitions {

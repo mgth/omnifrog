@@ -486,8 +486,11 @@ pub fn can_ask(app: &App) -> bool {
 /// Start, in view wherever the tab is scrolled to, beside what it will
 /// write or why it cannot.
 pub fn start_bar(app: &mut App, ui: &mut Ui) {
+    let detached = app.config_detached;
     let why_not = if app.busy() {
         Some("a task is running")
+    } else if detached {
+        Some(crate::app::DETACHED)
     } else if app.checks.is_none() {
         Some("checking the setup")
     } else if !app.can_start() {
@@ -498,7 +501,7 @@ pub fn start_bar(app: &mut App, ui: &mut Ui) {
         None
     };
     let p = palette(ui);
-    let mut start = false;
+    let (mut start, mut reload) = (false, false);
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 34.0),
         Layout::right_to_left(Align::Center),
@@ -511,11 +514,15 @@ pub fn start_bar(app: &mut App, ui: &mut Ui) {
                 }
                 None => button.clicked(),
             };
+            // The banner that has it may be scrolled out of view.
+            if detached && !app.busy() {
+                reload = ui.button(crate::app::reload_label()).clicked();
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let writes = writes(app);
                 match why_not {
                     // Only to wait for: nothing here to see to.
-                    Some(why) if app.busy() || app.checks.is_none() => {
+                    Some(why) if app.busy() || (app.checks.is_none() && !detached) => {
                         ui.label(RichText::new(why).color(p.muted));
                     }
                     Some(why) => {
@@ -533,17 +540,22 @@ pub fn start_bar(app: &mut App, ui: &mut Ui) {
     if start {
         app.dub();
     }
+    if reload {
+        app.reload_config();
+    }
 }
 
 /// What a run would write, in one line.
 fn writes(app: &App) -> String {
     let form = &app.form;
     let mut text = String::new();
-    if form.trial {
-        text += &format!("A trial of {:.0} s · ", form.seconds);
-    } else if !app.more.is_empty() {
-        text += &format!("{} films · ", app.more.len() + 1);
-    }
+    let films = app.more.len() + 1;
+    text += &match (form.trial, films) {
+        (false, 1) => String::new(),
+        (false, _) => format!("{films} films · "),
+        (true, 1) => format!("A trial of {:.0} s · ", form.seconds),
+        (true, _) => format!("{films} films, a trial of {:.0} s of each · ", form.seconds),
+    };
     text += &view_formats::chosen(&app.config).join(", ");
     text += if form.mkv && !form.trial {
         " · .mkv"
@@ -709,6 +721,60 @@ pub(crate) mod tests {
             for what in ["Start", "the setup is not complete", "2 films in order"] {
                 assert!(texts.iter().any(|t| t.contains(what)), "{what} at {width}");
             }
+        }
+    }
+
+    /// An app with a film whose two tracks are chosen, on a machine where
+    /// nothing is missing.
+    pub fn ready(ctx: &egui::Context) -> App {
+        let mut app = App::build(ctx, Ok(Config::default()), None, false);
+        app.checks = Some(Vec::new());
+        app.source = Some("/films/first.mkv".into());
+        app.media = Some(Ok(Media {
+            path: "/films/first.mkv".into(),
+            duration: 60.0,
+            title: None,
+            audio: vec![track(1, Codec::TrueHd, None), track(2, Codec::Ac3, None)],
+            subtitles: 0,
+            video: 1,
+        }));
+        app.original = Some(1);
+        app.dub = Some(2);
+        app
+    }
+
+    /// Beside Start: how many films, and how much of each.
+    #[test]
+    fn start_says_how_many_films_a_trial_takes() {
+        let mut app = ready(&egui::Context::default());
+        app.form.trial = true;
+        app.form.seconds = 60.0;
+        assert!(writes(&app).starts_with("A trial of 60 s · "));
+        app.more = vec!["/films/second.mkv".into(), "/films/third.mkv".into()];
+        assert!(writes(&app).starts_with("3 films, a trial of 60 s of each · "));
+        app.form.trial = false;
+        assert!(writes(&app).starts_with("3 films · "));
+    }
+
+    /// While the window and the file disagree nothing starts, so Start says
+    /// why, with the way out beside it.
+    #[test]
+    fn start_says_to_reload_a_configuration_changed_on_disk() {
+        let mut app = ready(&egui::Context::default());
+        let shown = |app: &mut App| texts(1040.0, |ui| start_bar(app, ui)).join("\n");
+        let bar = shown(&mut app);
+        assert!(
+            bar.contains("beside the film") && !bar.contains("Reload"),
+            "{bar}"
+        );
+        app.config_detached = true;
+        // Even while the checks are not in.
+        for checks in [Some(Vec::new()), None] {
+            app.checks = checks;
+            let bar = shown(&mut app);
+            assert!(bar.contains(crate::app::DETACHED), "{bar}");
+            assert!(bar.contains("Reload"), "{bar}");
+            assert!(!bar.contains("beside the film"), "{bar}");
         }
     }
 
