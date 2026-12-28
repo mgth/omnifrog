@@ -72,8 +72,8 @@ would rather not type it:
 
 - **Setup.** It names the graphics card torch will use and its memory (`nvidia-smi`, the AMD
   driver's sysfs on Linux, the machine's memory on Apple silicon), and the inference settings that
-  suit it: the largest pymss block the memory holds (600 s is about 15 GB), a batch of one below
-  12 GB, MSST below 4 GB. *Set up automatically* writes those settings (unless the configuration
+  suit it: the largest pymss block the memory holds (600 s is about 15 GB), one window per batch,
+  MSST below 4 GB. *Set up automatically* writes those settings (unless the configuration
   already has its own), builds the Python environment for that device (the same as `setup`) and
   downloads the two models. It lists what `doctor` lists, with a *Choose…* for every tool and
   where to get a missing one, the two models, and the work and model folders. A first launch on a
@@ -257,8 +257,9 @@ The track is written beside the film unless `--out DIR` says otherwise, as
 `<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`: one dotted segment after the film's name, so
 everything before the last dot is still the film. It carries, as tags of the track,
 `OMNIFROG_DATE`, `OMNIFROG_MODELS`, `OMNIFROG_MANIFEST` (the job's parameters and measurements,
-without a path from the machine that made it: a path given in an encoder's options is there as its
-file name alone) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
+without a path or a host name from the machines that made it: a path given in an encoder's options
+is there as its file name alone; `made_with` gives the elements each set of model settings, batch
+size included, was used on, by whichever run made them) and `OMNIFROG_TOOL`. `--mkv` writes the whole film instead: the source's picture, subtitles, chapters and
 attachments, the new track (default), the original, and the dub as it was. With several encoders
 there is an `.mka` for each, or all their tracks in the one `.mkv` ([above](#several-formats-from-one-run)). A source whose audio
 starts after its picture — a disc remux can start it two seconds in — has the new track shifted by
@@ -272,7 +273,8 @@ A run is a job: one directory per film under the working directory, `<film>.omni
   depth the original was mastered at: the separation fills all 24 bits, and a lossless coder would
   carry every one),
   `voixvo_<id>.wav` (the dialogue taken out of it, kept to be measured), `voix_<channel>.wav` (the
-  dialogue of one of the dub's channels), and `voices.txt`, the report the placement was decided on;
+  dialogue of one of the dub's channels), `_made_element.json` and `_made_channel.json`, what each
+  was separated with, and `voices.txt`, the report the placement was decided on;
 - `3.master/` — the re-voiced master set `vf.atmos` and its metadata (the original's, with one
   static object per voice), `voice_<id>.wav` (each voice at its level, its duplicates cancelled), the stream `vf.thd`
   (`vf-dee.thd` from Dee, `vf.ec3` for E-AC-3, `vf-dts.mka` for DTS:X, `vf.mka` for IAMF, `vf-bed.mka` with the voices on the bed), and the encoder's log with the exact command at its head;
@@ -340,11 +342,25 @@ During the extraction a run has two workers on a machine, one per model, which s
 never separate at the same time (below). Other machines' GPUs can take passes beside it: see
 [Other machines](#other-machines).
 
+**Early inference and digital silence.** With pymss 2.4.2 (or 2.1.6) on CUDA or ROCm, the default
+Gabox Fullness V3 and Kim FT2 Bleedless checkpoints support a faster path at 25% overlap,
+batch size one, without TTA or normalization. During extraction each machine can start up to
+six original elements at about half a block (at most 300 model seconds each, about 1.2 GiB
+of host memory in total). The worker keeps only the interior samples whose model windows
+are complete. It restarts on the same window grid and discards the reflected edge. The first
+block still has the same length and the fades stay in place. The log shows these requests as
+`primed`. For short blocks the worker waits for the full input as before.
+
+For a single input, long runs of all-zero float bits can share the model's output for
+repeated interior hops. Two guard hops at each end preserve the context of neighboring
+windows. A single nonzero bit excludes its hop. Pairs keep both channels throughout.
+To check the worker in its Python environment, run `python py/test_windows.py`.
+
 **During the extraction.** The extraction reads the whole container and is bound by the disk — a
 quarter of an hour for a film — and the GPUs would wait through it. Under pymss every machine that
 is ready, this one and each of the [other machines](#other-machines), separates the original's
 elements as the decoder writes them, a block (`inference.block_seconds`) at a time. They take the
-elements from one line, in order: one each at first, then another each time a machine made a
+elements from one line, in order, one each at first, then another after each prefix or
 block, during about the first two blocks of film — so each ends up with about as many as it keeps
 up with, a faster one more. Each serves its own, the first with a block ready first. The disk
 reads the container at its own pace, so the film comes faster where the picture is light, and the
@@ -357,20 +373,19 @@ unless it already has more left than a whole element and another machine could t
 extraction, like the elements nobody followed. Every block a machine asks for, what it took (a
 remote's transfers, the worker, folding the stems in), every stretch with nothing to do and what it
 waited for, and every round watched go to the run's log, as `follow, …` lines. A remote is sent
-what each of its elements gained
-before every block, and the block's stems come back after it: about 80 MB out and 400 MB back per
-block of ten minutes. How many each keeps depends on its GPU against the disk; by the times of a
+what each of its elements gained before every block. The preceding return and its local
+write can run while the GPU computes the next block. For a single input the worker folds
+the two sides after the fade. A 600 s model block takes about 80 MB out and 212 MB back for
+an original element, or 106 MB back for a dub channel (voice only). How many each keeps depends on its GPU against the disk; by the times of a
 card that separates an element of a whole film in 107 s, a remote that does it in 128 s and an
 extraction of 15 minutes, this machine keeps about seven of thirteen and the remote about six (an
 estimate), and steps 1 to 3 go from about 35 minutes to about 24. When the decode ends, a followed
 element needs its last block or two: each machine finishes its own first, with the same worker —
 the model is loaded once for both steps — then takes what is left in line. A remote still on a
-block a minute after the decode ended is let go, and what it followed is made whole; what a remote
-takes too long to finish afterwards is made again here, whole, the first to finish keeping it, as
-with any pass. An
-element comes out the same whether it was followed or made whole, and wherever: it is cut into
-blocks by its length alone, so the fades fall in the same places.
-Only one block's stems are on disk at a time; an element without its dialogue waits in float until
+block a minute after the decode ended is let go, and what it followed is made whole; after handoff
+a remote that stops making progress can be backed up locally. An element is cut into blocks by its length alone, so the fades fall in the same places.
+Different batch sizes on the two machines may slightly change sample values.
+A remote alternates two block directories. An element without its dialogue waits in float until
 the depth the original was mastered at is known. A decode that fails or is stopped drops what was
 followed (the extraction starts again anyway). The steps stay six: while the extraction runs, the
 separation says how far it is under its own step's name, as a second bar in the window and at the
@@ -442,7 +457,7 @@ dts_opts: ""                     # `harlettizer dts`'s options; empty = the DTS:
 iamf_opts: ""                    # `harlettizer iamf`'s options, either mode; empty = FLAC, lossless
 pairs: { original: false, dub: false, centre_twice: false }
 cancel_duplicates: true          # the dub's voices on the original's clock, the original's M&E taken out of them
-inference: { engine: pymss, overlap: 25, block_seconds: 300, batch_size: 0 }   # see below
+inference: { engine: pymss, overlap: 25, block_seconds: 300, batch_size: 1 }   # see below
 remotes: [user@gpu-box]          # other machines' GPUs, over SSH: see "Other machines"
 keep_work: false
 ```
@@ -472,11 +487,20 @@ not depend on it, to rounding. An element is cut into blocks of that plus one wi
 each starting where the one before ends but for the fade, and a last one of what is left — no
 longer than the others at the 25 % overlap, at most one window longer above 50 %. The cut depends
 on the element's length alone, which is what lets a block be made while the extraction is still
-writing it; until November 2026 the blocks were equal, which moves only the fades. `inference.batch_size` replaces the model's
-published batch (windows computed at once; 0 = the catalogue's, else the author's: 1 for Fullness
-V3, Kim FT2 and HyperACE v2 Voc — the catalogue's `batch: 1`, its author's is 2 — and 2 for Big
-Beta 7). Each separation prints the most device memory torch reserved; the runtime's context
-(about 0.5 GB) and the desktop come on top.
+writing it; until November 2026 the blocks were equal, which moves only the fades.
+
+**Batch size per GPU.** In Setup, set the number of model windows processed together
+on this machine and on each remote. Each device defaults to 1. In the configuration file,
+`inference.batch_size` applies locally and each `remotes` entry has its own `batch_size`.
+A remote without this field uses 1 even when the local batch is larger. An explicit 0
+keeps the catalogue or model setting, including in an older configuration.
+
+For one run, `omnifrog dub movie.mkv --batch-size 1 --remote-batch-size 4` uses one window
+locally and four on each remote, without changing the saved values. Larger batches can
+change rounding and use substantially more device memory. During extraction both models
+may retain memory on the same GPU. Leave room for both workers and the desktop.
+The early start and exact silence optimizations described above require a batch of 1.
+Each separation reports the peak reserved by PyTorch for each worker.
 
 Measured on a 7900 XTX (ROCm), 25 minutes of an element of a 2 h 43 film, pymss at 25 %, with
 equal blocks (8 October 2026); the difference is the stems' against the first line's, in dB under
@@ -528,6 +552,7 @@ remotes:
   - host: other-box              # a Host of ~/.ssh/config works too
     command: OMNIFROG_DATA=/srv/omnifrog /opt/omnifrog/omnifrog
     idle_below_gib: 1.0          # the default
+    batch_size: 4                # this GPU only, defaults to 1
 ```
 
 `omnifrog remotes` says, for each one, whether it answers, its version, its GPU and how much of
@@ -543,15 +568,21 @@ left out for the rest of the step, and what it did not make is made here. A mach
 sees no GPU, whose omnifrog is another version, or whose card is under a ROCm override it cannot
 run (see [Linux](#linux)), is left out from the start, and the progress says why.
 
-**A remote never holds the step up.** Once nothing is left in line, this machine makes again,
-itself, the pass a remote is still on; whichever finishes first keeps it, and the other is
-stopped. A remote that does not answer what it is within two minutes is left out, a transfer that
-moves no byte for a minute fails, and when the step ends or fails everything still running over
-SSH is stopped. Over there, a worker whose connection went is stopped within ten seconds, so the
-card and the lock are free again.
+**While the last remote passes finish.** Once this machine runs out of original elements,
+it uses the local dub worker loaded during extraction to separate a channel one block at a time.
+The dub step continues with that worker, including its partial channel and the fade between
+blocks. The original takes priority again at the next block if a remote returns a pass.
+This overlap requires pymss and a dub processed one channel at a time.
+
+**Recovery.** This machine starts a second copy of a remote pass after a minute in which nothing
+moved there, neither the worker nor a transfer (two minutes for a pass begun during extraction). The
+first copy to finish keeps its outputs. A remote that does not answer what it is within two minutes
+is left out, a transfer that moves no byte for a minute fails, and when the step ends or fails
+everything still running over SSH is stopped. Over there, a worker whose connection went is stopped
+within ten seconds, so the card and the lock are free again.
 
 The inputs go there and the stems come back over SSH, through the connection the first command
-opens and keeps (on Unix): a pass of a two-hour film is about 1.5 GB out and 5 GB back. Under
+opens and keeps (on Unix). Use the same build on all machines, as the worker protocol changed. Under
 pymss a remote is fed each element a block at a time: while it makes one block, the stems of the
 block before come back — straight into the element's stems here, so that this machine's disk
 writes each block once — and the input of the next one goes, and once all of an element's input is
@@ -562,9 +593,9 @@ when its GPU is free for it (what it was sent ahead is a guess, dropped there if
 takes that pass first), so the line stays here, and any pass not begun is anyone's. The
 stems are the same as from the element whole (the same blocks, the
 same fades); a block the worker refuses — out of device memory, say — has it make the element
-whole instead, as before, which is where pymss falls back to MSST. Every
-setting of `inference` is this machine's, so a stem is the same wherever it was made; a remote's
-own configuration only says where its Python, MSST, models and work directory are. A remote also
+whole instead, as before, which is where pymss falls back to MSST. This machine sends the
+engine, overlap, block length and the batch size chosen here for that remote. The remote's
+own configuration says where its Python, MSST, models and work directory are. A remote also
 takes the lock of its own working directory, so its passes and a run on that machine never share
 its GPU. During the extraction, a remote follows elements of the original too, as this machine does
 (see *During the extraction* above), and its worker, loaded then, serves the separation after it.

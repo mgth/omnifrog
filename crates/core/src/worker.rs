@@ -20,6 +20,8 @@
 //! ```text
 //! GRID\t<rate>                          ← how an input labelled <rate> is cut
 //! GRID <step> <ahead>                   block k can be made at (k+1)·step + ahead frames
+//! PRIME <frames>                        optional early start advertised by GRID
+//! PRIME\t<base>\t<rate>\t<frames>\t<wav>  ← cache a prefix of block zero
 //! BLK\t<out>\t<base>\t<rate>\t<frames>\t<whole>\t<wav>[\t<wav>]
 //!                                       ← the next block of <base>, its inputs
 //!                                         holding <frames> (whole: and no more)
@@ -57,15 +59,15 @@
 //! A worker can also run on another machine, through `ssh` and that
 //! machine's omnifrog ([`Worker::start_remote`], [`crate::remote`]): the
 //! same words, two more before `PRET` (`BUSY`, `DIR`), and the files carried
-//! there and back around each request — or, for a whole element under
-//! pymss, while the worker makes the block after theirs
+//! there and back around each request. Under pymss a return can overlap
+//! the next request, during extraction and for a whole element
 //! ([`Worker::begin_in_blocks`]).
 
 use crate::config::{Config, Engine, Inference, Remote};
 use crate::models::{Local, Model};
 use crate::progress::{Event, Progress};
 use crate::remote::{self, Seat, Ssh};
-use crate::run::Stop;
+use crate::run::{Pulse, Stop};
 use crate::{Error, Result, wav};
 use std::collections::VecDeque;
 use std::fs;
@@ -210,6 +212,36 @@ pub struct Took {
     pub back: Duration,
 }
 
+/// A completed block, owned by the receiver until its stems are fetched.
+/// Consecutive requests use different directories on the remote.
+pub(crate) struct ReturnBlock {
+    ssh: Ssh,
+    there: String,
+    inputs: Option<String>,
+}
+
+impl ReturnBlock {
+    pub(crate) fn fetch(self, base: &str, here: &Path, need_rest: bool) -> Result<Duration> {
+        let start = Instant::now();
+        for suffix in [VOICE_SUFFIX, REST_SUFFIX] {
+            if need_rest || suffix == VOICE_SUFFIX {
+                let name = format!("{base}{suffix}");
+                self.ssh
+                    .download(&format!("{}/{name}", self.there), &here.join(name))?;
+            }
+        }
+        let gone = std::iter::once(self.there)
+            .chain(self.inputs)
+            .map(|path| remote::quote(&path))
+            .collect::<Vec<_>>();
+        self.ssh.run(
+            &format!("rm -rf -- {}", gone.join(" ")),
+            remote::QUICK_TIMEOUT,
+        )?;
+        Ok(start.elapsed())
+    }
+}
+
 /// What a block is asked of.
 #[derive(Debug, Clone, Copy)]
 pub struct Ask<'a> {
@@ -234,6 +266,8 @@ pub struct Worker {
     words: Receiver<Word>,
     errors: Arc<Mutex<VecDeque<String>>>,
     pumps: Vec<JoinHandle<()>>,
+    /// Optional amount of a growing input the worker can use early.
+    prime_at: Option<u64>,
     /// The most device memory torch reserved during a request, in GiB.
     peak: Option<f64>,
     /// What standard error said during the requests that is worth the log,
@@ -253,6 +287,8 @@ pub struct Worker {
     /// Raised, the worker is killed wherever it is: another device made its
     /// pass first, or the step is over.
     stop: Option<Stop>,
+    /// Beats as it advances: its connection's, for one on another machine.
+    pulse: Pulse,
     /// The process was killed rather than left to end. Its streams may then
     /// stay open for a while — held by what it started, or by ssh's master
     /// connection — so the threads reading them are not waited for.
@@ -474,7 +510,11 @@ impl Last {
 
 /// An element's stems, joined here as its blocks come back from another
 /// machine: its voice, then the rest.
-pub type Joined = [wav::Joiner; 2];
+pub struct Joined {
+    pub voice: wav::Joiner,
+    /// Only the original needs the music and effects.
+    pub rest: Option<wav::Joiner>,
+}
 
 /// The stems of `base` in `there`, on the machine `ssh` reaches, after
 /// what `joined` holds, `frames` frames each: streamed straight in, so that
@@ -489,9 +529,11 @@ fn fetch(
     frames: u64,
     also: &[String],
 ) -> Result<Joined> {
-    let [voice, rest] = joined;
+    let Joined { voice, rest } = joined;
     let voice = fetch_into(ssh, &format!("{there}/{base}{VOICE_SUFFIX}"), voice, frames)?;
-    let rest = fetch_into(ssh, &format!("{there}/{base}{REST_SUFFIX}"), rest, frames)?;
+    let rest = rest
+        .map(|rest| fetch_into(ssh, &format!("{there}/{base}{REST_SUFFIX}"), rest, frames))
+        .transpose()?;
     let gone: Vec<String> = std::iter::once(there)
         .chain(also.iter().map(String::as_str))
         .map(remote::quote)
@@ -500,7 +542,7 @@ fn fetch(
         &format!("rm -rf -- {}", gone.join(" ")),
         remote::QUICK_TIMEOUT,
     )?;
-    Ok([voice, rest])
+    Ok(Joined { voice, rest })
 }
 
 /// The stem at `path` there, after what `joiner` holds, which it hands back:
@@ -644,8 +686,9 @@ impl Worker {
         };
         let command = command(config, model, local, config.inference, None)?;
         progress(Event::message(format!(
-            "loading {} on the inference device",
-            model.name
+            "loading {} on the inference device ({})",
+            model.name,
+            config.inference.describe()
         )));
         let program = config.python().display().to_string();
         Self::start_here(command, program, lock, stop, progress)
@@ -687,6 +730,8 @@ impl Worker {
         let json = |value: std::result::Result<String, serde_json::Error>| {
             value.map_err(|e| Error::msg(format!("the request for {}: {e}", remote.host)))
         };
+        // Both extraction followers and whole passes come through here.
+        let inference = remote.inference(inference);
         // The remote gives this run's worker whichever seat is free there,
         // and none while another run has either.
         let line = format!(
@@ -702,8 +747,10 @@ impl Worker {
             remote::quote(remote::run_id())
         );
         progress(Event::message(format!(
-            "loading {} on {}",
-            model.name, remote.host
+            "loading {} on {} ({})",
+            model.name,
+            remote.host,
+            inference.describe()
         )));
         let far = Far {
             ssh: ssh.clone(),
@@ -783,6 +830,10 @@ impl Worker {
             }
         }));
         let stdin = child.stdin.take();
+        let pulse = remote
+            .as_ref()
+            .map(|far| far.ssh.pulse().clone())
+            .unwrap_or_default();
         Ok(Self {
             child,
             stdin,
@@ -790,11 +841,13 @@ impl Worker {
             errors,
             pumps,
             peak: None,
+            prime_at: None,
             notes: Vec::new(),
             _lock: lock,
             program,
             remote,
             stop,
+            pulse,
             killed: false,
             engine: None,
         })
@@ -803,6 +856,11 @@ impl Worker {
     /// Whether this worker was told to stop.
     pub fn stopped(&self) -> bool {
         self.stop.as_ref().is_some_and(Stop::raised)
+    }
+
+    /// When it last advanced or, on another machine, a transfer moved.
+    pub(crate) fn pulse(&self) -> &Pulse {
+        &self.pulse
     }
 
     /// The next word, waiting up to `limit` for it, and no longer than the
@@ -881,6 +939,18 @@ impl Worker {
         &mut self,
         inputs: &[PathBuf],
         out_dir: &Path,
+        fraction: impl FnMut(f64),
+    ) -> Result<Vec<Stems>> {
+        self.separate_for(inputs, out_dir, true, fraction)
+    }
+
+    /// The dub consumes only the voice. Leave its other stem on the
+    /// remote for cleanup without ever bringing it across the network.
+    pub(crate) fn separate_for(
+        &mut self,
+        inputs: &[PathBuf],
+        out_dir: &Path,
+        need_rest: bool,
         mut fraction: impl FnMut(f64),
     ) -> Result<Vec<Stems>> {
         // Told to stop before it began: nothing to kill, the worker can
@@ -942,8 +1012,10 @@ impl Worker {
             for base in &bases {
                 for suffix in [VOICE_SUFFIX, REST_SUFFIX] {
                     let there = format!("{dir}/out/{base}{suffix}");
-                    far.ssh
-                        .download(&there, &out_dir.join(format!("{base}{suffix}")))?;
+                    if need_rest || suffix == VOICE_SUFFIX {
+                        far.ssh
+                            .download(&there, &out_dir.join(format!("{base}{suffix}")))?;
+                    }
                     gone.push(there);
                 }
             }
@@ -960,7 +1032,7 @@ impl Worker {
                     voice: out_dir.join(format!("{base}{VOICE_SUFFIX}")),
                     rest: out_dir.join(format!("{base}{REST_SUFFIX}")),
                 };
-                if !stems.voice.is_file() || !stems.rest.is_file() {
+                if !stems.voice.is_file() || (need_rest && !stems.rest.is_file()) {
                     return Err(Error::msg(format!(
                         "the separation of `{base}` left no stems in {}",
                         out_dir.display()
@@ -1005,10 +1077,25 @@ impl Worker {
     /// The worker's words about the request it was sent, until its `FIN`
     /// (see [`Worker::request`]).
     fn answer(&mut self, mut on: impl FnMut(Word)) -> Result<()> {
+        // How far into this request it said it was: saying the same again
+        // is no advance, and less than before is a separation begun again.
+        let mut said = None;
         loop {
-            match self.next(QUIET_TIMEOUT) {
+            let word = self.next(QUIET_TIMEOUT);
+            match &word {
+                Ok(Word::Fraction(f)) if said != Some(*f) => {
+                    said = Some(*f);
+                    self.pulse.beat();
+                }
+                Ok(Word::Finished) => self.pulse.beat(),
+                _ => {}
+            }
+            match word {
                 Ok(Word::Finished) => return Ok(()),
                 Ok(Word::Other(line)) => {
+                    if let Some(frames) = line.strip_prefix("PRIME ") {
+                        self.prime_at = frames.trim().parse().ok();
+                    }
                     if let Some(peak) = line
                         .strip_prefix("VRAM ")
                         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -1037,6 +1124,7 @@ impl Worker {
     /// elements only, or a worker on a CPU, where following would take the
     /// cores the extraction decodes on.
     pub fn grid(&mut self, rate: u32) -> Result<Grid> {
+        self.prime_at = None;
         let mut grid = None;
         self.request(&format!("GRID\t{rate}"), |word| {
             if let Word::Grid(said) = word {
@@ -1047,11 +1135,47 @@ impl Worker {
             .ok_or_else(|| Error::msg("the worker did not say how it cuts an element"))
     }
 
+    pub(crate) fn prime_at(&self) -> Option<u64> {
+        self.prime_at.filter(|&frames| frames > 0)
+    }
+
+    /// Cache an interior prefix only. The first regular BLK still starts
+    /// at zero. A failure disables this optional path on this worker.
+    pub(crate) fn prime(&mut self, ask: &Ask) -> Result<()> {
+        self.prime_at = None;
+        let [input] = ask.inputs else {
+            return Err(Error::msg("a first block prefix needs one input"));
+        };
+        let path = match &mut self.remote {
+            Some(far) => far.carry(ask)?.remove(0),
+            None => input.to_string_lossy().into_owned(),
+        };
+        let request = format!("PRIME\t{}\t{}\t{}\t{path}", ask.base, ask.rate, ask.held);
+        self.request(&request, |_| {})?;
+        self.prime_at = Some(ask.held);
+        Ok(())
+    }
+
     /// The next block of a followed element, if its inputs hold enough for
     /// one; `fraction` is how far into the block the worker is. A remote is
     /// sent first what its inputs gained since the last block, and its
     /// stems come back into `out_dir`.
-    pub fn block(&mut self, ask: &Ask, mut fraction: impl FnMut(f64)) -> Result<Block> {
+    pub fn block(&mut self, ask: &Ask, fraction: impl FnMut(f64)) -> Result<Block> {
+        let (mut block, transfer) = self.produce(ask, 0, fraction)?;
+        if let Some(transfer) = transfer {
+            block.took.back = transfer.fetch(ask.base, ask.out_dir, true)?;
+        }
+        Ok(block)
+    }
+
+    /// The caller can start block k+1 while fetching k, but must have
+    /// fetched k before starting k+2.
+    pub(crate) fn produce(
+        &mut self,
+        ask: &Ask,
+        k: u64,
+        mut fraction: impl FnMut(f64),
+    ) -> Result<(Block, Option<ReturnBlock>)> {
         fs::create_dir_all(ask.out_dir).map_err(|e| Error::io(ask.out_dir, e))?;
         let mut took = Took::default();
         let at = Instant::now();
@@ -1063,7 +1187,7 @@ impl Worker {
                     .map(|input| input.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
             ),
-            Some(far) => (format!("{}/out", far.dir()), far.carry(ask)?),
+            Some(far) => (far.out_of(ask.base, k), far.carry(ask)?),
         };
         let request = blk(&out_dir, ask, &inputs);
         if self.remote.is_some() {
@@ -1078,7 +1202,6 @@ impl Worker {
             _ => {}
         })?;
         took.run = at.elapsed();
-        let at = Instant::now();
         let (from, to) = span.ok_or_else(|| {
             Error::msg(format!("the worker said nothing of {}'s block", ask.base))
         })?;
@@ -1088,33 +1211,26 @@ impl Worker {
                 ask.base, ask.held
             )));
         }
-        if let Some(far) = &mut self.remote {
-            // The block's stems come back, and go from there; with the last
-            // one, the inputs too.
-            if to > from {
-                let mut gone = Vec::with_capacity(2);
-                for suffix in [VOICE_SUFFIX, REST_SUFFIX] {
-                    let there = format!("{out_dir}/{}{suffix}", ask.base);
-                    far.ssh
-                        .download(&there, &ask.out_dir.join(format!("{}{suffix}", ask.base)))?;
-                    gone.push(remote::quote(&there));
-                }
-                far.ssh.run(
-                    &format!("rm -f -- {}", gone.join(" ")),
-                    remote::QUICK_TIMEOUT,
-                )?;
+        let transfer = self.remote.as_mut().filter(|_| to > from).map(|far| {
+            let inputs = last.then(|| {
+                far.unsend(ask.base);
+                far.inputs_of(ask.base)
+            });
+            ReturnBlock {
+                ssh: far.ssh.clone(),
+                there: out_dir,
+                inputs,
             }
-            if last {
-                far.forget(ask.base)?;
-            }
-            took.back = at.elapsed();
-        }
-        Ok(Block {
-            from,
-            to,
-            last,
-            took,
-        })
+        });
+        Ok((
+            Block {
+                from,
+                to,
+                last,
+                took,
+            },
+            transfer,
+        ))
     }
 
     /// Forget a followed element: what the worker kept of it goes, and on a
@@ -1232,6 +1348,9 @@ impl Worker {
                 )));
             }
             (written, made) = (to, to - from);
+            // A completed block counts as progress even on workers which
+            // do not report inference fractions within each block.
+            fraction((k + 1) as f64 / count as f64);
             if k + 1 < count {
                 let far = self.far()?;
                 let line = blk(
@@ -1982,14 +2101,18 @@ mod tests {
         };
         let ssh = Ssh::new(remote::SHELL);
         let joined = |name: &str| -> Joined {
-            [VOICE_SUFFIX, REST_SUFFIX].map(|suffix| {
+            let [voice, rest] = [VOICE_SUFFIX, REST_SUFFIX].map(|suffix| {
                 let mut joiner =
                     wav::Joiner::create(&here.join(format!("{name}{suffix}"))).unwrap();
                 let first = dir.join(format!("first{suffix}"));
                 stem(&first, &[0.5, -0.5]);
                 joiner.append(&first).unwrap();
                 joiner
-            })
+            });
+            Joined {
+                voice,
+                rest: Some(rest),
+            }
         };
         let block = |base: &str, samples: &[f32]| -> String {
             let out = there.join(format!("{base}.0"));
@@ -2000,9 +2123,9 @@ mod tests {
             out.to_string_lossy().into_owned()
         };
         let out = block("a", &[0.25, 1e-40, -0.0]);
-        let [voice, rest] = fetch(&ssh, "a", &out, joined("a"), 3, &[]).unwrap();
+        let Joined { voice, rest } = fetch(&ssh, "a", &out, joined("a"), 3, &[]).unwrap();
         voice.finish().unwrap();
-        rest.finish().unwrap();
+        rest.unwrap().finish().unwrap();
         let whole = dir.join("whole.wav");
         stem(&whole, &[0.5, -0.5, 0.25, 1e-40, -0.0]);
         for suffix in [VOICE_SUFFIX, REST_SUFFIX] {
@@ -2019,6 +2142,19 @@ mod tests {
         assert_eq!(
             written,
             [format!("a{REST_SUFFIX}"), format!("a{VOICE_SUFFIX}")]
+        );
+        assert!(!Path::new(&out).exists());
+        // A dub fetch succeeds without a music stem and still removes the
+        // directory. Its voice has the same bits as either full fetch.
+        let out = block("dub", &[0.25, 1e-40, -0.0]);
+        fs::remove_file(Path::new(&out).join(format!("dub{REST_SUFFIX}"))).unwrap();
+        let voice = joined("dub").voice;
+        let got = fetch(&ssh, "dub", &out, Joined { voice, rest: None }, 3, &[]).unwrap();
+        assert!(got.rest.is_none());
+        got.voice.finish().unwrap();
+        assert_eq!(
+            fs::read(here.join(format!("dub{VOICE_SUFFIX}"))).unwrap(),
+            fs::read(&whole).unwrap()
         );
         assert!(!Path::new(&out).exists());
         // One frame short of its block.

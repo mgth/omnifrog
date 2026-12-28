@@ -57,7 +57,11 @@ pub fn settings(config: &Config, blocks: &[u32], batches: &[u32]) -> Vec<Setting
         push(Inference { batch_size, ..base });
     }
     push(Inference { overlap: 5, ..base });
-    push(Inference::msst());
+    // Keep the published batch as the benchmark reference for both engines.
+    push(Inference {
+        batch_size: 0,
+        ..Inference::msst()
+    });
     list
 }
 

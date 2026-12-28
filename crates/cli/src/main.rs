@@ -108,6 +108,12 @@ enum Command {
         /// Hand the models two elements at once, replacing the configuration's: a list of original (the original's elements, neighbours from the centre), dub (the dub's channels, left with right), centre (and the dub's centre twice, beside L and R), all, none
         #[arg(long, value_parser = parse_pairs)]
         pairs: Option<Pairs>,
+        /// Windows per batch on this machine for this run only (0 uses the model's setting)
+        #[arg(long)]
+        batch_size: Option<u32>,
+        /// Windows per batch on all remote GPUs for this run only (otherwise each host keeps its configured size)
+        #[arg(long)]
+        remote_batch_size: Option<u32>,
         /// Leave the duplicates alone: the dub's voices as separated, on the dub's clock (default: the configuration's cancel_duplicates, on unless set to false)
         #[arg(long, conflicts_with = "cancel_duplicates")]
         no_cancel_duplicates: bool,
@@ -518,6 +524,8 @@ fn main() -> Result<()> {
             iamf_bitrate,
             iamf_bits,
             pairs,
+            batch_size,
+            remote_batch_size,
             no_cancel_duplicates,
             cancel_duplicates,
             work,
@@ -552,6 +560,8 @@ fn main() -> Result<()> {
                 restart,
             },
             work,
+            batch_size,
+            remote_batch_size,
             &progress,
         ),
     }
@@ -621,11 +631,21 @@ fn cmd_dub(
     files: Vec<PathBuf>,
     options: pipeline::Options,
     work: Option<PathBuf>,
+    batch_size: Option<u32>,
+    remote_batch_size: Option<u32>,
     progress: &(dyn Fn(Event) + Sync),
 ) -> Result<()> {
     let mut config = Config::load()?;
     if let Some(work) = work {
         config.work_dir = Some(work);
+    }
+    if let Some(size) = batch_size {
+        config.inference.batch_size = size;
+    }
+    if let Some(size) = remote_batch_size {
+        for remote in &mut config.remotes {
+            remote.batch_size = size;
+        }
     }
     let jobs: Vec<_> = files
         .into_iter()
@@ -889,6 +909,13 @@ fn cmd_config() -> Result<()> {
         }
     );
     println!("inference:   {}", config.inference.describe());
+    for remote in &config.remotes {
+        println!(
+            "remote:      {} ({})",
+            remote.host,
+            remote.inference(config.inference).describe()
+        );
+    }
     println!("keep_work:   {}", config.keep_work);
     Ok(())
 }
@@ -938,6 +965,37 @@ mod tests {
         };
         assert_eq!(files, vec![PathBuf::from("a.mkv"), PathBuf::from("b.mkv")]);
         assert!(Cli::try_parse_from(["omnifrog", "dub"]).is_err());
+    }
+
+    #[test]
+    fn local_and_remote_batches_can_be_overridden_independently() {
+        let read = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["omnifrog", "dub", "movie.mkv"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Command::Dub {
+                batch_size,
+                remote_batch_size,
+                ..
+            } = cli.command
+            else {
+                panic!()
+            };
+            (batch_size, remote_batch_size)
+        };
+        assert_eq!(read(&[]), (None, None));
+        assert_eq!(read(&["--remote-batch-size", "8"]), (None, Some(8)));
+        assert_eq!(read(&["--batch-size", "0"]), (Some(0), None));
+        assert_eq!(
+            read(&["--batch-size", "1", "--remote-batch-size", "4"]),
+            (Some(1), Some(4))
+        );
+        assert!(
+            Cli::try_parse_from(["omnifrog", "dub", "movie.mkv", "--batch-size", "-1"]).is_err()
+        );
     }
 
     #[test]

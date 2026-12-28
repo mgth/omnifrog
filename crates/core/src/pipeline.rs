@@ -383,25 +383,13 @@ fn run_logged(
                 let master = MasterSet::find(&job.extract_dir())?;
                 let signature = signature_original(&job.manifest);
                 claim(&mut job, separate::Stage::Original, &signature)?;
-                // The dub's followers wait for their step beside this one.
-                let beside = followed
-                    .dub
-                    .as_mut()
-                    .map(separate::Followed::beside)
-                    .unwrap_or_default();
-                let done = separate::original(
-                    config,
-                    &job,
-                    model_original,
-                    &master,
-                    job.manifest.pairs,
-                    followed.original.take(),
-                    &beside,
-                    progress,
-                )?;
+                let done =
+                    followed.separate_original(config, &job, model_original, &master, progress)?;
                 job.manifest.separate_original = Some(SeparateState {
                     signature,
                     elements: done.elements,
+                    made_with: done.made_with,
+                    unrecorded: None,
                     lkfs: done.lkfs,
                     identical: None,
                 });
@@ -430,6 +418,8 @@ fn run_logged(
                 job.manifest.separate_dub = Some(SeparateState {
                     signature,
                     elements: done.elements,
+                    made_with: done.made_with,
+                    unrecorded: None,
                     lkfs: done.lkfs,
                     identical: Some(analysis.identical),
                 });
@@ -898,6 +888,8 @@ fn claim(job: &mut Job, stage: separate::Stage, signature: &str) -> Result<()> {
     *state = Some(SeparateState {
         signature: signature.to_string(),
         elements: Vec::new(),
+        made_with: Vec::new(),
+        unrecorded: None,
         lkfs: 0.0,
         identical: None,
     });
@@ -1732,6 +1724,8 @@ mod tests {
         m.separate_dub = Some(SeparateState {
             signature: String::new(),
             elements: ["L", "C", "R", "Rss", "Lss"].map(String::from).to_vec(),
+            made_with: Vec::new(),
+            unrecorded: None,
             lkfs: 0.0,
             identical: Some(false),
         });

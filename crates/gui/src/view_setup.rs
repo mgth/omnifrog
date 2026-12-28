@@ -1,14 +1,15 @@
 //! The setup tab: the device and what suits it, what is installed, the
 //! two models, the folders — and one button that does all of it.
 
-use crate::app::App;
+use crate::app::{App, batch_size};
 use egui::{Color32, RichText, Ui};
-use omnifrog_core::config::{Config, Engine};
+use omnifrog_core::config::{Config, DEFAULT_BATCH_SIZE, Engine};
 use omnifrog_core::doctor::Status;
 use omnifrog_core::models::Role;
 use omnifrog_core::remote::{Agent, Verdict};
 use omnifrog_core::setup::Gpu;
 use omnifrog_core::tools::{self, Tool};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
@@ -19,6 +20,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
     app.config_banner(ui);
     device(app, ui);
+    batches(app, ui);
     other_machines(app, ui);
     ui.add_space(10.0);
     automatic(app, ui);
@@ -92,6 +94,73 @@ fn device(app: &mut App, ui: &mut Ui) {
             RichText::new("MSST: the least memory, about three times slower than pymss.").weak(),
         );
     }
+}
+
+/// Independent values even when a remote cannot be reached at setup time.
+fn batches(app: &mut App, ui: &mut Ui) {
+    ui.add_space(10.0);
+    ui.heading("Batch size");
+    ui.weak("Model windows processed together. Use 1 to limit GPU memory, or 0 for the model’s own setting.");
+    let save = batch_fields(app, ui);
+    if app.config.inference.batch_size > 1 || app.config.remotes.iter().any(|r| r.batch_size > 1) {
+        ui.colored_label(AMBER, "Larger batches use more VRAM and can change sample values slightly. Both models can occupy the same card.");
+    }
+    if save {
+        app.save_config();
+    }
+}
+
+/// The fields of [`batches`]; whether one was changed for good.
+fn batch_fields(app: &mut App, ui: &mut Ui) -> bool {
+    let mut save = false;
+    ui.add_enabled_ui(!app.busy() && !app.config_detached, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for device in 0..=app.config.remotes.len() {
+                if device > 0 {
+                    ui.separator();
+                }
+                let label = match device {
+                    0 => "This machine",
+                    n => &app.config.remotes[n - 1].host,
+                };
+                ui.label(label);
+                let Some(value) = batch_size(&mut app.config, device) else {
+                    continue;
+                };
+                save |= batch_field(ui, &mut app.batch_edits, device, value);
+                if *value != DEFAULT_BATCH_SIZE && ui.small_button("Reset to 1").clicked() {
+                    *value = DEFAULT_BATCH_SIZE;
+                    save = true;
+                }
+            }
+        });
+    });
+    save
+}
+
+/// One batch size, dragged, typed or set by an accessibility tool. `true`
+/// once it is changed for good: not at each digit or step, nor for one
+/// Escape took back.
+fn batch_field(
+    ui: &mut Ui,
+    edits: &mut BTreeMap<usize, u32>,
+    device: usize,
+    value: &mut u32,
+) -> bool {
+    let drawn = *value;
+    let edit = ui
+        .add(egui::DragValue::new(value).range(0..=u32::MAX).speed(0.1))
+        .on_hover_text("Drag or click to enter a value for this GPU.");
+    if edit.has_focus() || edit.dragged() {
+        edits.entry(device).or_insert(drawn);
+        return false;
+    }
+    let edited = edits.remove(&device);
+    let before = edited.unwrap_or(drawn);
+    if edited.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *value = before;
+    }
+    *value != before
 }
 
 /// The configuration's `remotes`: each one's GPU, or why it cannot take
@@ -518,5 +587,212 @@ fn where_to_get(tool: Tool) -> &'static str {
         }
         Tool::Dee => "only for the Dee encoder: your own copy of it",
         Tool::Wine => "only for the Dee encoder on Linux: your distribution's wine package",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Tab;
+    use egui::{Event, Key, Modifiers, RawInput};
+    use omnifrog_core::config::Remote;
+
+    /// The window as far as the batch sizes go, a frame at a time.
+    struct Window {
+        ctx: egui::Context,
+        app: App,
+        /// How many times the configuration was to be written.
+        saves: u32,
+    }
+
+    impl Window {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let config = Config {
+                remotes: vec![Remote::new("user@gpu-box")],
+                ..Config::default()
+            };
+            let mut app = App::build(&ctx, Ok(config), None, false);
+            app.tab = Tab::Setup;
+            let saves = 0;
+            let mut window = Self { ctx, app, saves };
+            window.frame(Vec::new());
+            window
+        }
+
+        /// What [`App`] draws and does with what is typed, but for writing
+        /// the file.
+        fn frame(&mut self, events: Vec<Event>) {
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let (app, saves) = (&mut self.app, &mut self.saves);
+            let mut output = self.ctx.run_ui(input, |ui| {
+                if app.tab == Tab::Setup {
+                    *saves += u32::from(batch_fields(app, ui));
+                }
+                *saves += u32::from(app.batch_edits_left());
+            });
+            // No renderer takes the font atlas here.
+            output.textures_delta.clear();
+        }
+
+        fn press(&mut self, key: Key) {
+            self.press_with(Modifiers::NONE, key);
+        }
+
+        fn press_with(&mut self, modifiers: Modifiers, key: Key) {
+            for pressed in [true, false] {
+                self.frame(vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }]);
+            }
+        }
+
+        /// Go to the field of `device` from the first one's left, and type
+        /// `text` over what it holds.
+        fn type_in(&mut self, device: usize, text: &str) {
+            for _ in 0..=device {
+                self.press(Key::Tab);
+            }
+            for digit in text.chars() {
+                self.frame(vec![Event::Text(digit.to_string())]);
+            }
+        }
+
+        fn sizes(&self) -> [u32; 2] {
+            let config = &self.app.config;
+            [config.inference.batch_size, config.remotes[0].batch_size]
+        }
+    }
+
+    fn with(device: usize, value: u32) -> [u32; 2] {
+        let mut sizes = [DEFAULT_BATCH_SIZE; 2];
+        sizes[device] = value;
+        sizes
+    }
+
+    /// The id of a device's field, from a window where it has the focus.
+    fn field(device: usize) -> egui::Id {
+        let mut window = Window::new();
+        window.type_in(device, "");
+        window.ctx.memory(|m| m.focused()).unwrap()
+    }
+
+    #[test]
+    fn a_batch_size_typed_is_kept_when_the_tab_is_left() {
+        for device in 0..2 {
+            let mut window = Window::new();
+            window.type_in(device, "12");
+            // Nothing is written at each digit.
+            assert_eq!((window.sizes(), window.saves), (with(device, 12), 0));
+            // The tab changes before the fields are drawn again.
+            window.app.tab = Tab::Film;
+            window.frame(Vec::new());
+            assert_eq!((window.sizes(), window.saves), (with(device, 12), 1));
+            window.app.tab = Tab::Setup;
+            window.frame(Vec::new());
+            window.frame(Vec::new());
+            assert_eq!((window.sizes(), window.saves), (with(device, 12), 1));
+        }
+    }
+
+    #[test]
+    fn escape_puts_a_batch_size_back() {
+        for device in 0..2 {
+            let mut window = Window::new();
+            window.type_in(device, "4");
+            window.press(Key::Escape);
+            window.frame(Vec::new());
+            assert_eq!(window.sizes(), with(device, 1));
+            window.app.tab = Tab::Film;
+            window.frame(Vec::new());
+            assert_eq!((window.sizes(), window.saves), (with(device, 1), 0));
+        }
+    }
+
+    #[test]
+    fn a_batch_size_entered_or_left_for_another_is_written_once() {
+        for key in [Key::Enter, Key::Tab] {
+            let mut window = Window::new();
+            window.type_in(0, "4");
+            window.press(key);
+            window.frame(Vec::new());
+            assert_eq!((window.sizes(), window.saves), (with(0, 4), 1), "{key:?}");
+        }
+        // One looked at and left as it was is not.
+        let mut window = Window::new();
+        window.type_in(0, "");
+        window.press(Key::Enter);
+        window.app.tab = Tab::Film;
+        window.frame(Vec::new());
+        assert_eq!((window.sizes(), window.saves), (with(0, 1), 0));
+    }
+
+    #[test]
+    fn a_field_only_gone_through_is_not_written() {
+        // From the remote's back to this machine's, and out.
+        let mut window = Window::new();
+        window.type_in(1, "");
+        window.press_with(Modifiers::SHIFT, Key::Tab);
+        window.press(Key::Enter);
+        window.frame(Vec::new());
+        assert_eq!((window.sizes(), window.saves), ([1, 1], 0));
+        // Changed on the way, the remote's is, once.
+        let mut window = Window::new();
+        window.type_in(1, "4");
+        window.press_with(Modifiers::SHIFT, Key::Tab);
+        window.frame(Vec::new());
+        assert_eq!((window.sizes(), window.saves), ([1, 4], 1));
+    }
+
+    #[test]
+    fn a_batch_size_set_by_an_accessibility_tool_is_written() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        for device in 0..2 {
+            let field = field(device);
+            let mut window = Window::new();
+            window.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: field.accesskit_id(),
+                data: Some(ActionData::NumericValue(8.0)),
+            })]);
+            window.frame(Vec::new());
+            assert_eq!((window.sizes(), window.saves), (with(device, 8), 1));
+        }
+    }
+
+    #[test]
+    fn a_batch_size_dragged_is_written_once_let_go() {
+        for device in 0..2 {
+            let field = field(device);
+            let mut window = Window::new();
+            let from = window.ctx.read_response(field).unwrap().rect.center();
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            window.frame(vec![Event::PointerMoved(from)]);
+            window.frame(vec![button(from, true)]);
+            let mut to = from;
+            for _ in 0..10 {
+                to.x += 10.0;
+                window.frame(vec![Event::PointerMoved(to)]);
+            }
+            let dragged = window.sizes()[device];
+            assert!(dragged > 1, "{dragged}");
+            assert_eq!(window.saves, 0);
+            window.frame(vec![button(to, false)]);
+            window.frame(Vec::new());
+            assert_eq!((window.sizes(), window.saves), (with(device, dragged), 1));
+        }
     }
 }

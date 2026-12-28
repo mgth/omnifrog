@@ -19,7 +19,8 @@ use crate::models::Model;
 use crate::probe::{AudioTrack, Media};
 use crate::text;
 use crate::{Error, NAME, Result, VERSION};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -137,6 +138,14 @@ impl ModelRef {
     }
 }
 
+/// Elements separated with the same settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MadeWith {
+    #[serde(flatten)]
+    pub inference: Inference,
+    pub elements: Vec<String>,
+}
+
 /// What one of the two separations left behind, and what it measured.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SeparateState {
@@ -144,6 +153,17 @@ pub struct SeparateState {
     pub signature: String,
     /// The elements separated, by identifier or by channel name.
     pub elements: Vec<String>,
+    /// What the models were asked to run them with, which the machines of a
+    /// run and the runs of a job can differ in: the settings of the run that
+    /// made each stem, not of the one that uses it. An element averaged from
+    /// two passes made differently is in both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made_with: Vec<MadeWith>,
+    /// The settings of an unfinished separation from before they were
+    /// written down stem by stem: those of the stems it left. Gone once the
+    /// separation is finished, its elements then being in `made_with`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecorded: Option<Inference>,
     /// BS.1770 loudness of the mix of voices, in LKFS; 0 = not measured,
     /// since a valid one is negative.
     pub lkfs: f64,
@@ -151,6 +171,27 @@ pub struct SeparateState {
     /// voice is placed rather than one per channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identical: Option<bool>,
+}
+
+impl SeparateState {
+    /// What `element` was made with, by the job's own account.
+    pub fn settings_of(&self, element: &str) -> Option<Inference> {
+        self.made_with
+            .iter()
+            .find(|group| group.elements.iter().any(|e| e == element))
+            .map(|group| group.inference)
+            .or(self.unrecorded)
+    }
+
+    /// Whether what every element was made with is known.
+    pub fn knows_its_settings(&self) -> bool {
+        !self.elements.is_empty()
+            && self.elements.iter().all(|e| {
+                self.made_with
+                    .iter()
+                    .any(|group| group.elements.contains(e))
+            })
+    }
 }
 
 /// What the re-voiced master set is made of.
@@ -218,6 +259,27 @@ impl ExtractState {
     }
 }
 
+/// The batch size of a manifest that does not state one: the model's own,
+/// which is what ran before 1 became the default of a new configuration.
+const BATCH_BEFORE: u32 = 0;
+
+/// What a manifest from before the settings were in it ran.
+fn inference_before() -> Inference {
+    Inference {
+        batch_size: BATCH_BEFORE,
+        ..Inference::msst()
+    }
+}
+
+/// The settings as a manifest holds them, an older one without a batch size.
+fn inference_of<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Inference, D::Error> {
+    let mut written = serde_json::Map::deserialize(d)?;
+    written
+        .entry("batch_size")
+        .or_insert_with(|| BATCH_BEFORE.into());
+    serde_json::from_value(Value::Object(written)).map_err(D::Error::custom)
+}
+
 fn default_iamf_bitrate() -> u32 {
     DEFAULT_IAMF_BITRATE
 }
@@ -278,10 +340,11 @@ pub struct Manifest {
     /// a manifest written before it existed, which ran every element alone.
     #[serde(default)]
     pub pairs: Pairs,
-    /// What was asked to run the models; absent from a manifest written
-    /// before it existed, which ran MSST. The worker may still have fallen
+    /// What this run asks this machine to run the models with; what the
+    /// stems were made with is in [`SeparateState::made_with`]. Absent from
+    /// a manifest written before it existed, which ran MSST. The worker may still have fallen
     /// back to MSST for a model pymss cannot load, as its log says.
-    #[serde(default = "Inference::msst")]
+    #[serde(default = "inference_before", deserialize_with = "inference_of")]
     pub inference: Inference,
     /// What the run encodes with, a track for each: `"hz"` for one, as a
     /// manifest always said it, `["hz", "iamf"]` for several.
@@ -459,6 +522,26 @@ impl Manifest {
         self.extract = previous.extract.clone();
         self.separate_original = previous.separate_original.clone();
         self.separate_dub = previous.separate_dub.clone();
+        // A separation that does not say what it was made with is from a
+        // version that had one setting for every machine: its own run's,
+        // which this one's is about to replace. One that was interrupted
+        // did not say which elements it finished either.
+        for state in [&mut self.separate_original, &mut self.separate_dub]
+            .into_iter()
+            .flatten()
+        {
+            if !state.made_with.is_empty() {
+                continue;
+            }
+            if state.elements.is_empty() {
+                state.unrecorded.get_or_insert(previous.inference);
+            } else {
+                state.made_with = vec![MadeWith {
+                    inference: previous.inference,
+                    elements: state.elements.clone(),
+                }];
+            }
+        }
         self.master = previous.master.clone();
         // A stream is kept for an encoder this run still names, handed the
         // options it was made with: adding IAMF to a job that has its
@@ -914,6 +997,8 @@ pub(crate) mod tests {
         SeparateState {
             signature: "sig".into(),
             elements: vec!["10".into()],
+            made_with: Vec::new(),
+            unrecorded: None,
             lkfs,
             identical: None,
         }
@@ -1024,6 +1109,91 @@ pub(crate) mod tests {
             ..Pairs::ALL
         };
         assert_eq!(current.resume_at(Some(&before)), Some(Step::SeparateDub));
+    }
+
+    /// The stems a run finds made keep the settings they were made with,
+    /// whatever this one would have made them with.
+    #[test]
+    fn stems_kept_keep_their_settings() {
+        let batch = |batch_size| Inference {
+            batch_size,
+            ..Inference::default()
+        };
+        let made_with = |batch_size, elements: &[&str]| MadeWith {
+            inference: batch(batch_size),
+            elements: elements.iter().map(|e| e.to_string()).collect(),
+        };
+        let mut previous = manifest();
+        previous.inference = batch(4);
+        let recorded = SeparateState {
+            made_with: vec![made_with(8, &["10"])],
+            ..separated(-27.0)
+        };
+        previous.separate_original = Some(recorded.clone());
+        // One from before they were recorded: that run's own settings.
+        previous.separate_dub = Some(separated(-20.0));
+        let text = serde_json::to_string(&previous).unwrap();
+        let previous: Manifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(previous.separate_original, Some(recorded.clone()));
+
+        let mut next = manifest();
+        next.inference = batch(1);
+        assert_eq!(next.resume_at(Some(&previous)), None);
+        next.carry_over(&previous);
+        assert_eq!(next.separate_original, Some(recorded));
+        let dub = next.separate_dub.unwrap();
+        assert_eq!(dub.made_with, [made_with(4, &["10"])]);
+        assert!(dub.knows_its_settings());
+        assert!(!separated(-20.0).knows_its_settings());
+    }
+
+    /// A manifest that states no batch size ran the model's own, whatever a
+    /// new configuration starts from: its stems are said to be made so,
+    /// finished or not.
+    #[test]
+    fn a_manifest_without_a_batch_size_ran_the_model_s_own() {
+        let mut old = manifest();
+        old.separate_original = Some(separated(-27.0));
+        old.separate_dub = Some(SeparateState {
+            elements: Vec::new(),
+            ..separated(0.0)
+        });
+        let old = serde_json::to_value(old).unwrap();
+        let read = |edit: &dyn Fn(&mut serde_json::Map<String, Value>)| -> Manifest {
+            let mut value = old.clone();
+            edit(value.as_object_mut().unwrap());
+            serde_json::from_str(&value.to_string()).unwrap()
+        };
+        let none = read(&|manifest| {
+            manifest.remove("inference");
+        });
+        let without = read(&|manifest| {
+            manifest.insert(
+                "inference".into(),
+                serde_json::json!({"engine": "pymss", "overlap": 35}),
+            );
+        });
+        let stated = read(&|_| {});
+        let model_s_own = |inference| Inference {
+            batch_size: 0,
+            ..inference
+        };
+        let pymss = Inference {
+            overlap: 35,
+            ..Inference::default()
+        };
+        for (previous, expected) in [
+            (none, model_s_own(Inference::msst())),
+            (without, model_s_own(pymss)),
+            (stated, Inference::default()),
+        ] {
+            assert_eq!(previous.inference, expected);
+            let mut next = manifest();
+            next.carry_over(&previous);
+            let original = next.separate_original.unwrap();
+            assert_eq!(original.settings_of("10"), Some(expected));
+            assert_eq!(next.separate_dub.unwrap().unrecorded, Some(expected));
+        }
     }
 
     #[test]

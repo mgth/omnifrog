@@ -240,8 +240,8 @@ pub struct Recommendation {
     pub reason: String,
 }
 
-/// The largest pymss block the device's memory holds, a batch of one below
-/// 12 GB, MSST when not even a minute fits. An estimate from one card:
+/// The largest pymss block the device's memory holds, one window at a
+/// time, MSST when not even a minute fits. An estimate from one card:
 /// `bench-vram` measures it on this one.
 pub fn recommend(device: &Device) -> Recommendation {
     let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
@@ -270,7 +270,6 @@ pub fn recommend(device: &Device) -> Recommendation {
     } else {
         total - RESERVE_GIB
     };
-    let batch_size = if total < 12.0 { 1 } else { 0 };
     let fits = BLOCKS
         .into_iter()
         .find(|&b| f64::from(b) * GIB_PER_BLOCK_SECOND <= usable);
@@ -278,24 +277,17 @@ pub fn recommend(device: &Device) -> Recommendation {
         Some(block_seconds) => Recommendation {
             inference: Inference {
                 block_seconds,
-                batch_size,
                 ..base
             },
             reason: format!(
                 "{total:.0} GB: pymss in blocks of {block_seconds} s (about {:.0} GB at the \
-                 peak){}",
+                 peak), one window at a time",
                 f64::from(block_seconds) * GIB_PER_BLOCK_SECOND + 0.5,
-                if batch_size == 1 {
-                    ", one window at a time"
-                } else {
-                    ""
-                }
             ),
         },
         None => Recommendation {
             inference: Inference {
                 engine: Engine::Msst,
-                batch_size: 1,
                 ..base
             },
             reason: format!(
@@ -552,7 +544,7 @@ mod tests {
         assert_eq!(block(&card(Gpu::Cuda, 4)), 60);
         // Apple silicon keeps half its memory for the rest of the machine.
         assert_eq!(block(&card(Gpu::Mps, 32)), 300);
-        assert_eq!(recommend(&card(Gpu::Cuda, 24)).inference.batch_size, 0);
+        assert_eq!(recommend(&card(Gpu::Cuda, 24)).inference.batch_size, 1);
         assert_eq!(recommend(&card(Gpu::Cuda, 8)).inference.batch_size, 1);
     }
 

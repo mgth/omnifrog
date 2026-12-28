@@ -53,13 +53,13 @@
 use crate::config::{Config, Pairs, Remote};
 use crate::depth;
 use crate::extract;
-use crate::job::{Job, Step};
+use crate::job::{Job, MadeWith, Step};
 use crate::loudness::{self, Voice};
 use crate::master::{Keyframe, MasterSet, Trajectories};
 use crate::models::{self, Model};
 use crate::progress::{Event, Progress};
 use crate::remote::{self, Seat, Ssh};
-use crate::run::Stop;
+use crate::run::{Pulse, Stop};
 use crate::wav;
 use crate::worker::{
     Grid, Joined, Last, Lock, REST_SUFFIX, Started, Stems, VOICE_SUFFIX, Whole, Worker,
@@ -73,8 +73,10 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod follow;
+mod record;
 use follow::Machine;
 pub use follow::{Followed, Follower, Handed, follows, follows_dub};
+use record::Record;
 
 /// What another separation of this run still holds on each machine — the
 /// workers that followed the dub during the extraction, between the
@@ -107,11 +109,40 @@ pub struct Separated {
     /// What was separated, in order: an element's identifier or a
     /// channel's name.
     pub elements: Vec<String>,
+    /// What they were made with, whichever run and machine made them.
+    pub made_with: Vec<MadeWith>,
     /// How many of them a previous run had already done.
     pub resumed: usize,
     /// BS.1770 loudness of the mix of voices, or 0 when it could not be
     /// measured — a valid one is negative.
     pub lkfs: f64,
+}
+
+impl Handed {
+    /// Keep the dub workers and their locks together while the original
+    /// runs. The local one may be used between the last remote updates.
+    pub(crate) fn separate_original(
+        &mut self,
+        config: &Config,
+        job: &Job,
+        model: &Model,
+        master: &MasterSet,
+        progress: Progress,
+    ) -> Result<Separated> {
+        let beside = self.dub.as_mut().map(Followed::beside).unwrap_or_default();
+        original_with(
+            config,
+            job,
+            model,
+            master,
+            job.manifest.pairs,
+            self.original.take(),
+            &beside,
+            self.dub.as_mut(),
+            None,
+            progress,
+        )
+    }
 }
 
 /// Take the dialogue out of every element of the original.
@@ -138,7 +169,7 @@ pub fn original(
     progress: Progress,
 ) -> Result<Separated> {
     original_with(
-        config, job, model, master, pairs, followed, beside, None, progress,
+        config, job, model, master, pairs, followed, beside, None, None, progress,
     )
 }
 
@@ -153,6 +184,7 @@ fn original_with(
     pairs: Pairs,
     followed: Option<Followed>,
     beside: &Beside,
+    dub: Option<&mut Followed>,
     start: Option<Start>,
     progress: Progress,
 ) -> Result<Separated> {
@@ -194,6 +226,7 @@ fn original_with(
         bits,
         followed,
         beside,
+        dub,
         start,
         progress,
     )?;
@@ -227,8 +260,10 @@ fn original_with(
         "the original's dialogue: {}",
         report(&measure)
     )));
+    let elements: Vec<String> = elements.iter().map(u32::to_string).collect();
     Ok(Separated {
-        elements: elements.iter().map(u32::to_string).collect(),
+        made_with: Record::open(job, Stage::Original).made_with(&elements),
+        elements,
         resumed,
         lkfs: measure.or_unmeasured(),
     })
@@ -366,6 +401,7 @@ fn dub_with(
         24,
         followed,
         &Beside::default(),
+        None,
         start,
         progress,
     )?;
@@ -398,6 +434,7 @@ fn dub_with(
     )));
     Ok((
         Separated {
+            made_with: Record::open(job, Stage::Dub).made_with(&wanted),
             elements: wanted,
             resumed,
             lkfs: measure.or_unmeasured(),
@@ -481,9 +518,15 @@ impl Stage {
                 extract::MUSIC_AND_EFFECTS,
                 extract::ORIGINAL_VOICE,
                 "_pair_element_",
+                "_made_element",
             ],
-            Stage::Dub => &[extract::DUB_VOICE, "_pair_channel_"],
+            Stage::Dub => &[extract::DUB_VOICE, "_pair_channel_", "_made_channel"],
         }
+    }
+
+    /// The file that says what the stems were made with (see [`record`]).
+    fn record_name(self) -> String {
+        format!("_made_{}", self.kind())
     }
 
     /// Where a pass's stem is kept while the element it serves waits for
@@ -759,24 +802,26 @@ pub fn mode_dub(pairs: Pairs) -> &'static str {
 const BUSY_RETRY: Duration = Duration::from_secs(60);
 /// Failures in a row after which a remote is left out of the step.
 const REMOTE_FAILURES: u32 = 2;
-/// How long a remote may take over the rest of an element it followed
-/// before this machine, with nothing else left, makes it again whole: a
-/// block or two, a few seconds each, against minutes for a whole element.
+/// Restart an ordinary pass locally after a minute in which nothing moved
+/// on the remote that has it ([`Pulse`]).
+/// A remote finishing work from extraction gets longer, since restarting
+/// that pass would also throw away the blocks it has already made.
+const STALL: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(60)
+};
 const TAIL_PATIENCE: Duration = if cfg!(test) {
     Duration::from_secs(3)
 } else {
     Duration::from_secs(120)
 };
 
-/// The passes still to make, shared by the devices that make them: this
-/// machine's (0) and the remotes'.
-///
-/// Once nothing is left in line, this machine does not wait for the
-/// remotes: it makes again, itself, the oldest pass one of them is on, so
-/// a remote that hangs or crawls costs the step nothing. Whichever of the
-/// two has its stems first *claims* the pass and writes its outputs; the
-/// other is stopped ([`Stop`]) and what it made is dropped.
+/// The passes still to make, shared by this machine (0) and the remotes.
+/// The local worker can advance the dub while the last remote passes
+/// go on. On a stall, whichever copy finishes first claims the pass.
 struct Shared {
+    stall: Duration,
     queue: Mutex<Queue>,
     changed: Condvar,
     /// Per device: raised to stop whatever it is running — its pass was
@@ -804,6 +849,8 @@ struct Queue {
     /// Per device: the passes it followed during the extraction and has not
     /// begun yet ([`Shared::begin`]).
     pending: Vec<usize>,
+    /// Per device: what beats while it works ([`Shared::listen`]).
+    pulses: Vec<Vec<Pulse>>,
     /// Passes this run has to make.
     total: usize,
     /// Passes taken in this run, for « pair 3/12 ».
@@ -818,11 +865,22 @@ struct Queue {
 #[derive(Debug, Clone, Copy)]
 struct Run {
     pass: usize,
-    /// How far into it the device is.
+    /// The furthest into it the device said it was: what is shown, and not
+    /// whether it still moves — a pass begun again there starts over.
     fraction: f64,
     since: Instant,
     /// How long it is left to the device before another makes it again.
     patience: Duration,
+}
+
+impl Queue {
+    /// When `device`, on `run`, was last seen to move.
+    fn moved(&self, device: usize, run: &Run) -> Instant {
+        self.pulses[device]
+            .iter()
+            .filter_map(Pulse::last)
+            .fold(run.since, Instant::max)
+    }
 }
 
 /// A pass a device takes.
@@ -840,6 +898,7 @@ impl Shared {
     /// `todo`, out of a plan of `passes`, for `devices` devices.
     fn new(todo: VecDeque<usize>, passes: usize, devices: usize) -> Self {
         Self {
+            stall: STALL,
             queue: Mutex::new(Queue {
                 total: todo.len(),
                 todo,
@@ -849,6 +908,7 @@ impl Shared {
                 claimed: vec![None; passes],
                 numbers: vec![0; passes],
                 pending: vec![0; devices],
+                pulses: vec![Vec::new(); devices],
                 taken: 0,
                 finished: 0,
                 failed: None,
@@ -869,17 +929,33 @@ impl Shared {
         self.stops[device].clone()
     }
 
+    /// `pulse` beats while `device` works: its connection's, and that of the
+    /// worker it was handed on, which transfers begun before still go by.
+    fn listen(&self, device: usize, pulse: &Pulse) {
+        self.queue().pulses[device].push(pulse.clone());
+    }
+
     /// The next pass for `device`; `None` when the step is over or failed,
     /// or, for a device that does not `wait`, when nothing is left in line.
-    /// One that waits makes again the oldest pass another device is on, and
-    /// waits only while every pass under way is being written.
+    #[cfg(test)]
     fn take(&self, device: usize, waits: bool) -> Option<Took> {
         self.take_preferring(device, waits, None)
     }
 
-    /// [`Shared::take`], `prefer` before the first in line while nobody has
+    /// Take `prefer` before the first in line while nobody has
     /// taken it: the pass whose input a remote sent ahead.
     fn take_preferring(&self, device: usize, waits: bool, prefer: Option<usize>) -> Option<Took> {
+        self.take_or_advance(device, waits, prefer, || false)
+    }
+
+    fn take_or_advance(
+        &self,
+        device: usize,
+        waits: bool,
+        prefer: Option<usize>,
+        mut advance: impl FnMut() -> bool,
+    ) -> Option<Took> {
+        let mut can_advance = true;
         let mut queue = self.queue();
         loop {
             if queue.failed.is_some() || queue.finished == queue.total {
@@ -898,18 +974,20 @@ impl Shared {
                 return None;
             }
             let now = Instant::now();
-            let others: Vec<(usize, Run)> = queue
+            // Each with when it was last seen to move.
+            let others: Vec<(usize, Run, Instant)> = queue
                 .running
                 .iter()
                 .enumerate()
                 .filter_map(|(d, run)| run.map(|run| (d, run)))
                 .filter(|(d, run)| *d != device && queue.claimed[run.pass].is_none())
+                .map(|(d, run)| (d, run, queue.moved(d, &run)))
                 .collect();
             let oldest = others
                 .iter()
-                .filter(|(_, run)| now >= run.since + run.patience)
-                .min_by_key(|(_, run)| run.since);
-            if let Some(&(beside, run)) = oldest {
+                .filter(|(_, run, moved)| now >= *moved + run.patience)
+                .min_by_key(|(_, _, moved)| *moved);
+            if let Some(&(beside, run, _)) = oldest {
                 return Some(self.start(&mut queue, device, run.pass, Some(beside)));
             }
             if queue.running.iter().all(Option::is_none)
@@ -918,11 +996,20 @@ impl Shared {
             {
                 return None;
             }
-            // A pass a remote is finishing is looked at again once its
-            // patience is out.
+            // Something is still outstanding elsewhere: a pass under way,
+            // or one claimed whose last stems are coming back. Run one block
+            // outside the queue lock. Recheck all conditions even if no work
+            // was available: a remote may have returned a pass or signalled
+            // completion while the lock was released.
+            if can_advance {
+                drop(queue);
+                can_advance = advance();
+                queue = self.queue();
+                continue;
+            }
             let soonest = others
                 .iter()
-                .map(|(_, run)| (run.since + run.patience).saturating_duration_since(now))
+                .map(|(_, run, moved)| (*moved + run.patience).saturating_duration_since(now))
                 .min();
             queue = match soonest {
                 Some(left) => {
@@ -950,7 +1037,7 @@ impl Shared {
             pass,
             fraction: 0.0,
             since: Instant::now(),
-            patience: Duration::ZERO,
+            patience: self.stall,
         });
         queue.stop_once_written[device] = false;
         self.stops[device].lower();
@@ -967,7 +1054,7 @@ impl Shared {
     fn at(&self, device: usize, fraction: f64) -> f64 {
         let mut queue = self.queue();
         if let Some(run) = &mut queue.running[device] {
-            run.fraction = fraction;
+            run.fraction = run.fraction.max(fraction);
         }
         let runs: Vec<Run> = queue.running.iter().flatten().copied().collect();
         let under_way: f64 = runs
@@ -1208,6 +1295,7 @@ fn run(
     mastered_at: u32,
     followed: Option<Followed>,
     beside: &Beside,
+    mut dub: Option<&mut Followed>,
     start: Option<Start>,
     progress: Progress,
 ) -> Result<usize> {
@@ -1223,6 +1311,10 @@ fn run(
     if followed.is_none() {
         discard(&follow_dir)?;
     }
+    let when = match stage {
+        Stage::Original => "during the extraction",
+        Stage::Dub => "before the dub step",
+    };
     let following: Vec<usize> = followed.as_ref().map_or_else(Vec::new, Followed::passes);
 
     let mut frames = Vec::with_capacity(units.len());
@@ -1276,6 +1368,19 @@ fn run(
             .iter()
             .all(|output| wav::frames(&kept(pass, output.stem)) > 0)
     };
+    let record = Record::open(job, stage);
+    let state = match stage {
+        Stage::Original => job.manifest.separate_original.as_ref(),
+        Stage::Dub => job.manifest.separate_dub.as_ref(),
+    };
+    for (u, unit) in units.iter().enumerate() {
+        for take in &plan.takes[u] {
+            let there = finished[u] || (plan.takes[u].len() > 1 && is_kept(take.pass, unit));
+            if there {
+                record.found(&unit.name, &names[take.pass], state)?;
+            }
+        }
+    }
     // The units that still need this pass.
     let serves = |pass: usize| -> Vec<usize> {
         (0..units.len())
@@ -1299,7 +1404,7 @@ fn run(
     if !following.is_empty() {
         let on = followed.as_ref().map_or(0, Followed::following_on);
         progress(Event::message(format!(
-            "{} {kind}{} followed during the extraction: {} first",
+            "{} {kind}{} followed {when}: {} first",
             following.len(),
             if following.len() > 1 { "s" } else { "" },
             match (on, following.len()) {
@@ -1345,9 +1450,7 @@ fn run(
                 .map(|device| followed.as_mut().and_then(|f| f.machine(device)))
                 .collect();
             let shared = Shared::new(todo.iter().copied().collect(), plan.passes.len(), devices);
-            // A remote's are passes of the line once it is on them, which
-            // this machine makes again whole when it has nothing else left:
-            // a remote that hangs costs nothing there either.
+            // Include remote tails in the queue's completion and stall checks.
             for (device, began) in handed.iter().enumerate().skip(1) {
                 if let Some(began) = began {
                     shared.expect(device, began.followed());
@@ -1431,9 +1534,21 @@ fn run(
                     frames: sides.iter().map(|&u| frames[u]).min().unwrap_or(0),
                 }
             };
+            // What a machine is asked to run a pass with, written down before
+            // its outputs are.
+            let note = |device: usize, pass: usize| -> Result<()> {
+                let inference = match device {
+                    0 => config.inference,
+                    d => config.remotes[d - 1].inference(config.inference),
+                };
+                let served = serves(pass);
+                let served = served.iter().map(|&u| units[u].name.as_str());
+                record.add(served, &names[pass], inference)
+            };
             // What a pass's stems become: the outputs of the units it alone
             // serves, or stems kept aside for the ones estimated twice.
-            let finish = |pass: usize, stem: &Stems| -> Result<()> {
+            let finish = |device: usize, pass: usize, stem: &Stems| -> Result<()> {
+                note(device, pass)?;
                 let step = plan.passes[pass];
                 let from = |which: Stem| match which {
                     Stem::Voice => &stem.voice,
@@ -1484,9 +1599,7 @@ fn run(
             };
 
             // This machine: one worker for the whole step, as before there
-            // were remotes. With nothing left in line, it makes again the
-            // passes the remotes are on rather than wait for them (see
-            // `Shared`).
+            // were remotes. It checks for a stalled pass between dub blocks.
             let mut began_here = handed[0].take();
             let mut here = || {
                 let stop = shared.stop(0);
@@ -1500,7 +1613,7 @@ fn run(
                         let pass = stream.pass();
                         let started = Instant::now();
                         progress(Event::message(format!(
-                            "{}{} {} ({}): the rest of it, followed during the extraction",
+                            "{}{} {} ({}): the rest of it, followed {when}",
                             prefix(0),
                             if plan.passes[pass].right.is_some() {
                                 "pair"
@@ -1520,7 +1633,8 @@ fn run(
                                     *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
                                     fraction(0, 0.0);
                                 },
-                                || true,
+                                &serves(pass),
+                                || note(0, pass).map(|()| true),
                             ),
                             None => Err(Error::msg("the worker that followed it is gone")),
                         };
@@ -1550,7 +1664,24 @@ fn run(
                         worker.set_stop(Some(stop.clone()));
                     }
                 }
-                while let Some(took) = shared.take(0, true) {
+                let mut advance = || {
+                    let Some(waiting) = dub.as_deref_mut() else {
+                        return false;
+                    };
+                    match waiting.advance_dub(progress) {
+                        Ok(true) => true,
+                        result => {
+                            if let Err(why) = result {
+                                progress(Event::message(format!(
+                                    "[local] dub deferred to its own step: {why}"
+                                )));
+                            }
+                            dub = None;
+                            false
+                        }
+                    }
+                };
+                while let Some(took) = shared.take_or_advance(0, true, None, &mut advance) {
                     let pass = took.pass;
                     let started = Instant::now();
                     announce(0, took);
@@ -1603,7 +1734,7 @@ fn run(
                         if !shared.claim(0) {
                             return Ok(false);
                         }
-                        finish(pass, &separated[0])?;
+                        finish(0, pass, &separated[0])?;
                         done_in(0, pass, started);
                         Ok(true)
                     })();
@@ -1648,6 +1779,7 @@ fn run(
                 let who = &remote.host;
                 let ssh = Ssh::new(who).stopped_by(shared.stop(device));
                 let stop = ssh.stop().clone();
+                shared.listen(device, ssh.pulse());
                 let mut failures = 0;
                 let mut said_busy = false;
                 let mut peak: Option<f64> = None;
@@ -1673,6 +1805,7 @@ fn run(
                 if let Some(mut began) = began {
                     if let Some(mut running) = began.take_worker() {
                         running.set_stop(Some(stop.clone()));
+                        shared.listen(device, running.pulse());
                         worker = Some(Box::new(running));
                     }
                     for stream in began.streams() {
@@ -1680,7 +1813,7 @@ fn run(
                         let started = Instant::now();
                         shared.begin(device, pass);
                         progress(Event::message(format!(
-                            "{}{} {} ({}): the rest of it, followed during the extraction",
+                            "{}{} {} ({}): the rest of it, followed {when}",
                             prefix(device),
                             if plan.passes[pass].right.is_some() {
                                 "pair"
@@ -1700,7 +1833,14 @@ fn run(
                                     *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
                                     fraction(device, 0.0);
                                 },
-                                || shared.claim(device),
+                                &serves(pass),
+                                || {
+                                    let ours = shared.claim(device);
+                                    if ours {
+                                        note(device, pass)?;
+                                    }
+                                    Ok(ours)
+                                },
                             ),
                             None => Err(Error::msg("the worker that followed it is gone")),
                         };
@@ -1782,7 +1922,12 @@ fn run(
                 let whole_there = |running: &mut Worker, pass: usize, started: Instant| {
                     let (input, out) = input_of(pass, device)?;
                     let separated = running
-                        .separate(std::slice::from_ref(&input), &out, |f| fraction(device, f))?
+                        .separate_for(
+                            std::slice::from_ref(&input),
+                            &out,
+                            stage == Stage::Original,
+                            |f| fraction(device, f),
+                        )?
                         .into_iter()
                         .next()
                         .ok_or_else(|| {
@@ -1796,7 +1941,7 @@ fn run(
                     }
                     // Stems that do not make outputs are given back with
                     // the claim, and the pass is made here.
-                    finish(pass, &separated)?;
+                    finish(device, pass, &separated)?;
                     done_in(device, pass, started);
                     Ok(Made::Yes)
                 };
@@ -1821,10 +1966,12 @@ fn run(
                         stems: separated,
                         ..
                     } = tail;
-                    let [voice, rest] = last.fetch(joined)?;
-                    voice.finish()?;
-                    rest.finish()?;
-                    finish(pass, &separated)
+                    let joined = last.fetch(joined)?;
+                    joined.voice.finish()?;
+                    if let Some(rest) = joined.rest {
+                        rest.finish()?;
+                    }
+                    finish(device, pass, &separated)
                 };
                 // A tail that fails is the remote's failure, as a pass's.
                 let settle = |tail: Tail, failures: &mut u32| {
@@ -1927,10 +2074,12 @@ fn run(
                             rest: dir.join(format!("{}{REST_SUFFIX}", names[pass])),
                         };
                         let joined = empty(&dir).and_then(|()| {
-                            Ok([
-                                wav::Joiner::create(&separated.voice)?,
-                                wav::Joiner::create(&separated.rest)?,
-                            ])
+                            Ok(Joined {
+                                voice: wav::Joiner::create(&separated.voice)?,
+                                rest: (stage == Stage::Original)
+                                    .then(|| wav::Joiner::create(&separated.rest))
+                                    .transpose()?,
+                            })
                         });
                         let begun = joined.and_then(|joined| {
                             let blocks =
@@ -2298,11 +2447,103 @@ mod tests {
         })
     }
 
+    // Exercise the first-to-claim races without waiting for a real stall.
+    fn stalled(todo: VecDeque<usize>, passes: usize, devices: usize) -> Shared {
+        Shared {
+            stall: Duration::ZERO,
+            ..Shared::new(todo, passes, devices)
+        }
+    }
+
+    #[test]
+    fn a_pass_begun_again_keeps_its_device_while_it_moves() {
+        let shared = Shared::new([0].into(), 1, 2);
+        let pulse = Pulse::default();
+        shared.listen(1, &pulse);
+        assert_eq!(shared.take(1, false), next(0, 1));
+        shared.at(1, 0.8);
+        // Its time is out, but for what moved since.
+        shared.queue().running[1].as_mut().unwrap().since -= STALL;
+        pulse.beat();
+        let mut looks = 0;
+        let took = shared.take_or_advance(0, true, None, || {
+            looks += 1;
+            // Begun again there, it is behind what it had made: what is
+            // shown stays, and it is left to it.
+            if looks < 5 {
+                pulse.beat();
+            }
+            assert_eq!(shared.at(1, 0.1 * f64::from(looks)), 0.8);
+            looks < 5
+        });
+        // Nothing moved after the fourth: once the patience is out, it is
+        // made here, whatever fraction was said.
+        assert_eq!(looks, 5);
+        assert_eq!(took, again(0, 1, 1));
+        assert!(pulse.last().unwrap().elapsed() >= STALL);
+    }
+
+    #[test]
+    fn a_returned_original_takes_priority_over_the_next_dub_block() {
+        let shared = Shared::new([0].into(), 1, 2);
+        assert_eq!(shared.take(1, false), next(0, 1));
+        let took = shared.take_or_advance(0, true, None, || {
+            shared.give_back(1);
+            true
+        });
+        assert_eq!(took, next(0, 1));
+    }
+
+    /// A remote that claimed its last pass still has its stems to bring
+    /// back, on that pass or set aside: this machine advances the dub
+    /// meanwhile, and ends its step once the outputs are written, or makes
+    /// the pass if they could not be.
+    #[test]
+    fn the_dub_advances_while_a_remote_s_last_stems_come_back() {
+        for aside in [false, true] {
+            for written in [false, true] {
+                let shared = Shared::new([0].into(), 1, 2);
+                assert_eq!(shared.take(1, false), next(0, 1));
+                assert!(shared.claim(1));
+                if aside {
+                    shared.set_aside(1);
+                }
+                // Fails rather than waits for a block that never comes.
+                let mut blocks = 0;
+                let took = std::thread::scope(|scope| {
+                    let (told, over) = std::sync::mpsc::channel::<()>();
+                    let shared = &shared;
+                    scope.spawn(move || {
+                        if over.recv_timeout(Duration::from_secs(10)).is_err() {
+                            shared.fail(1, Error::msg("the dub did not advance"));
+                        }
+                    });
+                    let took = shared.take_or_advance(0, true, None, || {
+                        blocks += 1;
+                        if blocks == 3 {
+                            match (aside, written) {
+                                (false, true) => shared.done(1),
+                                (false, false) => shared.give_back(1),
+                                (true, true) => shared.written(1),
+                                (true, false) => shared.unwritten(1),
+                            }
+                        }
+                        true
+                    });
+                    let _ = told.send(());
+                    took
+                });
+                assert_eq!(blocks, 3, "aside {aside}, written {written}");
+                assert_eq!(took, if written { None } else { next(0, 1) });
+            }
+        }
+    }
+
     /// **The pass a remote sent ahead** is the one it takes next while
     /// nobody took it; once another device did, it takes the first in line.
     #[test]
     fn a_remote_takes_the_pass_it_sent_ahead_unless_another_took_it() {
-        let shared = Shared::new(VecDeque::from([0, 1, 2, 3]), 4, 2);
+        let shared = stalled(VecDeque::from([0, 1, 2, 3]), 4, 2);
         assert_eq!(shared.take(0, false), next(0, 1));
         assert_eq!(shared.next_in_line(), Some(1));
         // The remote sent 2 ahead, behind 1 in line.
@@ -2321,7 +2562,7 @@ mod tests {
     /// once it is given back.
     #[test]
     fn a_pass_a_remote_writes_while_on_the_next_one_keeps_this_machine_waiting() {
-        let shared = Arc::new(Shared::new(VecDeque::from([0, 1]), 2, 2));
+        let shared = Arc::new(stalled(VecDeque::from([0, 1]), 2, 2));
         assert_eq!(shared.take(1, false), next(0, 1));
         assert!(shared.claim(1));
         shared.set_aside(1);
@@ -2350,7 +2591,7 @@ mod tests {
 
     #[test]
     fn a_pass_a_remote_set_aside_ends_the_step_once_written() {
-        let shared = Arc::new(Shared::new(VecDeque::from([0]), 1, 2));
+        let shared = Arc::new(stalled(VecDeque::from([0]), 1, 2));
         assert_eq!(shared.take(1, false), next(0, 1));
         assert!(shared.claim(1));
         shared.set_aside(1);
@@ -2372,7 +2613,7 @@ mod tests {
     #[test]
     fn a_remote_beaten_to_its_pass_is_stopped_once_the_pass_before_is_written() {
         for written in [true, false] {
-            let shared = Shared::new(VecDeque::from([0, 1, 2]), 3, 2);
+            let shared = stalled(VecDeque::from([0, 1, 2]), 3, 2);
             assert_eq!(shared.take(1, false), next(0, 1));
             assert!(shared.claim(1));
             shared.set_aside(1);
@@ -2403,7 +2644,7 @@ mod tests {
             }
         }
         // Writing nothing, it is stopped at once.
-        let shared = Shared::new(VecDeque::from([0]), 1, 2);
+        let shared = stalled(VecDeque::from([0]), 1, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         assert_eq!(shared.take(0, true), again(0, 1, 1));
         assert!(shared.claim(0));
@@ -2414,7 +2655,7 @@ mod tests {
     fn this_machine_waits_for_what_a_remote_followed_and_makes_it_again_late() {
         // Nothing in line; the remote followed two passes during the
         // extraction and finishes them one after the other.
-        let shared = Shared::new(VecDeque::new(), 2, 2);
+        let shared = stalled(VecDeque::new(), 2, 2);
         shared.expect(1, 2);
         let returned = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -2439,7 +2680,7 @@ mod tests {
             assert_eq!(here.join().unwrap(), None);
         });
         // Past its patience, it is.
-        let shared = Shared::new(VecDeque::new(), 1, 2);
+        let shared = stalled(VecDeque::new(), 1, 2);
         shared.expect(1, 1);
         shared.begin(1, 0);
         let started = Instant::now();
@@ -2449,7 +2690,7 @@ mod tests {
 
     #[test]
     fn with_nothing_left_in_line_this_machine_makes_a_remote_pass_again() {
-        let shared = Shared::new([0, 1, 2].into(), 3, 2);
+        let shared = stalled([0, 1, 2].into(), 3, 2);
         // The remote takes the first, this machine the other two.
         assert_eq!(shared.take(1, false), next(0, 1));
         assert_eq!(shared.take(0, true), next(1, 2));
@@ -2482,7 +2723,7 @@ mod tests {
 
     #[test]
     fn a_remote_first_stops_this_machine_which_then_waits_for_the_end() {
-        let shared = Shared::new([0].into(), 1, 2);
+        let shared = stalled([0].into(), 1, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         assert_eq!(shared.take(0, true), again(0, 1, 1));
         assert!(shared.claim(1));
@@ -2503,14 +2744,14 @@ mod tests {
     #[test]
     fn a_pass_a_remote_gives_back_is_made_here() {
         // Busy, or failed: first in line again.
-        let shared = Shared::new([0, 1].into(), 2, 2);
+        let shared = stalled([0, 1].into(), 2, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         shared.give_back(1);
         assert_eq!(shared.take(0, true), next(0, 1));
         assert_eq!(shared.take(1, false), next(1, 2));
 
         // Given back while this machine makes it again: it stays there.
-        let shared = Shared::new([0].into(), 1, 2);
+        let shared = stalled([0].into(), 1, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         assert_eq!(shared.take(0, true), again(0, 1, 1));
         shared.give_back(1);
@@ -2521,7 +2762,7 @@ mod tests {
 
         // Claimed, then its stems made no outputs: given back with the
         // claim, and made here.
-        let shared = Shared::new([0].into(), 1, 2);
+        let shared = stalled([0].into(), 1, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         assert!(shared.claim(1));
         shared.give_back(1);
@@ -2534,7 +2775,7 @@ mod tests {
         // The remote wins, then its stems make no outputs; this machine's
         // copy was already told to stop. The pass must not be lost between
         // the two.
-        let shared = Shared::new([0].into(), 1, 2);
+        let shared = stalled([0].into(), 1, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         assert_eq!(shared.take(0, true), again(0, 1, 1));
         assert!(shared.claim(1));
@@ -2552,7 +2793,7 @@ mod tests {
 
         // Or the stopped copy finishes before it is killed: its claim
         // takes the pass out of line again.
-        let shared = Shared::new([0, 1].into(), 2, 2);
+        let shared = stalled([0, 1].into(), 2, 2);
         assert_eq!(shared.take(0, true), next(0, 1));
         assert_eq!(shared.take(1, false), next(1, 2));
         assert!(shared.claim(0));
@@ -2566,7 +2807,7 @@ mod tests {
         assert_eq!(shared.take(0, true), None);
 
         // The same, this machine's copy giving it back first.
-        let shared = Shared::new([0].into(), 1, 2);
+        let shared = stalled([0].into(), 1, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         assert_eq!(shared.take(0, true), again(0, 1, 1));
         assert!(shared.claim(1));
@@ -2578,7 +2819,7 @@ mod tests {
 
     #[test]
     fn a_failure_here_stops_every_device() {
-        let shared = Shared::new([0, 1, 2].into(), 3, 2);
+        let shared = stalled([0, 1, 2].into(), 3, 2);
         assert_eq!(shared.take(1, false), next(0, 1));
         assert_eq!(shared.take(0, true), next(1, 2));
         shared.fail(0, Error::msg("the disk is full"));
@@ -2593,7 +2834,7 @@ mod tests {
 
     #[test]
     fn a_busy_remote_pauses_until_the_line_is_empty() {
-        let shared = Shared::new([0].into(), 1, 2);
+        let shared = stalled([0].into(), 1, 2);
         std::thread::scope(|scope| {
             let started = Instant::now();
             let pausing = scope.spawn(|| shared.pause(Duration::from_secs(30)));

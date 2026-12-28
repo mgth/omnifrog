@@ -23,7 +23,7 @@
 
 use crate::config::{Encoder, IamfCodec};
 use crate::encode::{join, split};
-use crate::job::Manifest;
+use crate::job::{Manifest, SeparateState};
 use crate::models::Catalogue;
 use crate::{Error, NAME, Result, VERSION};
 use serde_json::Value;
@@ -135,6 +135,18 @@ fn published(manifest: &Manifest, encoder: Encoder) -> Result<String> {
             "source".into(),
             Value::String(name.to_string_lossy().into_owned()),
         );
+    }
+    // The run's own setting says nothing of stems that say theirs: another
+    // machine or an earlier run may have made them.
+    if [&manifest.separate_original, &manifest.separate_dub]
+        .into_iter()
+        .all(|state| {
+            state
+                .as_ref()
+                .is_some_and(SeparateState::knows_its_settings)
+        })
+    {
+        object.remove("inference");
     }
     for separated in ["separate_original", "separate_dub"] {
         if let Some(Value::Object(inner)) = object.get_mut(separated) {
@@ -515,8 +527,55 @@ mod tests {
     }
 
     #[test]
+    fn a_track_says_what_its_stems_were_made_with() {
+        use crate::config::Inference;
+        use crate::job::MadeWith;
+        let state = |batch_size| {
+            Some(SeparateState {
+                signature: String::new(),
+                elements: vec!["0".into(), "1".into()],
+                made_with: vec![
+                    MadeWith {
+                        inference: Inference::default(),
+                        elements: vec!["0".into()],
+                    },
+                    MadeWith {
+                        inference: Inference {
+                            batch_size,
+                            ..Inference::default()
+                        },
+                        elements: vec!["1".into()],
+                    },
+                ],
+                unrecorded: None,
+                lkfs: -27.0,
+                identical: None,
+            })
+        };
+        let mut manifest = crate::job::tests::manifest();
+        let tag = |manifest: &Manifest| -> Value {
+            serde_json::from_str(&published(manifest, Encoder::Hz).unwrap()).unwrap()
+        };
+        manifest.separate_original = state(4);
+        // Of the dub nothing is known: the run's settings are the best word.
+        assert_eq!(tag(&manifest)["inference"]["batch_size"], 1);
+        manifest.separate_dub = state(4);
+        manifest.inference.batch_size = 2;
+        let four = tag(&manifest);
+        assert!(four.get("inference").is_none(), "{four}");
+        for separated in ["separate_original", "separate_dub"] {
+            let made = &four[separated]["made_with"];
+            assert_eq!(made[0]["batch_size"], 1);
+            assert_eq!(made[1]["batch_size"], 4);
+            assert_eq!(made[1]["elements"], serde_json::json!(["1"]));
+        }
+        manifest.separate_original = state(1);
+        assert_ne!(tag(&manifest), four);
+    }
+
+    #[test]
     fn no_directory_of_the_machine_reaches_the_tag() {
-        use crate::job::{EncodeState, MasterState, SeparateState};
+        use crate::job::{EncodeState, MasterState};
         // Every field that can hold a path holds one under `private`.
         let mut manifest = crate::job::tests::manifest();
         manifest.source = "/private/films/Some.Film.mkv".into();
@@ -535,6 +594,8 @@ mod tests {
         let separated = SeparateState {
             signature: "/private/films/Some.Film.mkv|/private/models/vo.ckpt".into(),
             elements: vec!["0".into()],
+            made_with: Vec::new(),
+            unrecorded: None,
             lkfs: -27.0,
             identical: None,
         };
