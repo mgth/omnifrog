@@ -44,6 +44,11 @@ pub fn dub(media: &Media) -> Result<&AudioTrack> {
 /// language, unless another track the voices could be taken from is in it
 /// too, as the home dub is for a Québec one: then its title, and its number
 /// when that says no more.
+///
+/// `dub-eng`, `dub-vfq_quebecois`, `dub-track-3`: in a name whose parts are
+/// told apart by hyphens, what a track calls itself is one part, after a word
+/// no encoder's settings hold. A title is thus never read as a bitrate, a
+/// trial's passage or another track's number, whatever it says.
 pub fn dub_part(media: &Media, chosen: &AudioTrack) -> Option<String> {
     if dub(media).is_ok_and(|usual| usual.index == chosen.index) {
         return None;
@@ -54,16 +59,16 @@ pub fn dub_part(media: &Media, chosen: &AudioTrack) -> Option<String> {
     };
     let language = language_part(chosen);
     if !language.is_empty() && others().all(|t| language_part(t) != language) {
-        return Some(language);
+        return Some(format!("dub-{language}"));
     }
     let title = title_part(chosen);
     if !title.is_empty() && others().all(|t| title_part(t) != title && language_part(t) != title) {
-        return Some(title);
+        return Some(format!("dub-{title}"));
     }
-    Some(format!("track-{}", chosen.index))
+    Some(format!("dub-track-{}", chosen.index))
 }
 
-/// `eng`, `fre-ca`; empty when the track does not say.
+/// `eng`, `fre_ca`; empty when the track does not say.
 fn language_part(track: &AudioTrack) -> String {
     let language = track.language.as_deref();
     let code = match iso3(language) {
@@ -80,8 +85,8 @@ fn title_part(track: &AudioTrack) -> String {
     name_part(track.title.as_deref().unwrap_or(""))
 }
 
-/// The first words of `text` as a part of a file's name: letters without
-/// their accents, digits, and hyphens between.
+/// The first words of `text` as one part of a file's name: letters without
+/// their accents, digits, and underscores between.
 fn name_part(text: &str) -> String {
     let words = text::words(text).replace(|c: char| !c.is_ascii_alphanumeric(), " ");
     let mut part = String::new();
@@ -90,7 +95,7 @@ fn name_part(text: &str) -> String {
             break;
         }
         if !part.is_empty() {
-            part.push('-');
+            part.push('_');
         }
         part += word;
     }
@@ -220,11 +225,17 @@ const LEAVE_AS_IS: [&str; 34] = [
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::probe::Spatial;
 
-    fn track(index: u32, codec: Codec, channels: u32, language: &str, title: &str) -> AudioTrack {
+    pub(crate) fn track(
+        index: u32,
+        codec: Codec,
+        channels: u32,
+        language: &str,
+        title: &str,
+    ) -> AudioTrack {
         AudioTrack {
             index,
             stream: index,
@@ -243,7 +254,7 @@ mod tests {
         }
     }
 
-    fn media(audio: Vec<AudioTrack>) -> Media {
+    pub(crate) fn media(audio: Vec<AudioTrack>) -> Media {
         Media {
             path: "/films/Film.mkv".into(),
             duration: 6000.0,
@@ -349,15 +360,15 @@ mod tests {
             named,
             [
                 "",
-                "vfq-quebecois-ac-3-5-1-448-kb-s",
-                "fre-ca",
-                "eng",
-                "track-6",
-                "track-7",
-                "track-8",
-                "track-9",
-                "vie",
-                "track-11"
+                "dub-vfq_quebecois_ac_3_5_1_448_kb_s",
+                "dub-fre_ca",
+                "dub-eng",
+                "dub-track-6",
+                "dub-track-7",
+                "dub-track-8",
+                "dub-track-9",
+                "dub-vie",
+                "dub-track-11"
             ]
         );
     }

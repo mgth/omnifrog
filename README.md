@@ -308,10 +308,11 @@ the first track carrying a scene and the dub is the best French one: never a sid
 description, commentary, hearing-impaired), the home dub before the Québec one, then more channels,
 a better codec, a higher bit rate, and the container's order to break a tie.
 
-A dub that is not that one is in the track's name, so that the two stand side by side: its language,
-`…-hz-eng.mka`; its title when another track has the language too, `…-hz-vfq.mka`; its number when
-the title says no more, `…-hz-track-3.mka`. A track made before from such a dub keeps the name it
-has, which is the usual dub's: a run of that one writes over it.
+A dub that is not that one is in the track's name after `dub-`, so that the two stand side by side:
+its language, `…-hz-dub-eng.mka`; its title when another track has the language too,
+`…-hz-dub-vfq.mka`, `_` between its words; its number when the title says no more,
+`…-hz-dub-track-3.mka`. A track made before from such a dub keeps the name it has, which is the
+usual dub's: a run of that one writes over it.
 
 The track is written beside the film unless `--out DIR` says otherwise, as
 `<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`, some with a
