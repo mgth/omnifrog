@@ -76,6 +76,7 @@ use crate::{Error, Result, caf, depth};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// What an encode left.
 #[derive(Debug, Clone, PartialEq)]
@@ -226,19 +227,27 @@ pub fn described(track: impl Into<Track>, dts_opts: &str) -> String {
 /// What `harlettizer ac3 --help` or `dts --help` says, or why this
 /// harlettizer cannot encode what `encoder` asks: it has no such command,
 /// or one from before the format — an `ac3` without joint object coding.
-pub(crate) fn render_help(program: &Path, encoder: Encoder) -> Result<String> {
+pub(crate) fn render_help(program: &Path, encoder: Encoder, within: Duration) -> Result<String> {
     let Some((command, _, offered)) = render(encoder) else {
         return Ok(String::new());
     };
-    let out = crate::run::command(program)
-        .args([command, "--help"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::io(program, e))?;
-    let help = String::from_utf8_lossy(&out.stdout);
-    let help = out.status.success().then_some(&*help);
-    renders(program, command, offered, help, encoder)?;
-    Ok(help.unwrap_or_default().to_string())
+    let help = help(program, command, within)?;
+    renders(program, command, offered, help.as_deref(), encoder)?;
+    Ok(help.unwrap_or_default())
+}
+
+/// How long harlettizer may take to say what a command of its takes, when a
+/// run cannot do without: it is a fraction of a second, a program that hangs
+/// apart.
+pub(crate) const HELP: Duration = Duration::from_secs(60);
+
+/// What the `--help` of harlettizer's `command` says; `None` when it fails,
+/// as it does for a command it does not have.
+fn help(program: &Path, command: &str, within: Duration) -> Result<Option<String>> {
+    let mut asked = crate::run::command(program);
+    asked.args([command, "--help"]);
+    let said = crate::run::answer(asked, within)?;
+    Ok(said.status.success().then_some(said.stdout))
 }
 
 /// Whether the `--help` of harlettizer's `command` — `None` when it has no
@@ -272,7 +281,7 @@ fn renders(
 /// as [`require_iamf`] is.
 pub fn require_render(config: &Config, encoder: Encoder) -> Result<PathBuf> {
     let program = tools::require(config, Tool::Harlettizer)?;
-    render_help(&program, encoder)?;
+    render_help(&program, encoder, HELP)?;
     Ok(program)
 }
 
@@ -288,7 +297,7 @@ pub fn rendered(
     progress: Progress,
 ) -> Result<Encoded> {
     let program = tools::require(config, Tool::Harlettizer)?;
-    let help = render_help(&program, encoder)?;
+    let help = render_help(&program, encoder, HELP)?;
     let split_options = split(options)?;
     let out = stream(job, encoder);
     let log = job
@@ -476,31 +485,18 @@ fn measured(depth: Option<u32>, bits: Option<u32>, passages: Option<&Listed>) ->
 
 /// The command a run encodes `track` with, given these options, as if its
 /// master were at `header` and everything it writes in `dir`: what is only
-/// measured during the run has a likely value.
+/// measured during the run has a likely value. `takes` is what the program
+/// can be passed for this track.
 pub(crate) fn command_for(
     program: &Path,
+    takes: Takes,
     track: Track,
     options: &[String],
     header: &Path,
     dir: &Path,
-) -> Result<Command> {
+) -> Command {
     let encoder = track.encoder;
-    let (mono, passages) = match encoder {
-        Encoder::Hz => {
-            let takes = Takes::of(program);
-            (takes.mono, takes.passages)
-        }
-        Encoder::Iamf | Encoder::IamfBed => {
-            let help = iamf_help(program)?;
-            let passages = encoder == Encoder::Iamf && help.contains(PASSAGES);
-            (help.contains("--mono-prefix"), passages)
-        }
-        _ => {
-            let help = render_help(program, encoder)?;
-            (help.contains("--mono-prefix"), false)
-        }
-    };
-    let audio = match mono {
+    let audio = match takes.mono {
         true => Audio::Mono(dir.join("wave")),
         false => Audio::Interleaved(dir.join("wave.caf")),
     };
@@ -511,17 +507,17 @@ pub(crate) fn command_for(
     let overlaid = matches!(encoder, Encoder::Hz | Encoder::Iamf);
     let depth = (overlaid && !gives_fold_depth(options)).then_some(24);
     let bits = depth_is_measured(track, options).then_some(24);
-    let passages = passages && option_value(&join(options), PASSAGES).is_none();
+    let passages = overlaid && takes.passages && option_value(&join(options), PASSAGES).is_none();
     let measured = measured(depth, bits, passages.then_some(&listed));
     let out = dir.join(stream_name(track));
-    Ok(match encoder {
+    match encoder {
         Encoder::Hz => overlay_command(program, header, 1, &out, &audio, &measured, options),
         Encoder::Iamf | Encoder::IamfBed => {
             let options: Vec<String> = measured.iter().chain(options).cloned().collect();
             iamf_command(program, header, encoder, 1, &out, &audio, &options)
         }
         _ => render_command(program, header, encoder, &out, &audio, options),
-    })
+    }
 }
 
 /// Whether the options say what the mixed elements are rounded to.
@@ -605,7 +601,7 @@ pub fn iamf(
 ) -> Result<Encoded> {
     let encoder = track.encoder;
     let program = tools::require(config, Tool::Harlettizer)?;
-    let help = iamf_help(&program)?;
+    let help = iamf_help(&program, HELP)?;
     iamf_mode(&program, &help, encoder)?;
     let options = split(iamf_opts)?;
     let taken = job.manifest.iamf_opts_of(track);
@@ -717,14 +713,9 @@ fn iamf_command(
 /// What `harlettizer iamf --help` says, or why this harlettizer cannot
 /// encode IAMF into an `.mka`: it has no `iamf` at all, or one that writes
 /// only a standalone `.iamf`. Asked of the binary, as [`Takes::of`] asks.
-pub(crate) fn iamf_help(program: &Path) -> Result<String> {
-    let out = crate::run::command(program)
-        .args(["iamf", "--help"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::io(program, e))?;
-    let help = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() || !help.contains("--out") {
+pub(crate) fn iamf_help(program: &Path, within: Duration) -> Result<String> {
+    let help = help(program, "iamf", within)?.unwrap_or_default();
+    if !help.contains("--out") {
         return Err(Error::msg(format!(
             "{} has no `iamf` command; encoder: iamf needs a harlettizer that writes IAMF into \
              Matroska (.mka)",
@@ -738,7 +729,7 @@ pub(crate) fn iamf_help(program: &Path) -> Result<String> {
             program.display()
         )));
     }
-    Ok(help.into_owned())
+    Ok(help)
 }
 
 /// Whether an `iamf --help` offers Matroska output.
@@ -782,7 +773,7 @@ fn offers(help: &str, flag: &str) -> bool {
 /// of separation are not spent to learn it at the end.
 pub fn require_iamf(config: &Config, encoder: Encoder) -> Result<PathBuf> {
     let program = tools::require(config, Tool::Harlettizer)?;
-    let help = iamf_help(&program)?;
+    let help = iamf_help(&program, HELP)?;
     iamf_mode(&program, &help, encoder)?;
     Ok(program)
 }
@@ -851,17 +842,10 @@ pub fn require(config: &Config, job: &Job, encoder: Encoder) -> Result<()> {
 /// overlay would be found out at the encode, as the other formats' commands
 /// are not.
 fn overlays(program: &Path) -> Result<()> {
-    let out = crate::run::command(program)
-        .args(["encode", "--help"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::io(program, e))?;
-    let lacks = if !out.status.success() {
-        "it has no `encode` command"
-    } else if !offers(&String::from_utf8_lossy(&out.stdout), "--overlay") {
-        "its `encode` has no --overlay"
-    } else {
-        return Ok(());
+    let lacks = match help(program, "encode", HELP)? {
+        None => "it has no `encode` command",
+        Some(help) if !offers(&help, "--overlay") => "its `encode` has no --overlay",
+        Some(_) => return Ok(()),
     };
     Err(Error::msg(format!(
         "`{}`: {} — {lacks}; encoder: hz needs a harlettizer that overlays the voices",
@@ -1229,11 +1213,11 @@ impl Audio {
     }
 }
 
-/// What this harlettizer's `encode` can be passed. Asked of the binary
+/// What this harlettizer's command can be passed. Asked of the binary
 /// rather than inferred from a version: it is what the binary says it takes
 /// that decides.
 #[derive(Debug, Clone, Copy, Default)]
-struct Takes {
+pub(crate) struct Takes {
     /// A master's waveforms from their own files.
     mono: bool,
     /// Where to list the passages past a bound.
@@ -1242,16 +1226,20 @@ struct Takes {
 
 impl Takes {
     fn of(program: &Path) -> Self {
-        let help = crate::run::command(program)
-            .args(["encode", "--help"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default();
-        Self {
+        Self::asked(program, Encoder::Hz, HELP).unwrap_or_default()
+    }
+
+    /// For the command that writes `encoder`'s tracks.
+    pub(crate) fn asked(program: &Path, encoder: Encoder, within: Duration) -> Result<Self> {
+        let help = match encoder {
+            Encoder::Hz => help(program, "encode", within)?.unwrap_or_default(),
+            Encoder::Iamf | Encoder::IamfBed => iamf_help(program, within)?,
+            _ => render_help(program, encoder, within)?,
+        };
+        Ok(Self {
             mono: help.contains("--mono-prefix"),
             passages: help.contains(PASSAGES),
-        }
+        })
     }
 }
 

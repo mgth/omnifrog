@@ -12,17 +12,19 @@
 //! are, is still found out at the encode.
 
 use crate::config::{Config, Track};
-use crate::run::{self, Cut};
+use crate::encode::{self, Takes};
+use crate::run;
 use crate::tools::{self, Tool};
-use crate::{Error, Result, encode};
-use std::fs::{self, File};
+use crate::{Error, Result};
+use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// How long the encoder may take to answer; it takes some 20 ms.
+/// How long the encoder may take to answer each question; it takes some
+/// 20 ms.
 const WITHIN: Duration = Duration::from_secs(5);
 
 /// The master that is not there.
@@ -71,11 +73,13 @@ fn ask(config: &Config, track: Track, options: &str, within: Duration) -> Result
         Err(why) => return Ok(Verdict::Refused(why.to_string())),
     };
     let program = tools::require(config, Tool::Harlettizer)?;
+    // Asked once, and as patiently: a program can hang here too.
+    let takes = Takes::asked(&program, track.encoder, within)?;
     let dir = Empty::new()?;
     let end = |options: &[String]| {
         let header = dir.0.join(MISSING);
-        let command = encode::command_for(&program, track, options, &header, &dir.0)?;
-        End::of(command, &dir.0.join("said"), within)
+        let command = encode::command_for(&program, takes, track, options, &header, &dir.0);
+        End::of(command, within)
     };
     let without = end(&[])?;
     if without.code == Some(0) || !without.last().contains(MISSING) {
@@ -102,31 +106,12 @@ struct End {
 }
 
 impl End {
-    /// `said` is a file, which nothing the encoder leaves running can hold
-    /// open against whoever reads it.
-    fn of(mut command: Command, said: &Path, within: Duration) -> Result<Self> {
-        let program = PathBuf::from(command.get_program());
-        let failed = |e| Error::io(&program, e);
-        let file = File::create(said).map_err(|e| Error::io(said, e))?;
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(file)
-            .spawn()
-            .map_err(|e| Error::msg(format!("{}: {}", program.display(), run::start_error(&e))))?;
-        let status = match run::watch(&mut child, None, Some(within), None).map_err(failed)? {
-            Ok(status) => status,
-            Err(Cut::TimedOut) => {
-                let seconds = within.as_secs_f64();
-                return Err(Error::msg(format!("no answer within {seconds} s")));
-            }
-            Err(cut) => return Err(Error::msg(cut.describe())),
-        };
-        let bytes = fs::read(said).map_err(|e| Error::io(said, e))?;
+    fn of(command: Command, within: Duration) -> Result<Self> {
+        let answer = run::answer(command, within)?;
         Ok(Self {
-            code: status.code(),
-            status: status.to_string(),
-            said: String::from_utf8_lossy(&bytes).trim().to_string(),
+            code: answer.status.code(),
+            status: answer.status.to_string(),
+            said: answer.stderr.trim().to_string(),
         })
     }
 
@@ -175,6 +160,7 @@ mod tests {
     use super::*;
     use crate::config::{Encoder, IamfCodec};
     use crate::fake::Tools;
+    use std::path::Path;
 
     /// harlettizer 0.2.0 in what it says of these command lines.
     const SAYS: &str = r#"case "$*" in *--help*) echo "--out <OUT>  .mka"
@@ -259,7 +245,7 @@ exit 1"#;
         let started = std::time::Instant::now();
         let slow = ask(&config, track, "--slow", Duration::from_millis(1500)).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(20));
-        assert_eq!(slow.to_string(), "no answer within 1.5 s");
+        assert!(slow.to_string().ends_with(": no answer within 1.5 s"));
         for (n, body) in ["exit 0", "exit 1", "echo a missing library >&2; exit 1"]
             .into_iter()
             .enumerate()
@@ -273,6 +259,48 @@ exit 1"#;
         config.tools.harlettizer = Some(tools.dir().join("nowhere"));
         let verdict = options(&config, track, "--drc auto");
         assert!(matches!(verdict, Verdict::Unknown(_)), "{verdict:?}");
+    }
+
+    /// What each command takes is asked first, and as patiently; the answer
+    /// serves both runs that follow.
+    #[test]
+    fn an_encoder_that_hangs_on_its_help_is_not_waited_for() {
+        let tools = Tools::new("judge-help");
+        let seen = tools.dir().join("seen");
+        let hangs = with(&tools, "case \"$*\" in *--help*) sleep 30 ;; esac");
+        let mut answers = Config::default();
+        let body = format!("echo \"$*\" >> '{}'\n{SAYS}", seen.display());
+        answers.tools.harlettizer = Some(tools.script("answers", &body));
+        for encoder in [
+            Encoder::Hz,
+            Encoder::Joc,
+            Encoder::Dtsx,
+            Encoder::Iamf,
+            Encoder::IamfBed,
+        ] {
+            let started = std::time::Instant::now();
+            let why = ask(
+                &hangs,
+                encoder.into(),
+                "--curves",
+                Duration::from_millis(300),
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
+            let why = why.unwrap_err().to_string();
+            assert!(
+                why.ends_with("no answer within 0.3 s"),
+                "{encoder:?}: {why}"
+            );
+
+            let _ = fs::remove_file(&seen);
+            assert_eq!(
+                options(&answers, encoder.into(), "--curves"),
+                Verdict::Taken
+            );
+            let seen = fs::read_to_string(&seen).unwrap();
+            let helps = seen.lines().filter(|line| line.contains("--help")).count();
+            assert_eq!((helps, seen.lines().count()), (1, 3), "{seen}");
+        }
     }
 
     /// Everything the encoder is told to write is in a directory of its

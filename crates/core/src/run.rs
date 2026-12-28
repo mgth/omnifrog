@@ -123,6 +123,58 @@ pub fn watch(
     }
 }
 
+/// How a program that was asked something ended, and what it said.
+pub struct Answer {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run `command`, which is only asked something, and hand over its answer:
+/// an error when it does not start, and when it, or what it started and
+/// left with its outputs, is not done `within` this time.
+pub fn answer(mut command: Command, within: Duration) -> Result<Answer> {
+    let program = std::path::PathBuf::from(command.get_program());
+    let until = Instant::now() + within;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::msg(format!("{}: {}", program.display(), start_error(&e))))?;
+    // Read apart: a read cannot be given up, but whoever waits for it can.
+    fn all(mut from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+        let (read, there) = mpsc::channel();
+        thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = from.read_to_end(&mut said);
+            let _ = read.send(String::from_utf8_lossy(&said).into_owned());
+        });
+        there
+    }
+    let stdout = all(child.stdout.take().expect("piped"));
+    let stderr = all(child.stderr.take().expect("piped"));
+    let left = || until.saturating_duration_since(Instant::now());
+    let said = stdout
+        .recv_timeout(left())
+        .and_then(|stdout| Ok((stdout, stderr.recv_timeout(left())?)));
+    let within_what_is_left = if said.is_ok() { left() } else { Duration::ZERO };
+    let ended = watch(&mut child, None, Some(within_what_is_left), None)
+        .map_err(|e| Error::io(&program, e))?;
+    match (said, ended) {
+        (Ok((stdout, stderr)), Ok(status)) => Ok(Answer {
+            status,
+            stdout,
+            stderr,
+        }),
+        _ => Err(Error::msg(format!(
+            "{}: no answer within {} s",
+            program.display(),
+            within.as_secs_f64()
+        ))),
+    }
+}
+
 /// A command for `program`, as every program this crate starts is made.
 ///
 /// On Windows a console program started by one without a console — the
@@ -442,5 +494,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ended, Err(Cut::TimedOut));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_not_waited_for_past_its_time() {
+        let ask = |script: &str, within: f64| {
+            let mut sh = super::command("sh");
+            sh.args(["-c", script]);
+            let started = Instant::now();
+            let said = answer(sh, Duration::from_secs_f64(within));
+            assert!(started.elapsed() < Duration::from_secs(10), "{script}");
+            said
+        };
+        let said = ask("echo out; echo err >&2; exit 3", 60.0).unwrap();
+        assert_eq!((&*said.stdout, &*said.stderr), ("out\n", "err\n"));
+        assert_eq!(said.status.code(), Some(3));
+        // More than a pipe holds, on both.
+        let long = "head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero";
+        let said = ask(long, 60.0).unwrap();
+        assert_eq!((said.stdout.len(), said.stderr.len()), (300_000, 300_000));
+        for silent in [
+            "sleep 30",
+            // Its outputs closed, and what it left holding them.
+            "exec >&- 2>&-; sleep 30",
+            "sleep 30 & echo out",
+        ] {
+            let why = ask(silent, 0.3).err().unwrap().to_string();
+            assert_eq!(why, "sh: no answer within 0.3 s", "{silent}");
+        }
+        let none = answer(super::command("no-such-program"), Duration::from_secs(1));
+        assert!(none.is_err_and(|why| why.to_string().starts_with("no-such-program: ")));
     }
 }
