@@ -280,7 +280,7 @@ fn run_logged(
     // refuse what its own checks let start.
     if from.is_some_and(|from| from <= Step::Encode) {
         for encoder in to_encode(&job) {
-            encode::require(config, encoder)?;
+            encode::require(config, &job, encoder)?;
         }
     }
     job.save()?;
@@ -2171,6 +2171,54 @@ exit 1"#,
         assert_eq!(said, ["film", "remux", "remux"]);
     }
 
+    /// A decoder the configuration names and that is not there: the run
+    /// stops at its probe, with the path, and is not carried on to be told
+    /// that its film has no spatial track.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_configured_decoder_is_not_there_is_told_so() {
+        let mut fakes = Fakes::new("decoder-gone");
+        let gone = fakes.tools.dir().join("gone");
+        fakes.config.tools.harletty = Some(gone.clone());
+        let film = fakes.film("new.mkv");
+        let (said, result) = fakes.run(std::slice::from_ref(&film));
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("`harletty` is configured as"), "{why}");
+        assert!(why.contains(&gone.display().to_string()), "{why}");
+        assert!(why.contains("which does not exist"), "{why}");
+        assert!(!why.contains("spatial"), "{why}");
+        assert_eq!(said, ["film"], "{why}");
+        assert!(!Job::directory(&fakes.config, &film.source).exists());
+    }
+
+    /// A work directory Dee cannot open stops a run that has a Dee stream
+    /// to make before anything of it runs, be the film separated already or
+    /// new, and nothing on disk changes: not after the separation, at the
+    /// encode.
+    #[cfg(unix)]
+    #[test]
+    fn a_dee_run_in_a_work_directory_dee_cannot_open_is_refused_before_it_starts() {
+        let mut fakes = Fakes::new("dee-work-dir");
+        fakes.config.work_dir = Some(fakes.tools.dir().join("trávail"));
+        fakes.config.tools.dee = Some(fakes.tools.script("dee", "exit 1"));
+        let separated = fakes.film("separated.mkv");
+        let new = fakes.film("new.mkv");
+        let job = fakes.separated(&separated);
+        let before = fs::read_to_string(job.manifest_path()).unwrap();
+        for film in [&separated, &new] {
+            let (said, result) = fakes.run(&[Options {
+                encoders: Some(Encoder::Dee.into()),
+                ..film.clone()
+            }]);
+            let why = result.unwrap_err().to_string();
+            assert!(why.contains("Dee cannot open a path"), "{why}");
+            assert!(why.contains("trávail") && why.contains("work_dir"), "{why}");
+            assert_eq!(said, ["film"], "{why}");
+        }
+        assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
+        assert!(!Job::directory(&fakes.config, &new.source).exists());
+    }
+
     /// Every tool an encoder needs, not there or not a program: a run with
     /// a stream to make with it is refused before anything of it runs, be
     /// it separated already or new, and nothing on disk changes.
@@ -2215,7 +2263,7 @@ exit 127"#,
                 "harlettizer",
                 harlettizer,
                 &gone,
-                "not configured",
+                "which does not exist",
             ),
             (
                 Encoder::Hz,
@@ -2245,12 +2293,12 @@ exit 127"#,
                 &failing,
                 "it has no `encode` command",
             ),
-            (Encoder::Dee, "dee", dee, &gone, "not configured"),
+            (Encoder::Dee, "dee", dee, &gone, "which does not exist"),
             (Encoder::Dee, "dee", dee, &library, "a library"),
             // Dee is not started to be asked anything: a native one
             // without the permission to run is seen as it is.
             (Encoder::Dee, "dee", dee, &text, "not executable"),
-            (Encoder::Dee, "wine", wine, &gone, "not configured"),
+            (Encoder::Dee, "wine", wine, &gone, "which does not exist"),
             (Encoder::Dee, "wine", wine, &text, "cannot start"),
             // A Wine that starts and fails, its loader missing.
             (Encoder::Dee, "wine", wine, &broken, "no loader"),

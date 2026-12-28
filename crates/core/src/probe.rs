@@ -217,19 +217,29 @@ impl Media {
     }
 }
 
+/// The decoder that tells a plain track from a spatial one, `None` when
+/// there is none on this machine: the probe then goes without. One the
+/// configuration names and that is not there is another matter — the user
+/// has a decoder in mind, and a film probed without it would be taken for
+/// one with no spatial track.
+fn decoder(config: &Config) -> Result<Option<std::path::PathBuf>> {
+    match tools::require(config, Tool::Harletty) {
+        Ok(decoder) => Ok(Some(decoder)),
+        Err(Error::ToolMissing { .. }) => Ok(None),
+        Err(why) => Err(why),
+    }
+}
+
 /// Everything about `path`: `ffprobe` for the streams, then the decoder for
 /// the tracks that could carry a scene. `progress` receives one message per
 /// track asked.
 pub fn media(config: &Config, path: &Path, progress: Progress) -> Result<Media> {
     let mut media = streams(config, path)?;
-    let decoder = match tools::find(config, Tool::Harletty) {
-        Some(decoder) => decoder,
-        None => {
-            progress(Event::message(
-                "harletty is not installed: no track can be told plain from spatial",
-            ));
-            return Ok(media);
-        }
+    let Some(decoder) = decoder(config)? else {
+        progress(Event::message(
+            "harletty is not installed: no track can be told plain from spatial",
+        ));
+        return Ok(media);
     };
     let ffmpeg = tools::require(config, Tool::Ffmpeg)?;
     for track in &mut media.audio {
@@ -645,6 +655,33 @@ mod tests {
         let spatial = report.spatial.unwrap();
         assert_eq!(spatial.label, "DTS:X-7.1.4+5");
         assert_eq!(spatial.objects, Some(5));
+    }
+
+    /// A decoder the configuration names and that is not there stops the
+    /// probe with its path, where one nobody configured is only gone
+    /// without.
+    #[test]
+    fn a_configured_decoder_that_is_not_there_stops_the_probe() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrog-probe-decoder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = Config::default();
+        for (path, what) in [
+            (dir.join("gone"), "which does not exist"),
+            (dir.clone(), "which is not a file"),
+        ] {
+            config.tools.harletty = Some(path.clone());
+            let why = decoder(&config).unwrap_err().to_string();
+            assert!(why.contains("`harletty` is configured as"), "{why}");
+            assert!(why.contains(&path.display().to_string()), "{why}");
+            assert!(why.ends_with(what), "{why}");
+        }
+        let there = dir.join("harletty");
+        std::fs::write(&there, "").unwrap();
+        config.tools.harletty = Some(there.clone());
+        assert_eq!(decoder(&config).unwrap(), Some(there));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
