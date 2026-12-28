@@ -3,7 +3,9 @@
 
 use crate::child::{Heard, Running};
 use crate::task::{Reply, Request};
-use egui::{Color32, RichText, Ui};
+use crate::theme::{self, icon, palette};
+use egui::{Label, RichText, Ui};
+use omnifrog_core::doctor::Status;
 use omnifrog_core::job::Step;
 use omnifrog_core::progress::{self, Event, Unit};
 use std::collections::VecDeque;
@@ -79,6 +81,8 @@ pub struct Run {
     /// whichever step it is reported in.
     ahead: Vec<(usize, Fraction)>,
     pub log: VecDeque<String>,
+    /// How high what is under the panel's head was when last drawn.
+    height: f32,
 }
 
 impl Run {
@@ -117,6 +121,7 @@ impl Run {
             fraction: None,
             ahead: Vec::new(),
             log: VecDeque::new(),
+            height: 0.0,
         }
     }
 
@@ -341,152 +346,193 @@ impl Run {
             .map(|(_, f)| f.value.unwrap_or(0.0))
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.strong(&self.title);
-            let elapsed = match &self.ending {
-                Some((_, took)) => *took,
-                None => self.started.elapsed(),
-            };
-            ui.weak(clock(elapsed));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.active() {
-                    let label = if self.stopping { "Stopping…" } else { "Stop" };
-                    if ui
-                        .add_enabled(!self.stopping, egui::Button::new(label))
-                        .on_hover_text("Stop the worker and everything it started; a run picks up where it was next time")
-                        .clicked()
-                    {
-                        self.stop();
-                    }
-                }
-            });
-        });
+    /// The panel; whether the user put an ended task away.
+    pub fn ui(&mut self, ui: &mut Ui) -> bool {
+        let dismissed = self.head(ui);
+        // Under the head, which stays: a command that failed may end on more
+        // lines than the window has. The panel grows for them as far as a
+        // part of the window, and the rest is scrolled to.
+        let room = ui.available_height();
+        let most = ui.ctx().content_rect().height() * 0.4;
+        let body = egui::ScrollArea::vertical()
+            .id_salt("run-body")
+            // The least it takes is what makes the panel grow.
+            .min_scrolled_height(self.height.min(most))
+            .max_height(room.max(self.height.min(most)))
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.body(ui, room));
+        self.height = body.content_size.y;
+        dismissed
+    }
 
+    /// The steps, the bars, how it ended and the log, which takes what is
+    /// left of `room`.
+    fn body(&self, ui: &mut Ui, room: f32) {
+        let top = ui.cursor().top();
         if self.kind == Kind::Dub {
             self.steps_ui(ui);
         }
-
-        if let Some(f) = &self.fraction {
-            let mut bar =
-                egui::ProgressBar::new(f.value.unwrap_or(0.0) as f32).text(match f.value {
-                    Some(v) => {
-                        let mut t = format!("{} · {:.0} %", f.text, v * 100.0);
-                        if let Some(left) = time_left(f, v) {
-                            t.push_str(&format!(" · about {} left", clock(left)));
-                        }
-                        t
+        self.bars(ui);
+        self.outcome(ui);
+        let count = match self.log.len() {
+            0 => String::new(),
+            n => format!("{n} lines"),
+        };
+        theme::fold(ui, egui::Id::new("run-log"), "Log", &count, |ui| {
+            let left = room - (ui.cursor().top() - top);
+            egui::ScrollArea::vertical()
+                .max_height(left.max(120.0))
+                .stick_to_bottom(true)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        ui.label(RichText::new(line).monospace().size(11.5));
                     }
-                    None => f.text.clone(),
                 });
-            if f.value.is_none() {
-                bar = bar.animate(true);
-            }
-            ui.add(bar);
-        } else if self.active() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(self.log.back().map(String::as_str).unwrap_or("starting…"));
+        });
+    }
+
+    /// What runs, for how long, and the button that ends it or, once it
+    /// has ended, puts it away.
+    fn head(&mut self, ui: &mut Ui) -> bool {
+        let p = palette(ui);
+        let elapsed = match &self.ending {
+            Some((_, took)) => *took,
+            None => self.started.elapsed(),
+        };
+        let (mut stop, mut dismissed) = (false, false);
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                match &self.ending {
+                    None => ui.add(egui::Spinner::new().size(16.0).color(p.accent)),
+                    Some((Ending::Done(_), _)) => theme::status(ui, Status::Ok),
+                    Some((Ending::Failed(_), _)) => theme::status(ui, Status::Missing),
+                    Some((Ending::Stopped, _)) => theme::status(ui, Status::Warning),
+                };
+                ui.label(theme::title(&self.title).size(14.5).color(p.strong));
+            },
+            |ui| {
+                if self.active() {
+                    let label = if self.stopping { "Stopping…" } else { "Stop" };
+                    stop = ui
+                        .add_enabled(
+                            !self.stopping,
+                            egui::Button::new(theme::with_icon(icon::STOP, label)),
+                        )
+                        .on_hover_text(
+                            "Stop the worker and everything it started; a run picks up where it \
+                             was next time",
+                        )
+                        .clicked();
+                } else {
+                    dismissed = ui
+                        .add(egui::Button::new(icon::X).frame(false))
+                        .on_hover_text("close this panel")
+                        .clicked();
+                }
+                ui.label(RichText::new(clock(elapsed)).color(p.muted))
+                    .on_hover_text("the time it has taken");
+            },
+        );
+        if stop {
+            self.stop();
+        }
+        dismissed
+    }
+
+    fn bars(&self, ui: &mut Ui) {
+        let p = palette(ui);
+        if let Some(f) = &self.fraction {
+            let far = f.value.map_or(String::new(), |v| {
+                let mut far = format!("{:.0} %", v * 100.0);
+                if let Some(left) = time_left(f, v) {
+                    far.push_str(&format!(" · about {} left", clock(left)));
+                }
+                far
             });
+            theme::progress(ui, &f.text, &far, f.value);
+        } else if self.active() {
+            let last = self.log.back().map_or("starting…", String::as_str);
+            ui.add(Label::new(RichText::new(last).color(p.muted)).truncate());
         }
         // Each step started early, as a bar of its own under the step's:
         // the work goes on side by side, and so do the bars.
         for (of, f) in &self.ahead {
             let now = self.step.map_or(1, |now| now + 1);
-            let text = match f.value {
-                Some(v) => format!("{}. {} · {:.0} %", of + 1, f.text, v * 100.0),
-                None => format!("{}. {}", of + 1, f.text),
-            };
-            let mut bar = egui::ProgressBar::new(f.value.unwrap_or(0.0) as f32).text(text);
-            if f.value.is_none() {
-                bar = bar.animate(true);
-            }
-            ui.add(bar).on_hover_text(format!(
-                "step {} started while step {now} runs: it keeps pace with it, and carries on \
-                 as its own step from where it got to",
-                of + 1
-            ));
+            let far = f
+                .value
+                .map_or(String::new(), |v| format!("{:.0} %", v * 100.0));
+            theme::progress(ui, &format!("{}. {}", of + 1, f.text), &far, f.value).on_hover_text(
+                format!(
+                    "step {} started while step {now} runs: it keeps pace with it, and carries \
+                     on as its own step from where it got to",
+                    of + 1
+                ),
+            );
         }
         if let (Some(overall), true) = (self.overall(), self.active()) {
-            ui.add(
-                egui::ProgressBar::new(overall as f32)
-                    .desired_height(6.0)
-                    .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.6)),
-            )
-            .on_hover_text(format!(
+            let far = format!("{:.0} %", overall * 100.0);
+            theme::progress(ui, "The whole run", &far, Some(overall)).on_hover_text(format!(
                 "the whole run, about {:.0} % (the separations weigh the most)",
                 overall * 100.0
             ));
         }
+    }
 
+    /// How it ended, with the tracks it wrote.
+    fn outcome(&self, ui: &mut Ui) {
         match &self.ending {
             Some((Ending::Done(outputs), _)) => {
-                // The first track beside the tick, as one always was; the
-                // others of a run that wrote several, each on its line.
-                let track = |ui: &mut Ui, output: &PathBuf| {
-                    ui.label(output.display().to_string());
-                    if ui.small_button("Show in folder").clicked() {
-                        reveal(output);
-                    }
-                };
-                ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(90, 190, 110), "✔ Done");
-                    if let Some(output) = outputs.first() {
-                        track(ui, output);
-                    }
-                });
-                for output in outputs.iter().skip(1) {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::from_rgb(90, 190, 110), "✔");
-                        track(ui, output);
-                    });
+                if outputs.is_empty() {
+                    theme::state(ui, Status::Ok, "Done");
+                }
+                for output in outputs {
+                    let path = output.display().to_string();
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| {
+                            theme::status(ui, Status::Ok).on_hover_text("Done");
+                            ui.label(&path).on_hover_text(&path);
+                        },
+                        |ui| {
+                            let show = theme::with_icon(icon::FOLDER_OPEN, "Show in folder");
+                            if ui.button(show).clicked() {
+                                reveal(output);
+                            }
+                        },
+                    );
                 }
             }
             Some((Ending::Failed(error), _)) => {
-                ui.colored_label(Color32::from_rgb(230, 90, 80), format!("✖ {error}"));
+                ui.label(RichText::new(error).color(palette(ui).error));
             }
             Some((Ending::Stopped, _)) => {
-                ui.colored_label(
-                    Color32::from_rgb(220, 170, 60),
-                    "Stopped. Starting the same run again picks up at the step it was in.",
+                ui.label(
+                    RichText::new(
+                        "Stopped. Starting the same run again picks up at the step it was in.",
+                    )
+                    .color(palette(ui).warn),
                 );
             }
             None => {}
         }
-
-        egui::CollapsingHeader::new("Log")
-            .id_salt("run-log")
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(ui.available_height().max(120.0))
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.label(RichText::new(line).monospace().size(11.5));
-                        }
-                    });
-            });
     }
 
     fn steps_ui(&self, ui: &mut Ui) {
+        let p = palette(ui);
         ui.horizontal_wrapped(|ui| {
             for (i, step) in Step::ALL.iter().enumerate() {
                 let (mark, color) = match (self.step, self.first_step) {
                     _ if matches!(self.ending, Some((Ending::Done(_), _))) => {
-                        ("✔", Color32::from_rgb(90, 190, 110))
+                        (icon::CHECK_CIRCLE, p.ok)
                     }
-                    (_, Some(first)) if i < first => ("✔", ui.visuals().weak_text_color()),
-                    (Some(now), _) if i < now => ("✔", Color32::from_rgb(90, 190, 110)),
-                    (Some(now), _) if i == now && self.active() => {
-                        ("▶", ui.visuals().selection.stroke.color)
-                    }
-                    (Some(now), _) if i == now => ("✖", Color32::from_rgb(230, 90, 80)),
-                    _ if self.active() && self.early(i).is_some() => {
-                        ("▶", ui.visuals().selection.stroke.color)
-                    }
-                    _ => ("○", ui.visuals().weak_text_color()),
+                    (_, Some(first)) if i < first => (icon::CHECK_CIRCLE, p.muted),
+                    (Some(now), _) if i < now => (icon::CHECK_CIRCLE, p.ok),
+                    (Some(now), _) if i == now && self.active() => (icon::PLAY, p.accent),
+                    (Some(now), _) if i == now => (icon::X_CIRCLE, p.error),
+                    _ if self.active() && self.early(i).is_some() => (icon::PLAY, p.accent),
+                    _ => (icon::CIRCLE, p.muted),
                 };
                 let mut text = format!("{mark} {}. {}", i + 1, step.label());
                 if let Some(took) = self.time_of(i) {
@@ -494,12 +540,14 @@ impl Run {
                 } else if let (Some(early), true) = (self.early(i), self.active()) {
                     text.push_str(&format!(" · {:.0} %", early * 100.0));
                 }
+                let small = 12.5;
                 let label = if Some(i) == self.step && self.active() {
-                    RichText::new(text).color(color).strong()
+                    theme::title(text).size(small).color(color)
                 } else {
-                    RichText::new(text).color(color)
+                    RichText::new(text).size(small).color(color)
                 };
-                let response = ui.label(label);
+                // A step stays whole on its line.
+                let response = ui.add(Label::new(label).extend());
                 if Some(i) == self.step && self.active() {
                     response.on_hover_text(format!(
                         "in this step for {}",
@@ -523,7 +571,7 @@ impl Run {
                     });
                 }
                 if i + 1 < Step::ALL.len() {
-                    ui.weak("›");
+                    ui.label(RichText::new(icon::CARET_RIGHT).size(11.0).color(p.muted));
                 }
             }
         });
@@ -544,6 +592,17 @@ impl Run {
             _ => None,
         }
     }
+}
+
+/// The run's panel, at the bottom of the window; its inner value is whether
+/// the user put an ended task away.
+pub fn shown(ui: &mut Ui, run: &mut Run) -> egui::InnerResponse<bool> {
+    egui::Panel::bottom("run")
+        .resizable(true)
+        .default_size(190.0)
+        .min_size(90.0)
+        .frame(theme::bar(ui))
+        .show(ui, |ui| run.ui(ui))
 }
 
 /// The time left at the rate this fraction has gone since it started.
@@ -586,6 +645,172 @@ pub fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The run's panel at the bottom of a window of this size, with these
+    /// events: the lines of text that can be read, and where it starts.
+    fn panel(
+        ctx: &egui::Context,
+        run: &mut Run,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (Vec<String>, f32) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut top = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            top = shown(ui, run).response.rect.top();
+        });
+        output.textures_delta.clear();
+        let mut seen = Vec::new();
+        for shape in &output.shapes {
+            let egui::Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            let clip = shape.clip_rect.intersect(screen);
+            for row in &text.galley.rows {
+                if clip.contains_rect(row.rect().translate(text.pos.to_vec2())) {
+                    seen.push(row.text());
+                }
+            }
+        }
+        (seen, top)
+    }
+
+    fn sees(seen: &[String], what: &str) -> bool {
+        seen.iter().any(|text| text.contains(what))
+    }
+
+    /// The panel grows for all a run shows, up to the log's line: every bar
+    /// while it works, every track once it is done.
+    #[test]
+    fn the_panel_grows_for_what_a_run_shows() {
+        use egui::vec2;
+        let fraction = |what: &str| Event::Fraction {
+            what: what.into(),
+            done: 3,
+            total: Some(14),
+            unit: Unit::Items,
+        };
+        for size in [vec2(760.0, 560.0), vec2(1040.0, 820.0)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut run = Run::new(Kind::Dub, "the film");
+            run.event(step(1));
+            run.event(fraction("elements extracted"));
+            run.event(fraction(Step::ALL[1].label()));
+            let settled = |run: &mut Run| {
+                for _ in 0..5 {
+                    panel(&ctx, run, size, Vec::new());
+                }
+                panel(&ctx, run, size, Vec::new())
+            };
+            let (seen, _) = settled(&mut run);
+            for what in ["elements extracted", "The whole run", "Log"] {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+            let tracks = ["hz", "joc", "iamf", "iamf-opus96"];
+            let outputs = tracks.map(|track| format!("/films/film-{track}.mka").into());
+            run.finish(Ending::Done(outputs.to_vec()), Instant::now());
+            let (seen, _) = settled(&mut run);
+            for what in tracks.iter().copied().chain(["Log"]) {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+        }
+    }
+
+    /// A panel left short by a small task, or by a run that has only just
+    /// started, is no shorter for the run that follows in the same window.
+    #[test]
+    fn a_short_panel_grows_again_for_the_next_run() {
+        use egui::vec2;
+        for size in [vec2(760.0, 560.0), vec2(1040.0, 820.0)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let settled = |run: &mut Run| {
+                for _ in 0..5 {
+                    panel(&ctx, run, size, Vec::new());
+                }
+                panel(&ctx, run, size, Vec::new()).0
+            };
+            let mut setup = Run::new(Kind::Setup, "Setting up");
+            settled(&mut setup);
+            setup.finish(Ending::Done(Vec::new()), Instant::now());
+            settled(&mut setup);
+            let mut run = Run::new(Kind::Dub, "the film");
+            settled(&mut run);
+            run.event(step(1));
+            settled(&mut run);
+            run.event(Event::Fraction {
+                what: "elements extracted".into(),
+                done: 3,
+                total: Some(14),
+                unit: Unit::Items,
+            });
+            let seen = settled(&mut run);
+            for what in ["elements extracted", "The whole run", "Log"] {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+            let output = PathBuf::from("/films/film.mka");
+            run.finish(Ending::Done(vec![output]), Instant::now());
+            let seen = settled(&mut run);
+            for what in ["/films/film.mka", "Show in folder", "Log"] {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+        }
+    }
+
+    /// The last lines of a command that failed can be more than the window
+    /// holds: the head stays in view, the panel leaves room for the tab, and
+    /// the end of the error and the log are scrolled to.
+    #[test]
+    fn a_long_error_is_scrolled_under_the_head() {
+        use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, pos2, vec2};
+        for size in [vec2(760.0, 560.0), vec2(1040.0, 820.0)] {
+            for log_open in [false, true] {
+                let ctx = egui::Context::default();
+                theme::install(&ctx);
+                theme::set_open(&ctx, egui::Id::new("run-log"), log_open);
+                let mut run = Run::new(Kind::Dub, "the film");
+                run.event(step(5));
+                for i in 0..200 {
+                    run.push_log(format!("logged {i}"));
+                }
+                let lines: Vec<_> = (1..=40).map(|i| format!("error line {i}")).collect();
+                run.finish(Ending::Failed(lines.join("\n")), Instant::now());
+                for _ in 0..5 {
+                    panel(&ctx, &mut run, size, Vec::new());
+                }
+                let (seen, _) = panel(&ctx, &mut run, size, Vec::new());
+                assert!(sees(&seen, "the film") && sees(&seen, icon::X), "{seen:?}");
+                assert!(sees(&seen, "error line 1"), "{seen:?}");
+                // Down over the error, a little at a time.
+                let mut all = Vec::new();
+                let (mut last, mut top) = (Vec::new(), 0.0);
+                for _ in 0..80 {
+                    let down = vec![
+                        Event::PointerMoved(pos2(size.x / 2.0, size.y - 60.0)),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: vec2(0.0, -60.0),
+                            phase: TouchPhase::Move,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ];
+                    (last, top) = panel(&ctx, &mut run, size, down);
+                    all.extend(last.clone());
+                }
+                assert!(sees(&all, "error line 40"), "{size:?} {all:?}");
+                assert!(sees(&all, "Log"), "{size:?} {all:?}");
+                assert_eq!(sees(&all, "logged 199"), log_open, "{size:?}");
+                assert!(sees(&last, "the film") && sees(&last, icon::X), "{last:?}");
+                assert!(top > size.y * 0.4, "the panel starts at {top} of {size:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_new_file_resets_the_step_bars() {
@@ -716,6 +941,7 @@ mod tests {
     #[test]
     fn the_panel_draws_in_every_state() {
         let ctx = egui::Context::default();
+        theme::install(&ctx);
         let mut runs = vec![Run::new(Kind::Dub, "film"), Run::new(Kind::Setup, "setup")];
         runs[0].event(took(1, 893.4, true));
         runs[0].event(step(2));
@@ -736,7 +962,9 @@ mod tests {
         failed.finish(Ending::Failed("no network".into()), Instant::now());
         runs.push(failed);
         for run in &mut runs {
-            let mut output = ctx.run_ui(Default::default(), |ui| run.ui(ui));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                run.ui(ui);
+            });
             // No renderer takes the font atlas here.
             output.textures_delta.clear();
         }

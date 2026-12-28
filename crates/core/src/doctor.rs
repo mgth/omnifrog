@@ -104,18 +104,11 @@ pub fn run(config: &Config) -> Vec<Check> {
     let override_broken = rocm.is_some_and(|report| report.broken.is_some());
 
     let work = config.work_dir();
-    checks.push(check(
-        "work dir",
-        if work.is_dir() || work.parent().is_some_and(|p| p.is_dir()) {
-            Status::Ok
-        } else {
-            Status::Warning
-        },
-        match (work.is_dir(), work.to_str().is_some_and(|s| s.is_ascii())) {
-            (true, true) => work.display().to_string(),
-            (true, false) => format!("{} (not ASCII: Dee cannot use it)", work.display()),
-            (false, _) => format!("{} (will be created)", work.display()),
-        },
+    checks.push(work_dir(
+        &work,
+        work.is_dir(),
+        work.parent().is_some_and(|p| p.is_dir()),
+        config.encoders.contains(Encoder::Dee),
     ));
 
     for tool in tools::Tool::here() {
@@ -224,6 +217,27 @@ pub fn run(config: &Config) -> Vec<Check> {
         Err(e) => checks.push(check("catalogue", Status::Missing, e.to_string())),
     }
     checks
+}
+
+/// The jobs' directory: `there` already, or to be created in a `parent` that
+/// is, and one Dee can open when the configuration encodes with it (`dee`).
+fn work_dir(work: &Path, there: bool, parent: bool, dee: bool) -> Check {
+    let plain = work.to_str().is_some_and(|s| s.is_ascii());
+    let note = match (there, plain) {
+        (true, true) => "",
+        (true, false) => " (not ASCII: Dee cannot use it)",
+        (false, true) => " (will be created)",
+        (false, false) => " (will be created; not ASCII: Dee cannot use it)",
+    };
+    check(
+        "work dir",
+        if (there || parent) && (plain || !dee) {
+            Status::Ok
+        } else {
+            Status::Warning
+        },
+        format!("{}{note}", work.display()),
+    )
 }
 
 /// Where an external program is, and whether it starts: a file found is not
@@ -427,6 +441,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A directory Dee cannot open is a warning when a run would use Dee: it
+    /// is refused at the encode, and what is fine is folded in the window.
+    #[test]
+    fn a_work_directory_dee_cannot_open_is_a_warning_with_dee() {
+        use Status::{Ok, Warning};
+        let (plain, accented) = ("/films (1)/work", "/séances/work");
+        let refused = " (not ASCII: Dee cannot use it)";
+        let new = " (will be created)";
+        let both = " (will be created; not ASCII: Dee cannot use it)";
+        for (work, there, parent, dee, status, note) in [
+            (plain, true, true, true, Ok, ""),
+            (accented, true, true, false, Ok, refused),
+            (accented, true, true, true, Warning, refused),
+            (plain, false, true, true, Ok, new),
+            (accented, false, true, false, Ok, both),
+            (accented, false, true, true, Warning, both),
+            (plain, false, false, false, Warning, new),
+        ] {
+            let said = work_dir(Path::new(work), there, parent, dee);
+            assert_eq!(said.status, status, "{}, Dee: {dee}", said.detail);
+            assert_eq!(said.detail, format!("{work}{note}"));
+        }
     }
 
     fn harletty_at(path: PathBuf) -> Config {
