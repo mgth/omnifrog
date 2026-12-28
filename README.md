@@ -165,7 +165,10 @@ the tracks are named `IAMF Français (FLAC)` and `IAMF Français (Opus)`.
 Both take `iamf_opts` (or `--iamf-opts "…"` on `dub`) as it is, after their own flags: `--codec
 flac|lpcm|opus` (FLAC by default, lossless), `--bitrate <kbit/s a channel>` for Opus, `--bits 16|24`,
 and for `iamf` the overlay's guards. A codec, a bitrate or a depth given there takes the place of the
-settings above, and there is then one track, whose files and tags say what it is really coded with. Few decoders read IAMF v2.0 objects yet. Each needs a harlettizer
+settings above, and there is then one track, whose files and tags say what it is
+really coded with; a bitrate alone is Opus's. With both codecs, each is handed what it takes: `--opus-batch`
+goes to the Opus alone, and a `--frame-size` Opus has not (it has 480, 960, 1920 and 2880) to the
+FLAC alone. Few decoders read IAMF v2.0 objects yet. Each needs a harlettizer
 whose `iamf` writes Matroska and has its flag (`--overlay`, `--voices-to-bed`); one that has not is
 refused before the run starts, and `doctor` says which modes the configured one has. The track's
 `OMNIFROG_MANIFEST` records the mode as its `encoder`. Changing the encoder — from one IAMF mode to

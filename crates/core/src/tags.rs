@@ -86,6 +86,7 @@ fn published(manifest: &Manifest, track: impl Into<Track>) -> Result<String> {
     let encoder = track.encoder;
     let mut manifest = manifest.clone();
     let coded = Coded::of(&manifest.encoder_options(track));
+    manifest.iamf_opts = manifest.iamf_opts_of(track);
     manifest.encoders = encoder.into();
     manifest.encodes.retain(|state| state.track() == track);
     manifest.extra.clear();
@@ -544,7 +545,10 @@ mod tests {
                 assert_eq!(words(expected), words(given), "{given}");
                 // The encoder, and the run that resumes, get what was typed.
                 assert_eq!(manifest, before);
-                assert_eq!(manifest.encoder_options(encoder), given);
+                assert!(
+                    manifest.encoder_options(encoder).ends_with(given),
+                    "{given}"
+                );
             }
         }
     }

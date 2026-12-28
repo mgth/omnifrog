@@ -347,8 +347,9 @@ fn bits_label(bits: Option<u32>) -> String {
     }
 }
 
-/// A menu of an option's values; whether another was chosen. A value typed
-/// by hand that is not among them is shown as it is.
+/// A menu of an option's values; whether choosing one changed the options:
+/// the default takes out a flag left without its value too. A value typed by
+/// hand that is not among them is shown as it is.
 fn menu(
     ui: &mut Ui,
     options: &mut String,
@@ -359,6 +360,7 @@ fn menu(
 ) -> bool {
     let before = option_value(options, flag);
     let mut chosen = before.clone();
+    let mut picked = false;
     let shown = choices
         .iter()
         .find(|(value, _)| *value == before.as_deref())
@@ -370,16 +372,19 @@ fn menu(
         .selected_text(shown)
         .show_ui(ui, |ui| {
             for (value, name) in choices {
-                ui.selectable_value(&mut chosen, value.map(str::to_string), *name);
+                picked |= ui
+                    .selectable_value(&mut chosen, value.map(str::to_string), *name)
+                    .clicked();
             }
         })
         .response
         .on_hover_text(about);
-    if chosen == before {
+    if !picked {
         return false;
     }
+    let before = options.clone();
     set_option(options, flag, chosen.as_deref());
-    true
+    *options != before
 }
 
 /// The switch of a flag that takes no value.
@@ -502,6 +507,66 @@ mod tests {
                 || text.contains("use of widget ID")
                 || text.contains("use of ID")),
             "{texts:?}"
+        );
+    }
+
+    /// The default chosen in a menu takes the flag out, one left without its
+    /// value too, and nothing after it.
+    #[test]
+    fn a_default_chosen_takes_out_a_flag_without_its_value() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let click = |before: &str, name: &str| {
+            let ctx = egui::Context::default();
+            let mut options = before.to_string();
+            // Where each text was last painted; the menu opens after its button.
+            let mut at = |events: Vec<Event>, text: &str| -> Option<Pos2> {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |root| {
+                    menu(root, &mut options, "Bitrate", "--bitrate", JOC_RATES, "");
+                });
+                output.textures_delta.clear();
+                let painted = output.shapes.iter().rev();
+                painted
+                    .filter(|shape| match &shape.shape {
+                        egui::Shape::Text(shown) => shown.galley.text() == text,
+                        _ => false,
+                    })
+                    .map(|shape| shape.shape.visual_bounding_rect().center())
+                    .next()
+            };
+            let press = |pos, pressed| {
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]
+            };
+            let shown = match option_value(before, "--bitrate") {
+                Some(rate) => format!("{rate} kbit/s"),
+                None => "448 kbit/s (the encoder's own)".to_string(),
+            };
+            at(Vec::new(), &shown);
+            for text in [shown.as_str(), name] {
+                let pos = at(Vec::new(), text).expect(text);
+                at(vec![Event::PointerMoved(pos)], text);
+                at(press(pos, true), text);
+                at(press(pos, false), text);
+                at(Vec::new(), text);
+            }
+            options
+        };
+        let default = "448 kbit/s (the encoder's own)";
+        assert_eq!(click("--bitrate --curves", default), "--curves");
+        assert_eq!(click("--bitrate 640 --curves", default), "--curves");
+        assert_eq!(click("--curves --bitrate", default), "--curves");
+        assert_eq!(click("--curves", default), "--curves");
+        assert_eq!(
+            click("--bitrate --curves", "640 kbit/s"),
+            "--bitrate 640 --curves"
         );
     }
 

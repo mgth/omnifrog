@@ -287,6 +287,8 @@ fn run_logged(
     if from.is_some_and(|from| from <= Step::Encode) {
         let mut asked = Vec::new();
         for track in to_encode(&job) {
+            // Options that do not read stop the encode: here, not there.
+            encode::split(&job.manifest.encoder_options(track))?;
             // An IAMF in both codecs is one encoder.
             if !asked.contains(&track.encoder) {
                 encode::require(config, &job, track.encoder)?;
@@ -2257,6 +2259,73 @@ echo "$said" > "$2"
                 );
             }
         }
+    }
+
+    /// An option one codec alone takes goes to that one, in a run of both;
+    /// the record and the tags of the other are without it.
+    #[cfg(unix)]
+    #[test]
+    fn an_option_of_one_iamf_codec_is_not_handed_to_the_other() {
+        let opus = |free: &str| format!("--codec opus --bitrate 64 {free}");
+        for (free, expected) in [
+            (
+                "--opus-batch 4 --headphones binaural",
+                [
+                    "--headphones binaural".to_string(),
+                    opus("--opus-batch 4 --headphones binaural"),
+                ],
+            ),
+            (
+                "--frame-size 4096 --positions polar",
+                [
+                    "--frame-size 4096 --positions polar".to_string(),
+                    opus("--positions polar"),
+                ],
+            ),
+            (
+                "--frame-size=1920",
+                ["--frame-size=1920".to_string(), opus("--frame-size=1920")],
+            ),
+        ] {
+            let mut fakes = Fakes::new("one-codec-s-option");
+            iamf_encoder(&mut fakes, "");
+            let film = fakes.film("film.mkv");
+            let job = fakes.separated(&film);
+            fakes.config.encoders = Encoder::Iamf.into();
+            fakes.config.iamf_codecs = "flac,opus".parse().unwrap();
+            fakes.config.iamf_opts = free.into();
+            fakes.run(std::slice::from_ref(&film)).1.unwrap();
+            let saved = job.previous().0.unwrap();
+            assert_eq!(saved.encodes.len(), 2);
+            for (state, expected) in saved.encodes.iter().zip(&expected) {
+                assert_eq!(state.options.as_ref(), Some(expected), "{free}");
+                let said = fs::read_to_string(job.dir.join(&state.stream)).unwrap();
+                assert!(said.trim_end().ends_with(expected), "{said}");
+                let tags = job
+                    .master_dir()
+                    .join(format!("tags-{}.xml", state.track().code()));
+                let tags = fs::read_to_string(tags).unwrap();
+                for flag in ["--opus-batch", "--frame-size"] {
+                    assert_eq!(tags.contains(flag), expected.contains(flag), "{tags}");
+                }
+            }
+        }
+    }
+
+    /// Options with a quote left open are refused before anything runs.
+    #[cfg(unix)]
+    #[test]
+    fn options_that_do_not_read_are_refused_before_the_run_starts() {
+        let mut fakes = Fakes::new("open-quote");
+        iamf_encoder(&mut fakes, "");
+        let film = fakes.film("new.mkv");
+        fakes.config.encoders = Encoder::Iamf.into();
+        fakes.config.iamf_opts = "--headphones \"binaural".into();
+        let (said, result) = fakes.run(std::slice::from_ref(&film));
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("unbalanced quote"), "{why}");
+        assert_eq!(said, ["film"]);
+        assert!(!Job::directory(&fakes.config, &film.source).exists());
     }
 
     /// What a refused overlay says to pass instead is what the user passes:

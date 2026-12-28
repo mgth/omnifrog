@@ -786,10 +786,14 @@ impl IamfCodec {
     /// that one is measured at the encode. None either when the free options
     /// already name the codec, the bitrate or the depth: an option given
     /// twice is an error, and what was typed by hand is the more deliberate
-    /// choice.
+    /// choice. A bitrate alone names Opus, the one codec that has one, and
+    /// harlettizer is told so.
     pub fn options(self, bitrate: u32, bits: Option<u32>, free: &str) -> String {
         let structured = match self {
-            _ if names_codec(free) => String::new(),
+            _ if names_codec(free) => match option_value(free, "--codec") {
+                None if option_value(free, "--bitrate").is_some() => "--codec opus".to_string(),
+                _ => String::new(),
+            },
             Self::Opus => format!("--codec opus --bitrate {bitrate}"),
             Self::Flac => bits.map(|b| format!("--bits {b}")).unwrap_or_default(),
             Self::Lpcm => "--codec lpcm".to_string(),
@@ -800,15 +804,39 @@ impl IamfCodec {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// Of free options given to a run of both codecs, those this one takes:
+    /// harlettizer refuses `--opus-batch` for a FLAC, and for an Opus a
+    /// `--frame-size` that is none of its own.
+    pub fn taken(self, free: &str) -> String {
+        let mut taken = free.to_string();
+        let flag = match self {
+            Self::Flac if option_value(free, "--opus-batch").is_some() => "--opus-batch",
+            Self::Opus
+                if option_value(free, "--frame-size")
+                    .and_then(|size| size.parse().ok())
+                    .is_some_and(|size: u32| !OPUS_FRAMES.contains(&size)) =>
+            {
+                "--frame-size"
+            }
+            _ => return taken,
+        };
+        set_option(&mut taken, flag, None);
+        taken
+    }
 }
+
+/// The samples a frame of Opus may hold, of those IAMF takes.
+const OPUS_FRAMES: [u32; 4] = [480, 960, 1920, 2880];
 
 /// What an IAMF stream is *really* coded with, read off the options its
 /// encode is handed ([`IamfCodec::options`]): free options that name the
 /// codec, the bitrate or the depth take the place of the structured choice
 /// there, and what tells a track from another — its stream's path, its
 /// record, its output's name, its tags — has to follow them. What they do
-/// not say is then the encoder's own default, FLAC and 96 kbit/s a channel
-/// for Opus, not the structured value they pushed aside.
+/// not say is then the encoder's own default, FLAC — Opus where they give a
+/// bitrate — and 96 kbit/s a channel for Opus, not the structured value they
+/// pushed aside.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coded {
     /// The codec's name, one this program does not know included.
@@ -822,8 +850,12 @@ pub struct Coded {
 impl Coded {
     pub fn of(options: &str) -> Self {
         let number = |flag| option_value(options, flag).and_then(|v| v.parse().ok());
+        let unnamed = match option_value(options, "--bitrate") {
+            Some(_) => IamfCodec::Opus,
+            None => IamfCodec::Flac,
+        };
         let name = option_value(options, "--codec")
-            .unwrap_or_else(|| IamfCodec::Flac.code().to_string())
+            .unwrap_or_else(|| unnamed.code().to_string())
             .to_ascii_lowercase();
         let opus = name == IamfCodec::Opus.code();
         Self {
@@ -1735,6 +1767,7 @@ remotes:
         // the one a setting would make.
         assert_eq!(codes("--codec opus"), ["hz", "iamf-opus"]);
         assert_eq!(codes("--codec=flac"), ["hz", "iamf"]);
+        assert_eq!(codes("--bitrate 48"), ["hz", "iamf-opus"]);
         assert_eq!(codes("--bits 16"), ["hz", "iamf"]);
         assert_eq!(codes("--codec lpcm"), ["hz", "iamf-lpcm"]);
     }
@@ -1868,12 +1901,16 @@ remotes:
             "--codec lpcm"
         );
         assert_eq!(
-            IamfCodec::Opus.options(48, None, "--bitrate 96"),
-            "--bitrate 96"
+            IamfCodec::Flac.options(48, Some(16), "--bitrate 96"),
+            "--codec opus --bitrate 96"
         );
         assert_eq!(
             IamfCodec::Opus.options(48, None, "--bitrate=96"),
-            "--bitrate=96"
+            "--codec opus --bitrate=96"
+        );
+        assert_eq!(
+            IamfCodec::Opus.options(48, None, "--bitrate 96 --codec opus"),
+            "--bitrate 96 --codec opus"
         );
         assert_eq!(
             IamfCodec::Flac.options(48, Some(24), "--bits 16"),

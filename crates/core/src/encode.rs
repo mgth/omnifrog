@@ -62,7 +62,7 @@ mod batch;
 pub(crate) use batch::Batch;
 
 use crate::config::{
-    Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec, option_value,
+    Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec, option_value, set_option,
 };
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
@@ -491,6 +491,13 @@ pub fn iamf(
     let help = iamf_help(&program)?;
     iamf_mode(&program, &help, encoder)?;
     let options = split(iamf_opts)?;
+    let taken = job.manifest.iamf_opts_of(track);
+    if taken != job.manifest.iamf_opts {
+        progress(Event::message(format!(
+            "of iamf_opts, {} takes `{taken}`: the rest is the other codec's",
+            track.describe()
+        )));
+    }
     let out = stream(job, track);
     let log = job
         .master_dir()
@@ -1042,13 +1049,11 @@ fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log
     if !flags.is_empty() {
         let mut options = in_use.trim().to_string();
         for flag in &flags {
-            if !options.contains(flag) {
-                if !options.is_empty() {
-                    options.push(' ');
-                }
-                options.push_str(&format!("{flag} 0"));
-            }
+            // In place of the bound the options set, if they do.
+            set_option(&mut options, flag, Some("0"));
         }
+        // Between the quotes the options do not hold themselves.
+        let quote = if options.contains('"') { '\'' } else { '"' };
         let option = if encoder.is_iamf() {
             "--iamf-opts"
         } else {
@@ -1056,7 +1061,7 @@ fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log
         };
         text.push_str(&format!(
             "To accept it as it is, decline the bound that refused it — the separation is kept, \
-             only the encode runs again:\n  {option} \"{options}\"\n"
+             only the encode runs again:\n  {option} {quote}{options}{quote}\n"
         ));
     }
     if flags.len() < refusals.len() {
@@ -1488,6 +1493,18 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("no option declines"), "{said}");
+        // A bound the options set themselves is the one declined.
+        let said = refused(
+            &[&cost],
+            Encoder::Hz,
+            "--overlay-cost 0.6 --overlay-report 'a file'",
+            Path::new("/job/vf.thd"),
+            Path::new("/job/log"),
+        );
+        assert!(
+            said.contains(r#"--hz-opts '--overlay-cost 0 --overlay-report "a file"'"#),
+            "{said}"
+        );
         let stranded = "error: overlay: 40 source-blocks (6.0 %) were audible with no element to carry them at all".to_string();
         assert_eq!(declining(&stranded), None);
         let said = refused(

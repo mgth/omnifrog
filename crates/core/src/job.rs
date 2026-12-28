@@ -16,7 +16,7 @@
 
 use crate::config::{
     Coded, Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, IamfCodecs, Inference,
-    Pairs, Track, rate_part,
+    Pairs, Track, names_codec, rate_part,
 };
 use crate::models::Model;
 use crate::probe::{AudioTrack, Media};
@@ -495,6 +495,17 @@ impl Manifest {
         Track::of(&self.encoders, &self.iamf_codecs, &self.iamf_opts)
     }
 
+    /// The free options `track` is encoded with, of an IAMF: `iamf_opts`,
+    /// and in a run of both codecs only what the track's takes of them.
+    pub fn iamf_opts_of(&self, track: Track) -> String {
+        match track.codec {
+            Some(codec) if self.iamf_codecs.only().is_none() && !names_codec(&self.iamf_opts) => {
+                codec.taken(&self.iamf_opts)
+            }
+            _ => self.iamf_opts.clone(),
+        }
+    }
+
     /// The options `track` is encoded with in this run: `hz_opts` for
     /// harlettizer's TrueHD, `joc_opts` for its E-AC-3, `dts_opts` for its
     /// DTS:X, the codec then `iamf_opts` for its IAMF in either mode. Dee
@@ -509,7 +520,7 @@ impl Manifest {
             Encoder::Iamf | Encoder::IamfBed => track
                 .codec
                 .unwrap_or(self.iamf_codecs.first())
-                .options(self.iamf_bitrate, self.iamf_bits, &self.iamf_opts),
+                .options(self.iamf_bitrate, self.iamf_bits, &self.iamf_opts_of(track)),
             Encoder::Dee => self
                 .dee_elements
                 .map(|elements| elements.to_string())
