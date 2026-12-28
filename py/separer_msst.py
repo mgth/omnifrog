@@ -40,6 +40,7 @@ Charge le modèle UNE seule fois (inference.proc_folder de MSST traite tout un d
 sépare chaque wav, et écrit le MEME contrat 2 stems que separer.py :
    <base>.voix.wav      = stem VOIX
    <base>.sansvoix.wav  = somme des AUTRES stems (M&E)
+   Both are mono for a mono input (the two sides averaged, cf. fold_single), and keep two channels for a pair.
 ou <base> = nom du wav d'entrée sans extension. Imprime "OK <base>" par entrée.
 
 GENERIQUE (Bandit 3 stems OU Roformer 2 stems) : on n'impose plus de noms de stems. Le stem VOIX est
@@ -224,6 +225,8 @@ def ecrit_stems(dossier_sortie, base, voix, sans, entree, sr):
    if voix is None or sans is None:
       inp, s = lire(entree); sr = sr or s
       voix, sans = complete_stems(voix, sans, inp)
+   if sf.info(entree).channels == 1:                                            # A lone element is always consumed folded; a pair (two channels) keeps both sides
+      voix, sans = fold_single(voix), fold_single(sans)
    sf.write(os.path.join(dossier_sortie, f"{base}.voix.wav"),     voix, sr, subtype="FLOAT")
    sf.write(os.path.join(dossier_sortie, f"{base}.sansvoix.wav"), sans, sr, subtype="FLOAT")
    print(f"OK {base}", flush=True)
@@ -439,9 +442,11 @@ def element_pymss(ctx, dossier_sortie, e, i, n_entrees, use_tta):
             x = f.read(fin - deb, dtype="float32", always_2d=True)
             voix, sans = stems_pymss(sep, x)
             del x
-            if sorties is None:
-               sorties = [sf.SoundFile(os.path.join(dossier_sortie, f"{base}.{nom}.wav"), "w", samplerate=sr, channels=voix.shape[1], subtype="FLOAT") for nom in ("voix", "sansvoix")]
             voix, sans, queue = fond_bloc(voix, sans, queue, fondu, b == blocs - 1)
+            if f.channels == 1:                                                 # As a followed block's (cf. fold_single)
+               voix, sans = fold_single(voix), fold_single(sans)
+            if sorties is None:
+               sorties = [sf.SoundFile(os.path.join(dossier_sortie, f"{base}.{nom}.wav"), "w", samplerate=sr, channels=1 if voix.ndim == 1 else voix.shape[1], subtype="FLOAT") for nom in ("voix", "sansvoix")]
             sorties[0].write(voix); sorties[1].write(sans)
             del voix, sans
       finally:

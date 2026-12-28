@@ -84,12 +84,43 @@ class Windows(unittest.TestCase):
                     pieces.append(sf.read(Path(tmp) / f"out.{name}.wav", dtype="float32")[0])
             self.assertNotIn("out", worker.SUIVIS)
             for name, pieces in results.items():
-                stereo = sf.read(Path(tmp) / f"in.{name}.wav", dtype="float32")[0]
-                ref = np.zeros(len(x), np.float32)
-                for side in stereo.T:
-                    ref += side
-                ref /= 2
+                ref = sf.read(Path(tmp) / f"in.{name}.wav", dtype="float32")[0]
+                self.assertEqual(ref.shape, (len(x),))
                 np.testing.assert_array_equal(ref.view("u4"), np.concatenate(pieces).view("u4"))
+
+    def test_a_mono_input_comes_back_folded_and_a_pair_does_not(self):
+        """Whole elements, by pymss and by MSST: what crosses the network."""
+        sep, sr = WindowModel(), 480
+        rng = np.random.default_rng(7)
+
+        def two_sides(_sep, x):
+            voice = np.stack([x[:, 0] * 0.7, x[:, -1] * 0.3], axis=1)
+            return voice, np.float32(1) - voice
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(worker, "stems_pymss", two_sides):
+            for channels in (1, 2):
+                path = Path(tmp) / f"in{channels}.wav"
+                x = rng.normal(0, 0.1, (5000, channels)).astype("f4")
+                sf.write(path, x, sr, subtype="FLOAT")
+                sides = two_sides(None, x)
+
+                def check():
+                    for name, stem in zip(("voix", "sansvoix"), sides):
+                        out = Path(tmp) / f"in{channels}.{name}.wav"
+                        got = sf.read(out, dtype="float32", always_2d=True)[0]
+                        want = stem
+                        if channels == 1:
+                            want = ((stem[:, 0] + stem[:, 1]) / np.float32(2))[:, None]
+                        self.assertEqual(got.shape, want.shape)
+                        np.testing.assert_allclose(got, want, atol=1e-6)
+                        out.unlink()
+
+                ctx = sep, worker._ProgresPymss(), 2
+                worker.element_pymss(ctx, tmp, path, 0, 1, "0")
+                check()
+                worker.ecrit_stems(tmp, f"in{channels}", *sides, path, sr)
+                check()
 
 
 if __name__ == "__main__":
