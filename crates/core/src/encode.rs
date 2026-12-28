@@ -63,7 +63,7 @@ mod batch;
 pub(crate) use batch::Batch;
 
 use crate::config::{
-    Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec, option_value,
+    Coded, Config, Encoder, IamfCodec, Track, has_switch, iamf_bits_for, names_codec, option_value,
 };
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
@@ -298,7 +298,7 @@ pub fn rendered(
         format!("{what}, {}", options.trim())
     }));
     let (said, result) = run_harlettizer(command, &log, progress, None)?;
-    if let Err(e) = result {
+    if let Ended::Failed(e) | Ended::Cut(e) = result {
         return Err(said.failure(e, &log));
     }
     wrote(&out)?;
@@ -394,9 +394,9 @@ pub(crate) fn harlettizer_in(
     if let Some(bits) = depth {
         command.args(["--fold-depth", &bits.to_string()]);
     }
-    let passages = passages_list(job, Encoder::Hz.into(), takes.passages, &options);
-    if let Some(list) = &passages {
-        command.arg(PASSAGES).arg(list);
+    let passages = passages_list(job, Encoder::Hz.into(), takes.passages, hz_opts);
+    if let Some(Listed { path, ours: true }) = &passages {
+        command.arg(PASSAGES).arg(path);
     }
     command.args(&options).arg("--out").arg(&out);
     progress(Event::message(format!(
@@ -404,7 +404,12 @@ pub(crate) fn harlettizer_in(
         revoiced.voices
     )));
     let (said, result) = run_harlettizer(command, &log, progress, batch)?;
-    let outside = said.kept(result, &out, &log, passages.as_deref())?;
+    let outside = said.kept(result, &out, &log, passages.as_ref())?;
+    // Of a stream it refuses for its overlay, harlettizer says nothing of
+    // the presentations the options are strict about.
+    if outside.is_some() && has_switch(hz_opts, "--strict-presentations") {
+        said.folds_whole(&log)?;
+    }
     wrote(&out)?;
     audio.discard(config);
     Ok(Encoded {
@@ -521,12 +526,13 @@ pub fn iamf(
         .chain(options)
         .collect();
     let passages = match encoder {
-        Encoder::Iamf => passages_list(job, track, help.contains(PASSAGES), &options),
+        Encoder::Iamf => passages_list(job, track, help.contains(PASSAGES), iamf_opts),
         _ => None,
     };
     let options: Vec<String> = passages
         .iter()
-        .flat_map(|list| [PASSAGES.to_string(), list.display().to_string()])
+        .filter(|list| list.ours)
+        .flat_map(|list| [PASSAGES.to_string(), list.path.display().to_string()])
         .chain(options)
         .collect();
     let audio = if help.contains("--mono-prefix") {
@@ -558,7 +564,7 @@ pub fn iamf(
     }));
     let (said, result) = run_harlettizer(command, &log, progress, None)?;
     // The overlay's guards are the TrueHD overlay's, and say so the same way.
-    let outside = said.kept(result, &out, &log, passages.as_deref())?;
+    let outside = said.kept(result, &out, &log, passages.as_ref())?;
     wrote(&out)?;
     audio.discard(config);
     let summary = match encoder {
@@ -782,6 +788,40 @@ struct Said {
     errors: Vec<String>,
     /// Its last line on stderr that was neither an error nor a note.
     last_complaint: Option<String>,
+    /// The line it ends a failure with, `harlettizer: <file>: <why>`.
+    conclusion: Option<String>,
+}
+
+/// How harlettizer ended.
+#[derive(Debug)]
+enum Ended {
+    Well,
+    /// By its own account: it ran to its end, and says why it failed.
+    Failed(Error),
+    /// Any other way: killed, crashed, not started, gone without an answer.
+    /// What it had said until then is no account of the stream.
+    Cut(Error),
+}
+
+/// Run harlettizer for one job, in a process of its own.
+fn alone(command: Command, line: impl FnMut(Stream, &str)) -> Ended {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let (status, tail) = match run::lines_status(command, line) {
+        Ok(ran) => ran,
+        Err(e) => return Ended::Cut(e),
+    };
+    let failure = Error::Command {
+        program,
+        status: status.to_string(),
+        detail: tail.join("\n"),
+    };
+    match status.code() {
+        Some(0) => Ended::Well,
+        // What it returns with its own `harlettizer: <why>`; a panic, a
+        // crash or options it cannot read are other codes.
+        Some(1) => Ended::Failed(failure),
+        _ => Ended::Cut(failure),
+    }
 }
 
 impl Said {
@@ -793,35 +833,74 @@ impl Said {
             .collect()
     }
 
-    /// The error a failed run ends with: harlettizer's own words.
+    /// The error a failed run ends with: harlettizer's own words, those of
+    /// a refused overlay last, which alone would not have failed it.
     fn failure(&self, e: Error, log: &Path) -> Error {
-        match self.errors.first().or(self.last_complaint.as_ref()) {
+        let other = self
+            .errors
+            .iter()
+            .find(|e| !e.starts_with("error: overlay:"));
+        match other.or(self.last_complaint.as_ref()) {
             Some(why) => Error::msg(format!("harlettizer failed: {why} (see {})", log.display())),
             None => e,
         }
     }
 
+    /// Whether the overlay's refusals are all that harlettizer has against
+    /// the stream: it concludes with them, and with nothing after — it adds
+    /// there that the list of the passages could not be written.
+    fn only_refused(&self) -> bool {
+        self.errors.iter().all(|e| e.starts_with("error: overlay:"))
+            && self.conclusion.as_ref().is_some_and(|why| {
+                why.contains("the overlay is outside ") && why.ends_with("see docs/encode.md")
+            })
+    }
+
     /// How a run of an overlay ended: `None` when it ended well, and what is
     /// wrong with its stream when harlettizer refused it — which it does
     /// once the stream is written and whole, so it is kept. Any other
-    /// failure is one.
+    /// failure is one, with a refusal or without.
     fn kept(
         &self,
-        ended: Result<()>,
+        ended: Ended,
         out: &Path,
         log: &Path,
-        passages: Option<&Path>,
+        passages: Option<&Listed>,
     ) -> Result<Option<Outside>> {
-        let Err(e) = ended else {
-            return Ok(None);
-        };
         let refusals = self.refusals();
+        let e = match ended {
+            Ended::Well => return Ok(None),
+            // The refusals are not why it stopped, and it had no time to
+            // say what is.
+            Ended::Cut(e) if !refusals.is_empty() => {
+                return Err(Error::msg(format!("{e} (see {})", log.display())));
+            }
+            Ended::Cut(e) => return Err(self.failure(e, log)),
+            Ended::Failed(e) => e,
+        };
         let whole = fs::metadata(out).is_ok_and(|m| m.len() > 0);
-        if refusals.is_empty() || refusals.len() < self.errors.len() || !whole {
+        if refusals.is_empty() || !self.only_refused() || !whole {
             return Err(self.failure(e, log));
         }
-        let list = passages.and_then(|path| fs::read_to_string(path).ok());
+        let list = passages.and_then(|list| fs::read_to_string(&list.path).ok());
         Ok(Some(Outside::new(&refusals, list.as_deref())))
+    }
+
+    /// An error unless the summary says that every interval carries the
+    /// folds `--presentations` asks for, or that there are none to carry.
+    fn folds_whole(&self, log: &Path) -> Result<()> {
+        let told = self
+            .lines
+            .iter()
+            .find_map(|line| line.trim_start().strip_prefix("presentations "));
+        if told.is_some_and(|it| it.starts_with("the folds themselves") || it.starts_with("none")) {
+            return Ok(());
+        }
+        Err(Error::msg(format!(
+            "harlettizer failed: `--strict-presentations`: {} (see {})",
+            told.unwrap_or("it does not say what the presentations carry"),
+            log.display()
+        )))
     }
 }
 
@@ -832,11 +911,12 @@ fn run_harlettizer(
     log: &Path,
     progress: Progress,
     batch: Option<&mut Batch>,
-) -> Result<(Said, Result<()>)> {
+) -> Result<(Said, Ended)> {
     let line = describe(&command);
     let mut lines = Vec::new();
     let mut errors = Vec::new();
     let mut last_complaint = None;
+    let mut conclusion = None;
     let on_line = |stream, text: &str| {
         if let Some(percent) = percentage(text, "progress") {
             progress(Event::ratio("encoding", percent));
@@ -850,6 +930,9 @@ fn run_harlettizer(
                 // `harlettizer: <file>: <why>`; the notes before it are not
                 // the reason.
                 last_complaint = Some(text.to_string());
+                if text.starts_with("harlettizer: ") {
+                    conclusion = last_complaint.clone();
+                }
             }
         }
         if !text.trim().is_empty() {
@@ -858,13 +941,14 @@ fn run_harlettizer(
     };
     let result = match batch {
         Some(batch) => batch.lines(command, on_line),
-        None => run::lines(command, on_line),
+        None => alone(command, on_line),
     };
     write_log(log, &line, &lines)?;
     let said = Said {
         lines,
         errors,
         last_complaint,
+        conclusion,
     };
     Ok((said, result))
 }
@@ -1074,15 +1158,28 @@ impl Takes {
 /// The option that has harlettizer list every passage past a bound.
 const PASSAGES: &str = "--overlay-passages";
 
-/// Where harlettizer lists the passages of `track`; `None` when it cannot,
-/// or when the user's options already say where.
-fn passages_list(job: &Job, track: Track, takes: bool, options: &[String]) -> Option<PathBuf> {
-    let theirs = options.iter().any(|option| option.starts_with(PASSAGES));
-    let list = job
+/// Where harlettizer lists the passages of a stream.
+#[derive(Debug, PartialEq)]
+struct Listed {
+    path: PathBuf,
+    /// Whether the run has to ask for it: the free options do not.
+    ours: bool,
+}
+
+/// Where harlettizer lists the passages of `track`: where the free options
+/// say, or beside its log; `None` when it cannot.
+fn passages_list(job: &Job, track: Track, takes: bool, free: &str) -> Option<Listed> {
+    let path = job
         .master_dir()
         .join(format!("passages_{}_{REVOICED}.tsv", track.code()));
-    let _ = fs::remove_file(&list);
-    (takes && !theirs).then_some(list)
+    let _ = fs::remove_file(&path);
+    if let Some(theirs) = option_value(free, PASSAGES) {
+        return Some(Listed {
+            path: theirs.into(),
+            ours: false,
+        });
+    }
+    takes.then_some(Listed { path, ours: true })
 }
 
 /// Link the master's waveforms, in its order, under one prefix — the names
@@ -1458,20 +1555,77 @@ fn job_xml(
 mod tests {
     use super::*;
 
+    /// How harlettizer concludes on an overlay it refused.
+    const VERDICT: &str = "harlettizer: vf.thd: refused: the overlay is outside 1 of its bounds; \
+                           the stream was written and left in place so that it can be heard, and \
+                           every bound is a flag that turns it off — see docs/encode.md";
+
+    /// The folds are asked about when the overlay's refusal is what
+    /// harlettizer ended on: it says no more of them then.
+    #[test]
+    fn strict_presentations_hold_for_a_refused_overlay() {
+        let says = |lines: &[&str]| {
+            Said {
+                lines: lines.iter().map(|line| line.to_string()).collect(),
+                errors: Vec::new(),
+                last_complaint: None,
+                conclusion: None,
+            }
+            .folds_whole(Path::new("log"))
+        };
+        for whole in [
+            "  presentations the folds themselves, in every one of 12 restart intervals",
+            "  presentations none: the programme is no wider than the widest fold, so the \
+             leading elements are its presentations",
+        ] {
+            says(&["  elements     15", whole]).unwrap();
+        }
+        let missing = "  presentations the folds in 0 of 12 restart intervals; the other 12 carry \
+                       the leading elements — 12 had rows no cascade could write — see HZ_FOLD=1";
+        let why = says(&[missing]).unwrap_err().to_string();
+        assert!(why.contains("the folds in 0 of 12"), "{why}");
+        // Nor is it taken for granted.
+        assert!(says(&[]).is_err());
+    }
+
+    /// Only an end of its own is harlettizer's word on the stream.
+    #[cfg(unix)]
+    #[test]
+    fn a_harlettizer_that_was_stopped_is_told_from_one_that_failed() {
+        let ended = |script: &str| {
+            let mut command = crate::run::command("sh");
+            command.args(["-c", script]);
+            alone(command, |_, _| {})
+        };
+        assert!(matches!(ended("exit 0"), Ended::Well));
+        assert!(matches!(ended("exit 1"), Ended::Failed(_)));
+        assert!(matches!(ended("exit 101"), Ended::Cut(_)));
+        let Ended::Cut(why) = ended("kill -TERM $$") else {
+            panic!("it was stopped")
+        };
+        assert!(why.to_string().contains("signal: 15"), "{why}");
+    }
+
     #[test]
     fn a_refused_overlay_is_kept_with_what_is_wrong_with_it() {
         use crate::outside::tests::{COST, DRIFT, LIST};
         let dir = std::env::temp_dir().join(format!("omnifrog-refused-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let (out, log, list) = (dir.join("vf.thd"), dir.join("log"), dir.join("list.tsv"));
-        fs::write(&list, LIST).unwrap();
-        let said = |errors: &[&str]| Said {
+        let (out, log) = (dir.join("vf.thd"), dir.join("log"));
+        let list = Listed {
+            path: dir.join("list.tsv"),
+            ours: true,
+        };
+        fs::write(&list.path, LIST).unwrap();
+        let concluding = |errors: &[&str], conclusion: &str| Said {
             lines: Vec::new(),
             errors: errors.iter().map(|e| e.to_string()).collect(),
-            last_complaint: Some("harlettizer: vf.thd: why".into()),
+            last_complaint: Some(conclusion.into()),
+            conclusion: Some(conclusion.into()),
         };
-        let failed = || Err(Error::msg("exit status: 1"));
+        let said = |errors: &[&str]| concluding(errors, VERDICT);
+        let failed = || Ended::Failed(Error::msg("exit status: 1"));
         // Nothing to keep when no stream was left.
         let refused = said(&[DRIFT, COST]);
         assert!(refused.kept(failed(), &out, &log, Some(&list)).is_err());
@@ -1484,11 +1638,27 @@ mod tests {
         // The list is not needed to keep the stream.
         let outside = refused.kept(failed(), &out, &log, None).unwrap();
         assert!(outside.expect("a warning").passages.is_empty());
-        // A failure of another kind is one, whatever is on disk.
-        for errors in [&[][..], &["error: disk full"], &[COST, "error: disk full"]] {
-            assert!(said(errors).kept(failed(), &out, &log, None).is_err());
+        // A failure of another kind is one, whatever is on disk, and is the
+        // one that is told.
+        let why = |said: Said, ended| said.kept(ended, &out, &log, None).unwrap_err().to_string();
+        assert!(said(&[]).kept(failed(), &out, &log, None).is_err());
+        for errors in [&["error: disk full"][..], &[COST, "error: disk full"]] {
+            let why = why(said(errors), failed());
+            assert!(why.contains("disk full"), "{why}");
         }
-        assert_eq!(said(&[]).kept(Ok(()), &out, &log, None).unwrap(), None);
+        // So is one harlettizer adds to its verdict, or ends with instead.
+        let unwritten = format!(
+            "{VERDICT}. Nor could the list of its passages be written: missing/list.tsv: no such \
+             file"
+        );
+        for conclusion in [unwritten.as_str(), "harlettizer: vf.thd: no space left"] {
+            let why = why(concluding(&[COST], conclusion), failed());
+            assert!(why.contains(conclusion), "{why}");
+        }
+        // And an encoder that was stopped after its refusal.
+        let why = why(said(&[COST]), Ended::Cut(Error::msg("signal: 15")));
+        assert!(why.contains("signal: 15"), "{why}");
+        assert_eq!(said(&[]).kept(Ended::Well, &out, &log, None).unwrap(), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -313,6 +313,7 @@ fn run_logged(
             job.dir.display()
         )));
         tell_earlier(&job.manifest, None, progress);
+        warn_kept(&job, progress);
         return Ok(outcome);
     };
     progress(Event::message(format!(
@@ -323,6 +324,10 @@ fn run_logged(
         from.label()
     )));
     tell_earlier(&job.manifest, Some(from), progress);
+    // The encode step warns of the streams it keeps itself.
+    if from > Step::Encode {
+        warn_kept(&job, progress);
+    }
     // What the extraction separated of the original and of the dub as it
     // went, for their steps to finish.
     let mut followed = separate::Handed::default();
@@ -804,16 +809,23 @@ fn encode_each(
     Ok(())
 }
 
+/// What the warning of an earlier track said: the track, why, and the
+/// passages.
+type Warned = (String, Vec<String>, Vec<String>);
+
+/// [`warn`] of every stream of a run that encodes nothing.
+fn warn_kept(job: &Job, progress: Progress) {
+    let mut warned = Vec::new();
+    for state in &job.manifest.encodes {
+        warn(job, state, &mut warned, progress);
+    }
+}
+
 /// Say what is wrong with a stream that was kept, if anything, whether this
 /// run or an earlier one made it. Formats that carry the same overlay are
-/// wrong in the same places, which are listed once: `warned` has each track
-/// that listed them.
-fn warn(
-    job: &Job,
-    state: &EncodeState,
-    warned: &mut Vec<(String, Vec<String>)>,
-    progress: Progress,
-) {
+/// wrong in the same places, which are listed once: `warned` has what was
+/// said of each track before. What only this one is refused for is said.
+fn warn(job: &Job, state: &EncodeState, warned: &mut Vec<Warned>, progress: Progress) {
     let Some(outside) = &state.outside else {
         return;
     };
@@ -825,13 +837,17 @@ fn warn(
     if let Event::Warning { why, passages, .. } = &mut event
         && !passages.is_empty()
     {
-        match warned.iter().find(|(_, listed)| listed == passages) {
-            Some((first, _)) => {
-                *why = vec![format!("the same as {first}, in the same passages")];
-                passages.clear();
-            }
-            None => warned.push((track, passages.clone())),
+        let said = (track, why.clone(), passages.clone());
+        let mut alike = warned.iter().filter(|(_, _, listed)| listed == passages);
+        let first = alike.clone().next();
+        if let Some((same, ..)) = alike.find(|(_, reasons, _)| reasons == why) {
+            *why = vec![format!("the same as {same}, in the same passages")];
+            passages.clear();
+        } else if let Some((first, ..)) = first {
+            why.push(format!("in the same passages as {first}"));
+            passages.clear();
         }
+        warned.push(said);
     }
     progress(event);
 }
@@ -1331,6 +1347,50 @@ mod tests {
             depth: None,
             outside: None,
         })
+    }
+
+    /// Two tracks past their bounds in the same passages: they are listed
+    /// once, and what only one is refused for is said.
+    #[test]
+    fn a_track_keeps_its_own_reasons_when_the_passages_are_another_s() {
+        use crate::outside::tests::{DRIFT, LIST};
+        let job = job_encoding("reasons", "hz,iamf");
+        let clipped = "error: overlay: 12 samples went outside the codec's domain".to_string();
+        let drift = DRIFT.to_string();
+        let mut warned = Vec::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        for (track, refusals) in job
+            .manifest
+            .tracks()
+            .into_iter()
+            .zip([vec![&drift], vec![&drift, &clipped]])
+        {
+            let state = EncodeState {
+                encoder: track.encoder,
+                codec: track.codec,
+                stream: "vf".into(),
+                summary: String::new(),
+                depth: None,
+                options: None,
+                outside: Some(Outside::new(&refusals, Some(LIST))),
+            };
+            warn(&job, &state, &mut warned, &|event| {
+                events.lock().unwrap().push(event)
+            });
+        }
+        let events = events.into_inner().unwrap();
+        let Event::Warning { why, passages, .. } = &events[1] else {
+            panic!("a warning")
+        };
+        assert!(passages.is_empty());
+        assert!(why[0].contains("from where it asked to be"), "{why:?}");
+        assert!(why[1].contains("12 samples"), "{why:?}");
+        assert!(
+            why.last()
+                .unwrap()
+                .starts_with("in the same passages as TrueHD Atmos"),
+            "{why:?}"
+        );
     }
 
     #[test]
@@ -2410,16 +2470,133 @@ echo "$said" > "$2"
         assert!(!Job::directory(&fakes.config, &film.source).exists());
     }
 
+    /// An encoder that refuses the overlay it has written, and lists where
+    /// if it is told a file.
+    #[cfg(unix)]
+    const REFUSED: &str = r#"
+for word in $said; do
+  if [ "$last" = --overlay-passages ]; then list=$word; fi
+  last=$word
+done
+case "$said" in *--overlay-passages=*) list=${said#*--overlay-passages=}; list=${list%% *};; esac
+if [ -n "$list" ]; then printf 'level\t-\t10\t20\t10\t4\t15\t3\n' > "$list"; fi
+echo 'error: overlay: 3.0 % of the voiced blocks put a source more than 3 dB from the level it asked for' >&2
+echo 'harlettizer: vf.mka: refused: the overlay is outside 1 of its bounds; the stream was written and left in place — see docs/encode.md' >&2
+exit 1"#;
+
+    /// The warnings of what a run said: why, and the passages.
+    #[cfg(unix)]
+    fn warnings(fakes: &Fakes, film: &Options) -> Vec<(Vec<String>, Vec<String>)> {
+        let events = std::sync::Mutex::new(Vec::new());
+        run(&fakes.config, film, &|event| {
+            events.lock().unwrap().push(event)
+        })
+        .unwrap();
+        events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Warning { why, passages, .. } => Some((why, passages)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The warning is the stream's, and a run that keeps the stream says it:
+    /// one with nothing to do, one that only writes the track again.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_encodes_nothing_warns_of_the_streams_it_keeps() {
+        let mut fakes = Fakes::new("warned-again");
+        iamf_encoder(&mut fakes, REFUSED);
+        let film = fakes.film("film.mkv");
+        let job = fakes.separated(&film);
+        fakes.config.encoders = Encoder::Iamf.into();
+        let first = warnings(&fakes, &film);
+        assert_eq!(first.len(), 1);
+        assert_eq!(warnings(&fakes, &film), first);
+        fs::remove_file(&job.previous().0.unwrap().outputs[0]).unwrap();
+        assert_eq!(warnings(&fakes, &film), first);
+    }
+
+    /// An overlay refused as well takes nothing from the option that is
+    /// strict about the presentations.
+    #[cfg(unix)]
+    #[test]
+    fn strict_presentations_fail_a_run_whose_overlay_is_refused() {
+        for (options, folds, kept) in [
+            ("--presentations", "in 0 of 12 restart intervals", true),
+            (
+                "--presentations --strict-presentations",
+                "in 0 of 12 restart intervals",
+                false,
+            ),
+            (
+                "--presentations --strict-presentations",
+                "themselves, in every one of 12 restart intervals",
+                true,
+            ),
+        ] {
+            let mut fakes = Fakes::new("strict");
+            let program = fakes.tools.script(
+                "harlettizer-strict",
+                &format!(
+                    r#"case "$*" in
+--version) exit ;;
+"encode --help") echo --mono-prefix; echo --overlay; exit ;;
+esac
+said="$*"
+while [ "$1" != --out ]; do shift; done
+echo "$said" > "$2"
+echo '  presentations the folds {folds}'
+{REFUSED}"#
+                ),
+            );
+            fakes.config.tools.harlettizer = Some(program);
+            fakes.config.hz_opts = options.into();
+            let film = fakes.film("film.mkv");
+            fakes.separated(&film);
+            let (_, result) = fakes.run(std::slice::from_ref(&film));
+            assert_eq!(result.is_ok(), kept, "{options} {folds}: {result:?}");
+            if let Err(why) = result {
+                assert!(why.to_string().contains("the folds in 0 of 12"), "{why}");
+            }
+        }
+    }
+
+    /// The list is read where the options have it written, which they ask
+    /// for themselves.
+    #[cfg(unix)]
+    #[test]
+    fn passages_listed_where_the_options_say_are_read_there() {
+        for between in [" ", "="] {
+            let mut fakes = Fakes::new("their-list");
+            iamf_encoder(&mut fakes, REFUSED);
+            let film = fakes.film("film.mkv");
+            let job = fakes.separated(&film);
+            let list = job.dir.with_file_name("their-list.tsv");
+            fakes.config.encoders = Encoder::Iamf.into();
+            fakes.config.iamf_opts = format!("--overlay-passages{between}{}", list.display());
+            let said = warnings(&fakes, &film);
+            assert_eq!(said[0].1.len(), 1, "{said:?}");
+            assert!(list.is_file());
+            let stream = job.dir.join(&job.previous().0.unwrap().encodes[0].stream);
+            let command = fs::read_to_string(stream).unwrap();
+            assert_eq!(
+                command.matches("--overlay-passages").count(),
+                1,
+                "{command}"
+            );
+        }
+    }
+
     /// harlettizer refuses the overlay of each: both tracks are kept.
     #[cfg(unix)]
     #[test]
     fn a_refused_iamf_in_both_codecs_keeps_both() {
         let mut fakes = Fakes::new("refused-both");
-        iamf_encoder(
-            &mut fakes,
-            "echo 'error: overlay: 3.0 % of the voiced blocks put a source more than 3 dB \
-             from the level it asked for' >&2; exit 1",
-        );
+        iamf_encoder(&mut fakes, REFUSED);
         let film = fakes.film("film.mkv");
         let job = fakes.separated(&film);
         fakes.config.encoders = Encoder::Iamf.into();

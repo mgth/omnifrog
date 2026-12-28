@@ -152,7 +152,9 @@ warning: TrueHD Atmos by harlettizer: written, with voices outside harlettizer's
 
 The voices heard from elsewhere come first, then the other bounds, each in the film's order.
 Passages under a second are counted and not listed. The warning is in the run's log too, beside the
-track. The list takes a harlettizer that has `--overlay-passages`; one that has not says only how
+track, and a later run that keeps the stream gives it again. Only a refusal is kept this way: an
+encoder that fails for anything else as well, `--strict-presentations` included, fails the run. The
+list takes a harlettizer that has `--overlay-passages`; one that has not says only how
 much of the film is past a bound. A bound declined in the options (`--overlay-cost 0`) is not judged
 and warns of nothing. Dee, which re-clusters the whole scene, has no such bounds.
 

@@ -4,6 +4,7 @@
 //! The child holds the GPU for as long as it lives, idle or not, and the
 //! separation wants the GPU to itself ([`crate::worker`]): whoever owns a
 //! [`Batch`] closes it ([`Batch::release`]) before anything but an encode.
+use super::Ended;
 use crate::run::{self, Stream};
 use crate::{Error, Result};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -46,16 +47,25 @@ impl Batch {
         self.takes
     }
 
-    pub(super) fn lines(
+    pub(super) fn lines(&mut self, command: Command, line: impl FnMut(Stream, &str)) -> Ended {
+        self.probe(Path::new(command.get_program()));
+        match request(&command).filter(|_| self.supported) {
+            Some(request) => self
+                .submit(&command, &request, line)
+                .unwrap_or_else(Ended::Cut),
+            None => super::alone(command, line),
+        }
+    }
+
+    /// Hand the job to the child, one that was over between two jobs
+    /// replaced first. An error for a child that gave no answer.
+    fn submit(
         &mut self,
-        command: Command,
+        command: &Command,
+        request: &[u8],
         mut line: impl FnMut(Stream, &str),
-    ) -> Result<()> {
+    ) -> Result<Ended> {
         let path = Path::new(command.get_program());
-        self.probe(path);
-        let Some(request) = request(&command).filter(|_| self.supported) else {
-            return run::lines(command, line);
-        };
         if let Some(worker) = &mut self.worker
             && worker.over().map_err(|e| Error::io(path, e))?
         {
@@ -65,11 +75,12 @@ impl Batch {
             self.worker = Some(Worker::new(path)?);
         }
         let worker = self.worker.as_mut().unwrap();
-        let result = worker.run(&request, &mut line);
-        if result.is_err() {
+        let result = worker.run(request, &mut line);
+        let well = matches!(result, Ok(Ended::Well));
+        if !well {
             let _ = worker.child.kill();
         }
-        if result.is_err() || worker.ended {
+        if !well || worker.ended {
             self.worker = None;
         }
         result
@@ -136,7 +147,8 @@ impl Worker {
         Ok(self.child.try_wait()?.is_some() || self.lines.try_recv().is_ok())
     }
 
-    fn run(&mut self, request: &[u8], line: &mut impl FnMut(Stream, &str)) -> Result<()> {
+    /// How the job ended by the child's own answer; an error without one.
+    fn run(&mut self, request: &[u8], line: &mut impl FnMut(Stream, &str)) -> Result<Ended> {
         let written = self.child.stdin.as_mut().unwrap().write_all(request);
         if written.is_err() {
             // It is of no more use, and has perhaps said why.
@@ -178,11 +190,11 @@ impl Worker {
         if !answered {
             return Err(Error::msg("harlettizer stopped mid-encode"));
         }
-        if success {
-            Ok(())
+        Ok(if success {
+            Ended::Well
         } else {
-            Err(Error::msg("harlettizer failed to encode the current file"))
-        }
+            Ended::Failed(Error::msg("harlettizer failed to encode the current file"))
+        })
     }
 }
 
@@ -218,14 +230,16 @@ mod tests {
         cmd.args(["-c", "echo ordinary"]);
         let mut batch = Batch::default();
         let mut lines = Vec::new();
-        batch.lines(cmd, |_, s| lines.push(s.to_owned())).unwrap();
+        let ended = batch.lines(cmd, |_, s| lines.push(s.to_owned()));
+        assert!(matches!(ended, Ended::Well), "{ended:?}");
         assert_eq!(lines, ["ordinary"]);
         assert!(batch.worker.is_none());
     }
 
-    /// The first answer of the encoder below, and its second.
+    /// What the encoder below says of its first job and of its second, and
+    /// how the second ends.
     #[cfg(unix)]
-    fn two_jobs(name: &str, second: &str) -> (Vec<String>, Vec<String>, Batch) {
+    fn two_jobs(name: &str, second: &str) -> (Vec<String>, Vec<String>, Ended, Batch) {
         let tools = crate::fake::Tools::new(name);
         let encoder = tools.script(
             "encoder",
@@ -241,27 +255,23 @@ read -r request
         );
         let mut batch = Batch::default();
         let mut first = Vec::new();
-        batch
-            .lines(run::command(&encoder), |_, s| first.push(s.to_owned()))
-            .unwrap();
+        let ended = batch.lines(run::command(&encoder), |_, s| first.push(s.to_owned()));
+        assert!(matches!(ended, Ended::Well), "{ended:?}");
         first.sort();
         let mut second = Vec::new();
-        assert!(
-            batch
-                .lines(run::command(&encoder), |_, s| second.push(s.to_owned()))
-                .is_err()
-        );
-        (first, second, batch)
+        let ended = batch.lines(run::command(&encoder), |_, s| second.push(s.to_owned()));
+        (first, second, ended, batch)
     }
 
     #[cfg(unix)]
     #[test]
     fn failed_jobs_are_not_replayed_and_release_the_worker() {
-        let (first, second, batch) = two_jobs(
+        let (first, second, ended, batch) = two_jobs(
             "batch-refused",
             r"printf '\000HZB1 ERROR\n'
 printf 'error: overlay: refused\n\000HZB1 ERROR\n' >&2",
         );
+        assert!(matches!(ended, Ended::Failed(_)), "{ended:?}");
         assert_eq!(first, ["first", "progress 1%"]);
         assert_eq!(second, ["error: overlay: refused"]);
         assert!(batch.worker.is_none());
@@ -272,13 +282,14 @@ printf 'error: overlay: refused\n\000HZB1 ERROR\n' >&2",
     #[cfg(unix)]
     #[test]
     fn a_pipe_closed_after_its_answer_loses_nothing_of_the_other() {
-        let (_, second, batch) = two_jobs(
+        let (_, second, ended, batch) = two_jobs(
             "batch-closed",
             r"printf '\000HZB1 ERROR\n'
 exec 1>&-
 sleep 0.3
 printf 'error: overlay: refused\n\000HZB1 ERROR\n' >&2",
         );
+        assert!(matches!(ended, Ended::Failed(_)), "{ended:?}");
         assert_eq!(second, ["error: overlay: refused"]);
         assert!(batch.worker.is_none());
     }
@@ -289,10 +300,11 @@ printf 'error: overlay: refused\n\000HZB1 ERROR\n' >&2",
     #[test]
     fn an_encoder_that_dies_fails_its_job_and_its_reason_is_kept() {
         for last in ["", r"printf '\000HZB1 OK\n' >&2"] {
-            let (_, second, batch) = two_jobs(
+            let (_, second, ended, batch) = two_jobs(
                 "batch-died",
                 &format!("exec 1>&-\nsleep 0.3\necho 'error: no memory left' >&2\n{last}"),
             );
+            assert!(matches!(ended, Ended::Cut(_)), "{ended:?}");
             assert_eq!(second, ["error: no memory left"]);
             assert!(batch.worker.is_none());
         }
@@ -313,9 +325,10 @@ echo 'error: no device' >&2"#,
         let mut command = run::command(&encoder);
         command.arg("x".repeat(512 * 1024));
         let mut said = Vec::new();
-        let why = Batch::default()
-            .lines(command, |_, s| said.push(s.to_owned()))
-            .unwrap_err();
+        let Ended::Cut(why) = Batch::default().lines(command, |_, s| said.push(s.to_owned()))
+        else {
+            panic!("an encoder that gave no answer")
+        };
         assert_eq!(said, ["error: no device"]);
         assert!(why.to_string().contains("writing to harlettizer"), "{why}");
     }

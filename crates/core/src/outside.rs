@@ -212,28 +212,30 @@ impl Passage {
             let names: Vec<String> = self.voices.iter().map(|v| name(voices, *v)).collect();
             names.join(", ")
         };
-        let (worst, limit) = (self.worst, self.limit);
+        let whole = |value: f64| told(value, self.limit, 0);
+        let percent = |value: f64| told(100.0 * value, 100.0 * self.limit, 0);
         let what = match self.bound {
-            Bound::Drift => format!(
-                "{worst:.0}° off its place, {:.0}° past the limit of {limit:.0}°",
-                worst - limit
-            ),
-            Bound::Cost => format!(
-                "placement error {:.0} %, {:.0} points past the limit of {:.0} %",
-                100.0 * worst,
-                100.0 * (worst - limit),
-                100.0 * limit
-            ),
-            Bound::Spread => format!(
-                "no element holds more than {:.0} % of it, {:.0} points short of the {:.0} % asked",
-                100.0 * worst,
-                100.0 * (limit - worst),
-                100.0 * limit
-            ),
-            Bound::Level => format!(
-                "{worst:.1} dB off the level asked for, {:.1} dB past the limit of {limit:.1} dB",
-                worst - limit
-            ),
+            Bound::Drift => {
+                let [worst, past, limit] = whole(self.worst);
+                format!("{worst}° off its place, {past}° past the limit of {limit}°")
+            }
+            Bound::Cost => {
+                let [worst, past, limit] = percent(self.worst);
+                format!("placement error {worst} %, {past} points past the limit of {limit} %")
+            }
+            Bound::Spread => {
+                let [worst, short, limit] = percent(self.worst);
+                format!(
+                    "no element holds more than {worst} % of it, {short} points short of the \
+                     {limit} % asked"
+                )
+            }
+            Bound::Level => {
+                let [worst, past, limit] = told(self.worst, self.limit, 1);
+                format!(
+                    "{worst} dB off the level asked for, {past} dB past the limit of {limit} dB"
+                )
+            }
             Bound::Stranded => "no element to carry it".to_string(),
         };
         format!(
@@ -242,6 +244,16 @@ impl Passage {
             clock(begin + self.to)
         )
     }
+}
+
+/// A value past a limit, how far, and the limit, to `decimals` places, or
+/// to as many as it takes for how far not to read as nothing.
+fn told(worst: f64, limit: f64, decimals: usize) -> [String; 3] {
+    let past = (worst - limit).abs();
+    let places = (decimals..=9)
+        .find(|places| past * 10f64.powi(*places as i32) >= 0.5)
+        .unwrap_or(decimals);
+    [worst, past, limit].map(|value| format!("{value:.places$}"))
 }
 
 fn name(voices: &[String], index: usize) -> String {
@@ -396,6 +408,34 @@ drift\t5\t5084.640\t5088.907\t3.387\t54.162\t5085.000\t30
             "0:00:00.0 – 0:00:02.0  the voices: 3.1 dB off the level asked for, 1.1 dB past the \
              limit of 2.0 dB"
         );
+        // A hair past its bound is not at it.
+        for (refusal, row, expected) in [
+            (
+                level,
+                "level\t-\t0\t2\t2\t0.9605798\t1\t0.96",
+                "the voices: 0.961 dB off the level asked for, 0.001 dB past the limit of \
+                 0.960 dB",
+            ),
+            (
+                DRIFT,
+                "drift\t1\t0\t2\t2\t30.2\t1\t30",
+                "L: 30.2° off its place, 0.2° past the limit of 30.0°",
+            ),
+            (
+                COST,
+                "cost\t1\t0\t2\t2\t0.502\t1\t0.5",
+                "L: placement error 50.2 %, 0.2 points past the limit of 50.0 %",
+            ),
+            (
+                spread,
+                "spread\t1\t0\t2\t2\t0.4996\t1\t0.5",
+                "L: no element holds more than 49.96 % of it, 0.04 points short of the 50.00 % \
+                 asked",
+            ),
+        ] {
+            let said = told(refusal, row);
+            assert!(said.ends_with(expected), "{said}");
+        }
         let stranded = "error: overlay: 40 source-blocks (6.0 %) were judged with no element to carry them at all";
         assert_eq!(
             told(stranded, "stranded\t5\t0\t2\t2\t0\t1\t0"),
