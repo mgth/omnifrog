@@ -688,10 +688,24 @@ fn require_dee(config: &Config) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((program, wine))
 }
 
-/// Refuse a run that has a stream of `encoder`'s to make when what makes it
-/// is missing or cannot run, saying what to set and where: asked before the
-/// run starts, so hours of separation are not spent to learn it at the end.
-pub fn require(config: &Config, encoder: Encoder) -> Result<()> {
+/// Refuse a directory Dee cannot work in: it opens no path with a character
+/// outside ASCII. The job's own name is made plain; the work directory
+/// above it is the user's.
+fn dee_opens(dir: &Path) -> Result<()> {
+    if dir.to_string_lossy().is_ascii() {
+        return Ok(());
+    }
+    Err(Error::msg(format!(
+        "{}: Dee cannot open a path with an accent in it; move work_dir somewhere plain",
+        dir.display()
+    )))
+}
+
+/// Refuse a run that has a stream of `encoder`'s to make in `job` when what
+/// makes it is missing, cannot run or cannot work where the job is, saying
+/// what to set and where: asked before the run starts, so hours of
+/// separation are not spent to learn it at the end.
+pub fn require(config: &Config, job: &Job, encoder: Encoder) -> Result<()> {
     let starts =
         |path: &Path, tool| tools::starts(path, tool).map_err(|why| needed(encoder, tool, why));
     match encoder {
@@ -709,6 +723,7 @@ pub fn require(config: &Config, encoder: Encoder) -> Result<()> {
             .map_err(|why| needed(encoder, Tool::Harlettizer, why)),
         Encoder::Dee => {
             let (program, wine) = require_dee(config)?;
+            dee_opens(&job.master_dir())?;
             starts(&program, Tool::Dee)?;
             wine.map_or(Ok(()), |wine| starts(&wine, Tool::Wine))
         }
@@ -846,12 +861,7 @@ pub fn dee(
 ) -> Result<Encoded> {
     let (program, wine) = require_dee(config)?;
     let dir = job.master_dir();
-    if !dir.to_string_lossy().is_ascii() {
-        return Err(Error::msg(format!(
-            "{}: Dee cannot open a path with an accent in it; move work_dir somewhere plain",
-            dir.display()
-        )));
-    }
+    dee_opens(&dir)?;
     let clusters = match clusters {
         0..=12 => 12,
         13..=14 => 14,
