@@ -76,17 +76,19 @@ class Windows(unittest.TestCase):
             sep.omnifrog_exact_windows = False
             worker.element_pymss(ctx, tmp, path, 0, 1, "0")
             sep.omnifrog_exact_windows = True
-            worker.prime_suivi(ctx, "out", sr, held, path)
-            results = {"voix": [], "sansvoix": []}
-            for count, last in [(block + ahead, False), (len(x), True)]:
-                worker.bloc_suivi(ctx, tmp, "out", sr, count, last, [path], "0")
+            # The second time, the input was whole before the first block.
+            for first in [(block + ahead, False), (len(x), True)]:
+                worker.prime_suivi(ctx, "out", sr, held, path)
+                results = {"voix": [], "sansvoix": []}
+                for count, last in [first, (len(x), True)]:
+                    worker.bloc_suivi(ctx, tmp, "out", sr, count, last, [path], "0")
+                    for name, pieces in results.items():
+                        pieces.append(sf.read(Path(tmp) / f"out.{name}.wav", dtype="float32")[0])
+                self.assertNotIn("out", worker.SUIVIS)
                 for name, pieces in results.items():
-                    pieces.append(sf.read(Path(tmp) / f"out.{name}.wav", dtype="float32")[0])
-            self.assertNotIn("out", worker.SUIVIS)
-            for name, pieces in results.items():
-                ref = sf.read(Path(tmp) / f"in.{name}.wav", dtype="float32")[0]
-                self.assertEqual(ref.shape, (len(x),))
-                np.testing.assert_array_equal(ref.view("u4"), np.concatenate(pieces).view("u4"))
+                    ref = sf.read(Path(tmp) / f"in.{name}.wav", dtype="float32")[0]
+                    self.assertEqual(ref.shape, (len(x),))
+                    np.testing.assert_array_equal(ref.view("u4"), np.concatenate(pieces).view("u4"))
 
     def test_a_mono_input_comes_back_folded_and_a_pair_does_not(self):
         """Whole elements, by pymss and by MSST: what crosses the network."""

@@ -971,26 +971,14 @@ impl<'a> Follower<'a> {
         if self.decode_ended() != Some(true) {
             return sides;
         }
-        // The decoder is done: every file is as long as it will be. What
-        // was never begun goes; whatever was made of the rest is kept, and
-        // finished by its machine.
+        // The decoder is done: every file is as long as it will be.
         for (s, side) in sides.iter_mut().enumerate() {
             let (Some(machine), Some(common)) = (&mut side.machine, &commons[s]) else {
                 continue;
             };
             self.drain_returns(machine, common, None, progress);
             let grid = side.grid;
-            for stream in &mut machine.streams {
-                stream.length = stream.held();
-            }
-            let (kept, gone): (Vec<Stream>, Vec<Stream>) = std::mem::take(&mut machine.streams)
-                .into_iter()
-                .partition(|stream| stream.blocks > 0);
-            for stream in gone {
-                common.made(stream.pass, None, progress);
-                machine.let_go(stream);
-            }
-            machine.streams = kept;
+            machine.keep_begun(common, progress);
             if let Some(grid) = grid {
                 let left: u64 = machine
                     .streams
@@ -1815,7 +1803,8 @@ impl Followed {
             Some(i) => i,
             None => {
                 // Extraction took each pass from this line before assigning
-                // it, including passes held on other machines.
+                // it, including passes held on other machines, and put back
+                // the ones nobody had begun ([`Machine::keep_begun`]).
                 let Some(pass) = common
                     .line
                     .lock()
@@ -1997,6 +1986,49 @@ impl Machine {
             let _ = worker.forget(&stream.base);
         }
         stream.remove();
+    }
+
+    /// The decoder is done, and every file as long as it will be: what was
+    /// begun is kept, and finished by this machine; the rest goes, back in
+    /// the line for the time the original leaves the dub
+    /// ([`Followed::advance_dub`]).
+    ///
+    /// A first block's prefix is a beginning too, if the element turned out
+    /// long enough for the worker to use it. Beside other machines only one
+    /// is kept, and only where nothing else was begun: a kept element is
+    /// this machine's alone to make, and that one it would have taken
+    /// anyway, while several would wait here for a slow machine with a fast
+    /// one idle — for half a block of each, at most.
+    fn keep_begun(&mut self, common: &Common, progress: Progress) {
+        for stream in &mut self.streams {
+            stream.length = stream.held();
+        }
+        let mut prefixes = match common.named {
+            false => usize::MAX,
+            true if self.streams.iter().any(|stream| stream.blocks > 0) => 0,
+            true => 1,
+        };
+        let (kept, gone): (Vec<Stream>, Vec<Stream>) = std::mem::take(&mut self.streams)
+            .into_iter()
+            .partition(|stream| {
+                if stream.blocks > 0 {
+                    return true;
+                }
+                let useful = stream.primed && stream.length >= stream.grid.ready_at(0);
+                let keep = useful && prefixes > 0;
+                prefixes -= usize::from(keep);
+                keep
+            });
+        for stream in gone {
+            let pass = stream.pass;
+            common.made(pass, None, progress);
+            // Gone from the disk first: whoever takes the pass writes there.
+            self.let_go(stream);
+            let mut line = common.line.lock().unwrap_or_else(|p| p.into_inner());
+            line.push_back(pass);
+            line.make_contiguous().sort_unstable();
+        }
+        self.streams = kept;
     }
 
     pub(super) fn take_worker(&mut self) -> Option<Worker> {
@@ -3798,6 +3830,103 @@ mod tests {
                 streams: Vec::new(),
             }],
         }
+    }
+
+    /// **What the end of the extraction finds barely begun.** The prefixes
+    /// computed serve the elements long enough for them, one alone beside
+    /// other machines; the rest is let go.
+    #[test]
+    fn first_prefixes_outlive_the_extraction() {
+        for (frames, others, expected) in [
+            (32_000, false, vec![0, 1]),
+            (32_000, true, vec![0]),
+            // Shorter than a first block and what it needs after it: made
+            // at once, without the prefix.
+            (STEP + AHEAD - 1, false, vec![]),
+        ] {
+            let bench = Bench::new("prime-end");
+            let film = Film::objects(3, frames);
+            let whole = bench.whole(&film, Pairs::default());
+            let job = bench.job("followed", Pairs::default());
+            let dir = job.extract_dir();
+            film.grow(&dir, frames, Duration::ZERO, None, &|| true, None);
+            let master = MasterSet::read(&dir.join("vo.atmos")).unwrap();
+            let follower = Follower::new(
+                &bench.config,
+                &job,
+                &bench.model,
+                &bench.model,
+                &[],
+                Pairs::default(),
+            );
+            let mut common = follower.original_common(&master, &quiet).unwrap().unwrap();
+            common.named = others;
+            let env = [(MOCK_PRIME, "1".to_string())];
+            let mut worker = Worker::start_command(mock(&env), None, &quiet).unwrap();
+            let grid = worker.grid(common.rate).unwrap();
+            let held = worker.prime_at().unwrap();
+            let mut streams = Vec::new();
+            for primed in [true, true, false] {
+                let pass = common.line.lock().unwrap().pop_front().unwrap();
+                let mut stream = Stream::new(pass, &common, grid).unwrap();
+                if primed {
+                    worker
+                        .prime(&Ask {
+                            base: &stream.base,
+                            out_dir: &stream.stems,
+                            rate: stream.rate,
+                            held,
+                            whole: false,
+                            inputs: &stream.raw,
+                        })
+                        .unwrap();
+                    stream.primed = true;
+                }
+                streams.push(stream);
+            }
+            let mut machine = Machine {
+                device: 0,
+                worker: Some(worker),
+                streams,
+            };
+            machine.keep_begun(&common, &quiet);
+            let followed = Followed {
+                common,
+                machines: vec![machine],
+            };
+            assert_eq!(followed.passes(), expected, "{frames} {others}");
+            film.rename(&dir);
+            bench.separate(&job, Some(followed), &Beside::default(), &[], &quiet);
+            same(&Bench::outputs(&job), &whole);
+        }
+    }
+
+    /// A channel taken during the extraction, and not begun by its end, is
+    /// there to advance while the original finishes.
+    #[test]
+    fn a_dub_channel_taken_and_not_begun_is_still_advanced() {
+        let bench = Bench::new("ahead-returned");
+        let film = Film::objects(2, 4_000).dubbed();
+        let expected = bench.whole(&film, Pairs::default());
+        let job = bench.job("ahead", Pairs::default());
+        film.extracted(&job.extract_dir());
+        bench.separate(&job, None, &Beside::default(), &[], &quiet);
+        let mut dub = waiting_dub(&bench, &job, &film, &[]);
+        let machine = &mut dub.machines[0];
+        let grid = machine.worker.as_mut().unwrap();
+        let grid = grid.grid(dub.common.rate).unwrap();
+        let taken: Vec<usize> = dub.common.line.lock().unwrap().drain(..).collect();
+        for &pass in taken.iter().rev() {
+            let stream = Stream::new(pass, &dub.common, grid).unwrap();
+            machine.streams.push(stream);
+        }
+        machine.keep_begun(&dub.common, &quiet);
+        assert!(dub.passes().is_empty());
+        assert_eq!(*dub.common.line.lock().unwrap(), taken);
+        assert!(dub.advance_dub(&quiet).unwrap());
+        assert_eq!(dub.passes(), taken[..1]);
+        bench.separate_dub(&job, &film.channels(), Some(dub), &[], &quiet);
+        same(&Bench::outputs(&job), &expected);
     }
 
     #[test]
