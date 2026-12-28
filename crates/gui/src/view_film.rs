@@ -462,7 +462,7 @@ fn trial(ui: &mut Ui, form: &mut DubForm, media: &Media) {
         form.mkv = false;
     }
     ui.add_enabled_ui(form.trial, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::DragValue::new(&mut form.seconds)
                     .range(10.0..=36_000.0)
@@ -650,13 +650,17 @@ pub(crate) mod tests {
         assert_eq!(offered("hz,iamf", "flac,opus", "--codec opus"), each);
     }
 
+    /// The first is the narrowest window with its text twice as large.
+    pub const WIDTHS: [f32; 4] = [380.0, 760.0, 1040.0, 1900.0];
+
     /// What `draw` puts on a screen this wide, as its texts.
     pub fn texts(width: f32, mut draw: impl FnMut(&mut Ui)) -> Vec<String> {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut shapes = Vec::new();
         for _ in 0..3 {
-            let size = vec2(width, 3000.0);
+            // What is below the screen is not drawn, and so not looked at.
+            let size = vec2(width, 20_000.0);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 ..Default::default()
@@ -665,6 +669,8 @@ pub(crate) mod tests {
             output.textures_delta.clear();
             shapes = output.shapes;
         }
+        // Every one that runs past the edge, to be told all at once.
+        let mut past = Vec::new();
         let texts: Vec<_> = shapes
             .iter()
             .filter_map(|shape| {
@@ -672,22 +678,33 @@ pub(crate) mod tests {
                 // draws nothing has no place: a button without a name has an
                 // empty text.
                 let rect = shape.shape.visual_bounding_rect();
-                let right = if rect.is_finite() { rect.right() } else { 0.0 };
+                let clip = shape.clip_rect.right();
+                let right = match rect.is_finite() {
+                    false => 0.0,
+                    // A field shows a part of what is typed in it.
+                    true if clip < width => rect.right().min(clip),
+                    true => rect.right(),
+                };
                 match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text().is_empty() => None,
                     egui::Shape::Text(text) => {
                         let text = text.galley.text().to_string();
-                        assert!(right <= width, "{text:?} ends at {right} of {width}");
+                        if right > width {
+                            past.push(format!("{right}: {text:?}"));
+                        }
                         Some(text)
                     }
                     shape => {
                         // A rule across the window ends with half its thickness.
-                        assert!(right <= width + 0.5, "{shape:?} ends at {right} of {width}");
+                        if right > width + 0.5 {
+                            past.push(format!("{right}: {shape:?}"));
+                        }
                         None
                     }
                 }
             })
             .collect();
+        assert!(past.is_empty(), "past {width}:\n{}", past.join("\n"));
         assert!(
             !texts
                 .iter()
@@ -729,8 +746,7 @@ pub(crate) mod tests {
             presentation: None,
             experimental: false,
         };
-        // The first is the narrowest window with its text twice as large.
-        for width in [380.0, 760.0, 1040.0, 1900.0] {
+        for width in WIDTHS {
             let ctx = egui::Context::default();
             let mut app = App::build(&ctx, Ok(Config::default()), None, false);
             app.config.encoders = "hz,dee,joc,dtsx,iamf".parse().unwrap();
@@ -804,6 +820,104 @@ pub(crate) mod tests {
             };
             assert!(texts.iter().any(|t| t == setting), "{format}: {texts:?}");
         }
+    }
+
+    /// A path with nowhere to break a line, longer than any window.
+    pub fn long_path() -> PathBuf {
+        ["", &"f".repeat(120), &"g".repeat(120), &"h".repeat(120)]
+            .join("/")
+            .into()
+    }
+
+    /// Everything that is typed, chosen or read from a file, as long as it
+    /// can be, from the narrowest window to a wide one: what is long is cut or
+    /// wraps, and nothing pushes its card out.
+    #[test]
+    fn the_longest_values_fit_any_window() {
+        let word = "w".repeat(150);
+        let mut app = ready(&egui::Context::default());
+        app.config.encoders = "hz,dee,joc,dtsx,iamf,iamf-bed".parse().unwrap();
+        app.config.hz_opts = format!("--gpu {word} --drc {word} --thorough --curves");
+        app.config.joc_opts = format!("--gpu {word} --bitrate {word} --dialnorm -23.123456789012");
+        app.config.dts_opts = format!("--gpu {word} --layout {word} --bits {word}");
+        app.config.iamf_codecs = "flac,opus".parse().unwrap();
+        app.config.iamf_bitrate = u32::MAX;
+        app.config_error = Some(long_path().display().to_string());
+        app.source = Some(long_path().with_extension("mkv"));
+        app.more = vec![long_path(); 12];
+        let named = |index, codec, scene: bool| AudioTrack {
+            channels: 24,
+            bit_rate: 24_567_000,
+            language: Some("zh-hant-hk".into()),
+            title: Some(word.clone()),
+            probe_error: Some(long_path().display().to_string()),
+            ..track(
+                index,
+                codec,
+                scene.then(|| Spatial {
+                    label: word.clone(),
+                    kind: "dtsx".into(),
+                    objects: Some(118),
+                    fixed: Some(16),
+                    presentation: Some(word.clone()),
+                    experimental: true,
+                }),
+            )
+        };
+        app.media = Some(Ok(Media {
+            path: long_path(),
+            duration: 0.0,
+            title: Some(word.clone()),
+            audio: vec![
+                named(101, Codec::TrueHd, true),
+                named(102, Codec::Ac3, false),
+            ],
+            subtitles: 128,
+            video: 1,
+        }));
+        (app.original, app.dub) = (Some(101), Some(102));
+        app.form.out_dir = Some(long_path());
+        app.form.gain_db = -12.0;
+        app.form.trial = true;
+        let missing = |name: &str, encoding| Check {
+            name: name.into(),
+            status: Status::Missing,
+            detail: long_path().display().to_string(),
+            encoding,
+        };
+        let options = ["", "--codec opus --headphones", "--codec \"opus"];
+        let times = [
+            (300.0, 3723.025),
+            (35_999.123_456_789, 35_999.123_456_789),
+            (12.000_000_000_1, 0.000_000_000_1),
+        ];
+        for (n, (seconds, start)) in times.into_iter().enumerate() {
+            (app.form.seconds, app.form.start) = (seconds, start);
+            app.config.iamf_opts = match n {
+                // The controls in use, then the free options in their place.
+                0 => String::new(),
+                _ => format!("{} {word}", options[n]),
+            };
+            app.config_detached = n == 1;
+            app.checks = Some(match n {
+                0 => Vec::new(),
+                1 => vec![missing("harlettizer", true), missing(&word, true)],
+                _ => vec![missing("ffmpeg", false), missing(&word, false)],
+            });
+            for width in WIDTHS {
+                let texts = texts(width, |ui| {
+                    crate::view_formats::tests::unfold(ui.ctx());
+                    theme::set_open(ui.ctx(), egui::Id::new("films"), true);
+                    theme::content(ui, |ui| super::ui(&mut app, ui));
+                    start_bar(&mut app, ui);
+                });
+                assert!(texts.iter().any(|t| *t == time_of_day(start)), "{texts:?}");
+            }
+        }
+        // A film that does not read, and one being read.
+        app.media = Some(Err(long_path().display().to_string()));
+        app.probing = true;
+        texts(380.0, |ui| theme::content(ui, |ui| super::ui(&mut app, ui)));
     }
 
     /// An app with a film whose two tracks are chosen, on a machine where

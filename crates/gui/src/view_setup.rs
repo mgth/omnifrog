@@ -1055,4 +1055,89 @@ mod tests {
             assert!(!texts.iter().any(|t| t == "/usr/bin/ffmpeg"));
         }
     }
+
+    /// What the machine, the files and the other machines call themselves,
+    /// as long as can be.
+    #[test]
+    fn the_longest_values_fit_any_window() {
+        use crate::view_film::tests::{WIDTHS, long_path};
+        use omnifrog_core::config::Inference;
+        use omnifrog_core::remote::{Probe, protocol};
+        use omnifrog_core::setup::{Device, Recommendation};
+        let word = "w".repeat(150);
+        let path = long_path().display().to_string();
+        let ctx = egui::Context::default();
+        let mut app = App::build(&ctx, Ok(Config::default()), None, false);
+        app.catalogue = omnifrog_core::models::Catalogue::load().ok();
+        let ready = |busy| Verdict::Ready {
+            probe: Probe {
+                version: word.clone(),
+                protocol: protocol(),
+                device: word.clone(),
+                vram: Some((123.4, 128.0)),
+                missing: Vec::new(),
+            },
+            busy,
+        };
+        let verdicts = [
+            ready(false),
+            ready(true),
+            Verdict::LeftOut(path.clone()),
+            Verdict::Unreachable(path.clone()),
+        ];
+        let host = |n: usize| format!("{n}{word}");
+        app.config.remotes = (0..verdicts.len()).map(|n| Remote::new(host(n))).collect();
+        for remote in &mut app.config.remotes {
+            remote.batch_size = u32::MAX;
+        }
+        let verdicts = verdicts.into_iter().enumerate();
+        app.remotes = Some(verdicts.map(|(n, verdict)| (host(n), verdict)).collect());
+        app.config.work_dir = Some(long_path());
+        app.config.models_dir = Some(long_path());
+        app.config_error = Some(path.clone());
+        app.tool_refused = Some(path.clone());
+        app.checks = Some(
+            [Status::Ok, Status::Warning, Status::Missing]
+                .into_iter()
+                .flat_map(|status| {
+                    ["harlettizer", "model vo", &word].map(|name| Check {
+                        name: name.into(),
+                        status: status.clone(),
+                        detail: path.clone(),
+                        encoding: false,
+                    })
+                })
+                .collect(),
+        );
+        for gpu in [Gpu::Cpu, Gpu::Mps] {
+            for (inference, asking) in [(Inference::default(), false), (Inference::msst(), true)] {
+                app.device = Some((
+                    Device {
+                        gpu,
+                        name: word.clone(),
+                        memory: Some(u64::MAX),
+                    },
+                    Recommendation {
+                        inference: Inference::default(),
+                        reason: path.clone(),
+                    },
+                ));
+                app.config.inference = inference;
+                app.config.inference.batch_size = u32::MAX;
+                (app.asking_remotes, app.checking) = (asking, asking);
+                app.config_detached = asking;
+                if asking {
+                    app.config.models.vo = word.clone();
+                    app.config.models.vf = word.clone();
+                }
+                for width in WIDTHS {
+                    let texts = texts(width, |ui| {
+                        theme::set_open(ui.ctx(), egui::Id::new("licenses"), true);
+                        theme::content(ui, |ui| super::ui(&mut app, ui));
+                    });
+                    assert!(texts.iter().any(|t| t == "Other machines"), "{texts:?}");
+                }
+            }
+        }
+    }
 }

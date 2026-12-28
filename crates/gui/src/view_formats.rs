@@ -619,7 +619,7 @@ fn iamf(ui: &mut Ui, config: &mut Config) {
                         .on_disabled_hover_text("FLAC only: Opus has no depth");
                 });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
             codec_switch(
                 ui,
                 config,
@@ -628,17 +628,12 @@ fn iamf(ui: &mut Ui, config: &mut Config) {
                  bitrate, …-iamf-opus64.mka",
             );
             let bitrate = config.iamf_bitrate;
-            // Where there is no room for more, the hover says of what.
-            let unit = match ui.available_width() < 155.0 {
-                true => " kbit/s",
-                false => " kbit/s a channel",
-            };
             ui.add_enabled(
                     config.iamf_codecs.contains(IamfCodec::Opus),
                     egui::DragValue::new(&mut config.iamf_bitrate)
                         .range(holding(6..=256, bitrate))
                         .speed(1.0)
-                        .suffix(unit),
+                        .suffix(" kbit/s"),
                 )
                 .on_hover_text(
                     "of each channel: a coupled pair is coded at twice it and the LFE at a \
@@ -646,6 +641,7 @@ fn iamf(ui: &mut Ui, config: &mut Config) {
                      about 46",
                 )
                 .on_disabled_hover_text("Opus only: FLAC is lossless");
+            theme::note(ui, "a channel");
             });
         });
     });
