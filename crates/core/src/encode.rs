@@ -61,7 +61,9 @@
 mod batch;
 pub(crate) use batch::Batch;
 
-use crate::config::{Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec};
+use crate::config::{
+    Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec, option_value,
+};
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
 use crate::progress::{Event, Progress};
@@ -176,19 +178,7 @@ pub fn dts_is_x(options: &str) -> bool {
 /// The layout `harlettizer dts` handed these options renders to in place of
 /// the DTS:X profile's 7.1.4; `None` when it writes that profile.
 fn dts_layout(options: &str) -> Option<String> {
-    let options = split(options).unwrap_or_default();
-    let mut layout = None;
-    let mut words = options.iter();
-    while let Some(word) = words.next() {
-        if word == "--layout" {
-            layout = words.next().map(String::as_str);
-        } else if let Some(value) = word.strip_prefix("--layout=") {
-            layout = Some(value);
-        }
-    }
-    layout
-        .filter(|layout| *layout != "7.1.4")
-        .map(str::to_string)
+    option_value(options, "--layout").filter(|layout| layout != "7.1.4")
 }
 
 /// What `encoder` writes in a run with these `dts_opts`, as a person names
@@ -1239,6 +1229,16 @@ fn iamf_summary(said: &[String]) -> String {
     parts.join("; ")
 }
 
+/// The depth a lossless IAMF stream was coded at, from its summary, where
+/// harlettizer says it: `FLAC 16-bit`.
+pub(crate) fn coded_depth(summary: &str) -> Option<u32> {
+    summary
+        .split("; ")
+        .filter_map(|part| part.strip_suffix("-bit")?.rsplit_once(' '))
+        .find(|(codec, _)| ["FLAC", "LPCM"].contains(codec))
+        .and_then(|(_, bits)| bits.parse().ok())
+}
+
 /// What a rendered encode says of itself, in one line: how it was coded —
 /// the rate, or the layers — and for joint object coding how many objects
 /// carry the scene and what was folded into them; then the loudness, and
@@ -1924,6 +1924,8 @@ mod tests {
             "12 bed channels, 11 objects, rendered to 7.1.4 on the room's cube; FLAC 24-bit; \
              -27.4 LKFS on 7.1.4, -25.9 LKFS on stereo"
         );
+        assert_eq!(coded_depth(&iamf_summary(&said)), Some(24));
+        assert_eq!(coded_depth("5 objects; Opus 64 kbit/s; -27.4 LKFS"), None);
         let mut clipped = said.clone();
         clipped.push("warning: the render clipped 3 samples".into());
         assert!(iamf_summary(&clipped).ends_with("; the render clipped 3 samples"));

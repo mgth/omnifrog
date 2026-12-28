@@ -609,8 +609,22 @@ impl Manifest {
                     None if encoded => previous.encoder_options(state.track()),
                     None => return None,
                 };
+                // An earlier version recorded an overlay as rounded to the
+                // original's depth where the stream is coded at a coarser one.
+                let coded = match state.track() {
+                    Track {
+                        encoder: Encoder::Iamf,
+                        codec: Some(IamfCodec::Flac | IamfCodec::Lpcm),
+                    } => Coded::of(&options)
+                        .bits
+                        .or_else(|| crate::encode::coded_depth(&state.summary)),
+                    _ => None,
+                };
                 (made_with == options).then_some(EncodeState {
                     options: Some(options),
+                    depth: state
+                        .depth
+                        .map(|depth| coded.map_or(depth, |coded| depth.min(coded))),
                     ..state
                 })
             })
@@ -1381,6 +1395,42 @@ pub(crate) mod tests {
         assert_eq!(lower.resume_at(Some(&both)), Some(Step::Encode));
         lower.carry_over(&both);
         assert_eq!(lower.encodes, both.encodes[..2]);
+    }
+
+    /// A stream kept from a version that recorded the original's depth says
+    /// the one it is coded at, when that is coarser and known.
+    #[test]
+    fn a_kept_iamf_records_no_finer_depth_than_it_is_coded_at() {
+        let flac = "11 objects; FLAC 16-bit; -27.4 LKFS";
+        for (encoder, bits, free, summary, expected) in [
+            (Encoder::Iamf, Some(16), "", "", 16),
+            (Encoder::Iamf, None, "", flac, 16),
+            (Encoder::Iamf, None, "--codec lpcm --bits 16", "", 16),
+            (Encoder::Iamf, Some(24), "", "", 20),
+            // Nothing says what it was coded at.
+            (Encoder::Iamf, None, "", "", 20),
+            (Encoder::Iamf, None, "--codec opus", "", 20),
+            (Encoder::Hz, Some(16), "", "", 20),
+        ] {
+            let mut previous = manifest();
+            previous.encoders = encoder.into();
+            previous.iamf_bits = bits;
+            previous.iamf_opts = free.into();
+            previous.encodes = vec![EncodeState {
+                codec: None,
+                summary: summary.into(),
+                depth: Some(20),
+                options: Some(previous.encoder_options(previous.tracks()[0])),
+                ..encoded(encoder, "3.master/vf")
+            }];
+            let mut current = previous.clone();
+            current.carry_over(&previous);
+            assert_eq!(
+                current.encodes[0].depth,
+                Some(expected),
+                "{encoder:?} {bits:?} {free} {summary}"
+            );
+        }
     }
 
     #[test]

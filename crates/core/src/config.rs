@@ -1044,14 +1044,21 @@ impl Track {
 /// kbit/s a channel.
 const ENCODER_OPUS_BITRATE: u32 = 96;
 
+/// Whether a word is a flag of its own, `--curves`, and so not the value of
+/// the one before it, which has none then. `-27` is a value.
+fn is_flag(word: &str) -> bool {
+    word.strip_prefix("--")
+        .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
 /// The value free options give a flag, written `--flag value` or
 /// `--flag=value`; the last one, as the encoder would read it.
 pub fn option_value(free: &str, flag: &str) -> Option<String> {
-    let mut words = words(free).into_iter();
+    let mut words = words(free).into_iter().peekable();
     let mut found = None;
     while let Some(word) = words.next() {
         if word == flag {
-            found = words.next().or(found);
+            found = words.next_if(|next| !is_flag(next)).or(found);
         } else if let Some(value) = word.strip_prefix(flag).and_then(|w| w.strip_prefix('=')) {
             found = Some(value.to_string());
         }
@@ -1066,7 +1073,8 @@ pub fn has_switch(free: &str, flag: &str) -> bool {
 
 /// Give a flag of free options this value, or take the flag out; every other
 /// option stays as it is, in its place. This is how a front end's controls
-/// and the options typed by hand are one and the same setting. Options that
+/// and the options typed by hand are one and the same setting. A flag left
+/// without its value takes nothing of the next one's with it. Options that
 /// cannot be split (an unbalanced quote) are left alone.
 pub fn set_option(free: &mut String, flag: &str, value: Option<&str>) {
     let new = value.map(|value| vec![flag.to_string(), value.to_string()]);
@@ -1085,11 +1093,11 @@ fn replace(free: &mut String, flag: &str, valued: bool, mut new: Option<Vec<Stri
     };
     let glued = format!("{flag}=");
     let mut kept = Vec::new();
-    let mut old = old.into_iter();
+    let mut old = old.into_iter().peekable();
     while let Some(word) = old.next() {
         if word == flag {
             if valued {
-                old.next();
+                old.next_if(|next| !is_flag(next));
             }
         } else if !(valued && word.starts_with(&glued)) {
             kept.push(word);
@@ -1780,6 +1788,42 @@ remotes:
         assert_eq!(free, "--gpu hip");
         set_switch(&mut free, "--thorough", true);
         assert!(has_switch(&free, "--thorough"));
+        // A flag whose value is not there leaves the next one alone.
+        for (from, flag, value, to) in [
+            (
+                "--bitrate --curves",
+                "--bitrate",
+                "640",
+                "--bitrate 640 --curves",
+            ),
+            (
+                "--layout --adpcm",
+                "--layout",
+                "7.1",
+                "--layout 7.1 --adpcm",
+            ),
+            (
+                "--headphones --positions polar",
+                "--headphones",
+                "binaural",
+                "--headphones binaural --positions polar",
+            ),
+            (
+                "--x 1 --dialnorm",
+                "--dialnorm",
+                "-24",
+                "--x 1 --dialnorm -24",
+            ),
+        ] {
+            assert_eq!(option_value(from, flag), None, "{from}");
+            let mut free = from.to_string();
+            set_option(&mut free, flag, Some(value));
+            assert_eq!(free, to);
+            assert_eq!(option_value(&free, flag).as_deref(), Some(value));
+        }
+        let mut free = "--bitrate --curves".to_string();
+        set_option(&mut free, "--bitrate", None);
+        assert_eq!(free, "--curves");
         // A quote goes through; one left open is not touched.
         let mut free = r#""it's" --x 1"#.to_string();
         set_option(&mut free, "--x", Some("2"));
