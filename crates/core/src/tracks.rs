@@ -68,12 +68,20 @@ pub fn dub_part(media: &Media, chosen: &AudioTrack) -> Option<String> {
     Some(format!("dub-track-{}", chosen.index))
 }
 
-/// `eng`, `fre_ca`; empty when the track does not say.
+/// `eng`, `fre_ca`; empty when the track does not say. A language is one
+/// whichever of its codes the track carries: `fra` is `fre` here.
 fn language_part(track: &AudioTrack) -> String {
     let language = track.language.as_deref();
     let code = match iso3(language) {
         "und" => primary(language),
         code => code.to_string(),
+    };
+    let code = match TWO_CODES
+        .iter()
+        .find(|(_, other, two)| code == *other || code == *two)
+    {
+        Some((code, ..)) => code.to_string(),
+        None => code,
     };
     match code.as_str() {
         "" | "und" => String::new(),
@@ -224,6 +232,31 @@ const LEAVE_AS_IS: [&str; 34] = [
     "tur", "ara", "heb", "hin", "tha", "ukr", "rum", "ron",
 ];
 
+/// The languages ISO 639-2 gives two codes, all of them: the bibliographic
+/// one, the terminological one, and the ISO 639-1 one.
+const TWO_CODES: [(&str, &str, &str); 20] = [
+    ("alb", "sqi", "sq"),
+    ("arm", "hye", "hy"),
+    ("baq", "eus", "eu"),
+    ("bur", "mya", "my"),
+    ("chi", "zho", "zh"),
+    ("cze", "ces", "cs"),
+    ("dut", "nld", "nl"),
+    ("fre", "fra", "fr"),
+    ("geo", "kat", "ka"),
+    ("ger", "deu", "de"),
+    ("gre", "ell", "el"),
+    ("ice", "isl", "is"),
+    ("mac", "mkd", "mk"),
+    ("mao", "mri", "mi"),
+    ("may", "msa", "ms"),
+    ("per", "fas", "fa"),
+    ("rum", "ron", "ro"),
+    ("slo", "slk", "sk"),
+    ("tib", "bod", "bo"),
+    ("wel", "cym", "cy"),
+];
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -371,6 +404,31 @@ pub(crate) mod tests {
                 "dub-track-11"
             ]
         );
+    }
+
+    /// Two codes of one language are one language: the title tells the dubs
+    /// apart, and the region still does.
+    #[test]
+    fn a_language_is_the_same_under_each_of_its_codes() {
+        let named = |language: &str, title: &str, other: &str| {
+            let film = media(vec![
+                track(1, Codec::Eac3, 8, "fre", "VFF"),
+                track(2, Codec::Ac3, 6, other, ""),
+                track(3, Codec::Ac3, 6, language, title),
+            ]);
+            dub_part(&film, &film.audio[2]).unwrap()
+        };
+        assert_eq!(named("fra", "VFQ", "eng"), "dub-vfq");
+        assert_eq!(named("fra-CA", "VFQ", "eng"), "dub-fre_ca");
+        assert_eq!(named("fra-CA", "VFQ", "fr-CA"), "dub-vfq");
+        for (one, other, two) in TWO_CODES {
+            for (a, b) in [(one, other), (other, one), (two, other), (other, two)] {
+                assert_eq!(named(a, "Kino", b), "dub-kino", "{a} {b}");
+            }
+            if one != "fre" {
+                assert_eq!(named(other, "Kino", "eng"), format!("dub-{one}"));
+            }
+        }
     }
 
     #[test]
