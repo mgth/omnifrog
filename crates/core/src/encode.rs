@@ -882,7 +882,11 @@ impl Said {
         if refusals.is_empty() || !self.only_refused() || !whole {
             return Err(self.failure(e, log));
         }
-        let list = passages.and_then(|list| fs::read_to_string(&list.path).ok());
+        // The options can name a pipe or a device, and reading one could
+        // wait for ever: those have no list to read again.
+        let list = passages
+            .filter(|list| list.path.is_file())
+            .and_then(|list| fs::read_to_string(&list.path).ok());
         Ok(Some(Outside::new(&refusals, list.as_deref())))
     }
 
@@ -1554,6 +1558,43 @@ fn job_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The options can have the passages listed into a pipe: what went
+    /// through it is gone, and the run does not wait for more.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_written_to_a_pipe_is_not_read_again() {
+        use crate::outside::tests::COST;
+        let dir = std::env::temp_dir().join(format!("omnifrog-pipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (out, path) = (dir.join("vf.thd"), dir.join("list"));
+        fs::write(&out, b"stream").unwrap();
+        assert!(
+            crate::run::command("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let said = Said {
+            lines: Vec::new(),
+            errors: vec![COST.into()],
+            last_complaint: Some(VERDICT.into()),
+            conclusion: Some(VERDICT.into()),
+        };
+        // Beside the test, which fails where the run would wait.
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let list = Listed { path, ours: false };
+            let failed = Ended::Failed(Error::msg("exit status: 1"));
+            let _ = done.send(said.kept(failed, &out, Path::new("log"), Some(&list)));
+        });
+        let kept = ended.recv_timeout(std::time::Duration::from_secs(10));
+        let outside = kept.expect("an answer").unwrap().expect("a warning");
+        assert_eq!((outside.refusals.len(), outside.passages.len()), (1, 0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// How harlettizer concludes on an overlay it refused.
     const VERDICT: &str = "harlettizer: vf.thd: refused: the overlay is outside 1 of its bounds; \

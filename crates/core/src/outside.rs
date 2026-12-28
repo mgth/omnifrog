@@ -247,13 +247,20 @@ impl Passage {
 }
 
 /// A value past a limit, how far, and the limit, to `decimals` places, or
-/// to as many as it takes for how far not to read as nothing.
+/// to as many as it takes for how far not to read as nothing, nor the value
+/// as the limit.
 fn told(worst: f64, limit: f64, decimals: usize) -> [String; 3] {
-    let past = (worst - limit).abs();
-    let places = (decimals..=9)
-        .find(|places| past * 10f64.powi(*places as i32) >= 0.5)
-        .unwrap_or(decimals);
-    [worst, past, limit].map(|value| format!("{value:.places$}"))
+    let to = |places: usize| {
+        [worst, (worst - limit).abs(), limit].map(|value| format!("{value:.places$}"))
+    };
+    // Asked of what is written: a half can round to nothing.
+    let apart = |[worst, past, limit]: &[String; 3]| {
+        worst != limit && past.contains(|c: char| c.is_ascii_digit() && c != '0')
+    };
+    (decimals..=12)
+        .map(to)
+        .find(apart)
+        .unwrap_or_else(|| to(decimals))
 }
 
 fn name(voices: &[String], index: usize) -> String {
@@ -373,6 +380,23 @@ drift\t5\t5084.640\t5088.907\t3.387\t54.162\t5085.000\t30
                 "1:34:44.6 – 1:34:48.9  voice 4, voice 5: 62° off its place, 32° past the limit of 30°"
             ]
         );
+    }
+
+    #[test]
+    fn a_value_past_its_limit_never_reads_as_at_it() {
+        for (worst, limit, decimals, expected) in [
+            (62.027, 30.0, 0, ["62", "32", "30"]),
+            // A half goes to the even side, which can be nothing.
+            (30.5, 30.0, 0, ["30.5", "0.5", "30.0"]),
+            (31.5, 31.0, 0, ["31.5", "0.5", "31.0"]),
+            (0.25, 0.2, 1, ["0.25", "0.05", "0.20"]),
+            // Apart by a whole one, and both rounded to the same.
+            (30.4, 29.6, 0, ["30.4", "0.8", "29.6"]),
+            (49.96, 50.0, 0, ["49.96", "0.04", "50.00"]),
+            (2.0, 2.0, 1, ["2.0", "0.0", "2.0"]),
+        ] {
+            assert_eq!(told(worst, limit, decimals), expected);
+        }
     }
 
     #[test]
