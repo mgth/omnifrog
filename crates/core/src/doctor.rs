@@ -103,7 +103,13 @@ pub fn run(config: &Config) -> Vec<Check> {
     }
     let override_broken = rocm.is_some_and(|report| report.broken.is_some());
 
-    checks.push(work_dir(config));
+    let work = config.work_dir();
+    checks.push(work_dir(
+        &work,
+        work.is_dir(),
+        work.parent().is_some_and(|p| p.is_dir()),
+        config.encoders.contains(Encoder::Dee),
+    ));
 
     for tool in tools::Tool::here() {
         let needed = match tool {
@@ -213,33 +219,24 @@ pub fn run(config: &Config) -> Vec<Check> {
     checks
 }
 
-/// The jobs' directory: there or to be created, and one Dee can open when
-/// the configuration encodes with it.
-fn work_dir(config: &Config) -> Check {
-    let work = config.work_dir();
-    let there = work.is_dir();
+/// The jobs' directory: `there` already, or to be created in a `parent` that
+/// is, and one Dee can open when the configuration encodes with it (`dee`).
+fn work_dir(work: &Path, there: bool, parent: bool, dee: bool) -> Check {
     let plain = work.to_str().is_some_and(|s| s.is_ascii());
-    let mut notes = Vec::new();
-    if !there {
-        notes.push("will be created");
-    }
-    if !plain {
-        notes.push("not ASCII: Dee cannot use it");
-    }
-    let found = there || work.parent().is_some_and(|p| p.is_dir());
-    let refused = !plain && config.encoders.contains(Encoder::Dee);
+    let note = match (there, plain) {
+        (true, true) => "",
+        (true, false) => " (not ASCII: Dee cannot use it)",
+        (false, true) => " (will be created)",
+        (false, false) => " (will be created; not ASCII: Dee cannot use it)",
+    };
     check(
         "work dir",
-        if found && !refused {
+        if (there || parent) && (plain || !dee) {
             Status::Ok
         } else {
             Status::Warning
         },
-        if notes.is_empty() {
-            work.display().to_string()
-        } else {
-            format!("{} ({})", work.display(), notes.join("; "))
-        },
+        format!("{}{note}", work.display()),
     )
 }
 
@@ -435,7 +432,6 @@ fn torch_report(python: &Path, msst: &Path, without_override: bool) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Encoders;
     use crate::tools::Tool;
     use std::path::PathBuf;
 
@@ -451,55 +447,24 @@ mod tests {
     /// is refused at the encode, and what is fine is folded in the window.
     #[test]
     fn a_work_directory_dee_cannot_open_is_a_warning_with_dee() {
-        let dir = scratch("work");
-        let accented = dir.join("séances");
-        std::fs::create_dir_all(&accented).unwrap();
-        for (work, encoder, status, notes) in [
-            (&dir, Encoder::Dee, Status::Ok, vec![]),
-            (
-                &accented,
-                Encoder::Hz,
-                Status::Ok,
-                vec!["Dee cannot use it"],
-            ),
-            (
-                &accented,
-                Encoder::Dee,
-                Status::Warning,
-                vec!["Dee cannot use it"],
-            ),
-            (
-                &accented.join("new"),
-                Encoder::Dee,
-                Status::Warning,
-                vec!["will be created", "Dee cannot use it"],
-            ),
-            (
-                &dir.join("new"),
-                Encoder::Dee,
-                Status::Ok,
-                vec!["will be created"],
-            ),
-            (
-                &dir.join("a/b"),
-                Encoder::Hz,
-                Status::Warning,
-                vec!["will be created"],
-            ),
+        use Status::{Ok, Warning};
+        let (plain, accented) = ("/films (1)/work", "/séances/work");
+        let refused = " (not ASCII: Dee cannot use it)";
+        let new = " (will be created)";
+        let both = " (will be created; not ASCII: Dee cannot use it)";
+        for (work, there, parent, dee, status, note) in [
+            (plain, true, true, true, Ok, ""),
+            (accented, true, true, false, Ok, refused),
+            (accented, true, true, true, Warning, refused),
+            (plain, false, true, true, Ok, new),
+            (accented, false, true, false, Ok, both),
+            (accented, false, true, true, Warning, both),
+            (plain, false, false, false, Warning, new),
         ] {
-            let config = Config {
-                work_dir: Some(work.clone()),
-                encoders: Encoders::one(encoder),
-                ..Config::default()
-            };
-            let said = work_dir(&config);
-            assert_eq!(said.status, status, "{} {encoder:?}", work.display());
-            for note in &notes {
-                assert!(said.detail.contains(note), "{}", said.detail);
-            }
-            assert_eq!(said.detail.contains('('), !notes.is_empty());
+            let said = work_dir(Path::new(work), there, parent, dee);
+            assert_eq!(said.status, status, "{}, Dee: {dee}", said.detail);
+            assert_eq!(said.detail, format!("{work}{note}"));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn harletty_at(path: PathBuf) -> Config {
