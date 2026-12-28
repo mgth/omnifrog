@@ -89,7 +89,7 @@ would rather not type it:
   bitrate, its codecs, what it runs on), and unfolds its settings with a click. A control there
   writes its option into the format's own `…_opts`; *Options*, folded at the end of the settings,
   shows them and takes any other. An option no control shows is counted under the format's name,
-  and one the encoder would refuse (without its value, given twice) is said there.
+  and an option of harlettizer's without its value, or given twice, is said there.
   Then the voices' offset, the duplicates, where the track goes, start over.
   `omnifrog-gui FILM.mkv` opens with it.
 - **Progress.** The six steps, each with the time it took once it is done (those an earlier run did
@@ -231,16 +231,20 @@ original to fit sixteen elements, and neither keeps the original's stream untouc
   stream is checked through two decoders and not yet through a receiver's own. Its options are
   `dts_opts` (or `--dts-opts "…"`), empty by default; `--layout 7.1` or `5.1` there writes DTS-HD
   Master Audio without the extension, and the track is then named `DTS-HD MA Français` and its
-  output `…-dts.mka`. Written as `3.master/vf-dts.mka`, the track named `DTS:X Français`, the output
+  output `…-dts-71.mka` or `…-dts-51.mka`. Written as `3.master/vf-dts.mka`, the track named `DTS:X Français`, the output
   `<film>.Omnifrog-<model codes>-dtsx.mka`.
 
   ```
   harlettizer dts <job>/3.master/vf.atmos --out <job>/3.master/vf-dts.mka --progress [--mono-prefix <job>/3.master/wave] <dts_opts>
   ```
 
-At a rate other than 768, the output of `joc` says it, `…-joc-640.mka`: a track at another rate is
-written beside the first, not over it. Without a `--bitrate` harlettizer codes 448, and the output is
-`…-joc-448.mka`.
+These settings are in the output's name when they are not the usual ones, so a second try is written
+beside the first, not over it: `joc` at a rate other than 768, `…-joc-640.mka` (without a `--bitrate`
+harlettizer codes 448, and the output is `…-joc-448.mka`); `dtsx` in another layout or at 16 bits,
+`…-dts-51-16bit.mka`; Dee with `dee_elements` chosen, `…-dee-14.mka`. A track an earlier version
+wrote as `…-dts.mka`, or as `…-dee.mka` with its elements chosen, stays as it is, and the next run
+writes its own under the new name. No other option of an encoder's is in the name: a run that
+changes one writes over the track before it.
 
 Each needs a harlettizer that has the command (`ac3` with `--joc`, `dts`); one that has not is
 refused before the run starts, and `doctor` says which it found. Auro-3D is not among them:
@@ -301,7 +305,8 @@ description, commentary, hearing-impaired), the home dub before the Québec one,
 a better codec, a higher bit rate, and the container's order to break a tie.
 
 The track is written beside the film unless `--out DIR` says otherwise, as
-`<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`: one dotted segment after the film's name, so
+`<film>.Omnifrog-<model codes>-<hz|dee|joc|dtsx|iamf|iamf-bed>.mka`, some with a
+setting after it ([above](#e-ac-3-with-joint-object-coding-and-dtsx)): one dotted segment after the film's name, so
 everything before the last dot is still the film. It carries, as tags of the track,
 `OMNIFROG_DATE`, `OMNIFROG_MODELS`, `OMNIFROG_MANIFEST` (the job's parameters and measurements,
 without a path or a host name from the machines that made it: a path given in an encoder's options
@@ -505,7 +510,7 @@ iamf_opts: ""                    # `harlettizer iamf`'s options, either mode
 iamf_codec: flac                 # flac (lossless) | opus (lossy); or both, a track each: [flac, opus]
 iamf_bitrate: 64                 # Opus only: kbit/s a channel
 iamf_bits: 24                    # FLAC only: 16 | 24; left out, by the original's depth
-dee_elements: 16                 # Dee only: 12 | 14 | 16; left out, as many as the original has
+dee_elements: 16                 # Dee only: 12 | 14 | 16; left out, the nearest at or above the original's
 pairs: { original: false, dub: false, centre_twice: false }
 cancel_duplicates: true          # the dub's voices on the original's clock, the original's M&E taken out of them
 inference: { engine: pymss, overlap: 25, block_seconds: 300, batch_size: 1 }   # see below

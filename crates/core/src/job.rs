@@ -16,7 +16,7 @@
 
 use crate::config::{
     Coded, Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, IamfCodecs, Inference,
-    Pairs, Track, names_codec, rate_part,
+    Pairs, Track, dee_clusters, dts_part, names_codec, rate_part,
 };
 use crate::encode::same_options;
 use crate::models::Model;
@@ -844,14 +844,19 @@ impl Job {
     /// stream its bitrate, so it lands beside the lossless one of the same
     /// models rather than over it — by the codec it is really coded with,
     /// free options included. E-AC-3 says its own when it is not the usual
-    /// one ([`rate_part`]). A DTS stream whose layout the options change has
-    /// no DTS:X in it, and is `dts`: it lands beside the DTS:X one too.
+    /// one ([`rate_part`]), and so does a DTS its layout and its depth
+    /// ([`dts_part`]). Dee says the elements it was asked for: left to the
+    /// original's, they are not known before the extraction, and the name
+    /// is.
     fn encoder_part(&self, track: Track) -> String {
         let encoder = track.encoder;
-        if encoder == Encoder::Dtsx && !crate::encode::dts_is_x(&self.manifest.dts_opts) {
-            return "dts".into();
-        }
         let codec = match encoder {
+            Encoder::Dtsx => return dts_part(&self.manifest.encoder_options(track)),
+            Encoder::Dee => self
+                .manifest
+                .dee_elements
+                .map(|elements| dee_clusters(elements as usize).to_string())
+                .unwrap_or_default(),
             Encoder::Iamf | Encoder::IamfBed => {
                 Coded::of(&self.manifest.encoder_options(track)).name_part()
             }
@@ -1701,14 +1706,64 @@ pub(crate) mod tests {
             Job::new(&config, m.clone()).output_names(),
             [
                 "Some.Film.Omnifrog-uhav-ubb7-hz.mka",
-                "Some.Film.Omnifrog-uhav-ubb7-dts.mka"
+                "Some.Film.Omnifrog-uhav-ubb7-dts-51.mka"
             ]
         );
         m.mkv = true;
         assert_eq!(
             Job::new(&config, m).output_names(),
-            ["Some.Film.Omnifrog-uhav-ubb7-hz+dts.mkv"]
+            ["Some.Film.Omnifrog-uhav-ubb7-hz+dts-51.mkv"]
         );
+    }
+
+    /// The setting a stream is really made with is in its name when it is
+    /// not the usual one, wherever it was said, and the names of the usual
+    /// ones are what they always were.
+    #[test]
+    fn a_setting_that_is_not_the_usual_one_is_in_the_name() {
+        let name = |encoder: Encoder, m: &mut Manifest| {
+            m.encoders = encoder.into();
+            let names = Job::new(&Config::default(), m.clone()).output_names();
+            let [name] = names.as_slice() else {
+                panic!("{names:?}")
+            };
+            // One dotted segment after the film's name, whatever is in it.
+            let label = name.strip_prefix("Some.Film.Omnifrog-uhav-ubb7-").unwrap();
+            let label = label.strip_suffix(".mka").unwrap();
+            assert!(!label.contains('.'), "{label}");
+            label.to_string()
+        };
+        for (options, expected) in [
+            ("", "dtsx"),
+            ("--adpcm", "dtsx"),
+            ("--layout 7.1.4", "dtsx"),
+            ("--layout=7.1.4 --bits 24", "dtsx"),
+            ("--layout 7.1", "dts-71"),
+            ("--layout 7.1 --bits 24", "dts-71"),
+            ("--layout=5.1 --bits=16", "dts-51-16bit"),
+            ("--bits '16' --adpcm --layout \"7.1\"", "dts-71-16bit"),
+            // Never out of the directory, whatever is typed.
+            ("--layout ../5.1", "dts-51"),
+        ] {
+            let mut m = manifest();
+            m.dts_opts = options.into();
+            assert_eq!(name(Encoder::Dtsx, &mut m), expected, "{options}");
+        }
+        for (elements, expected) in [
+            (None, "dee"),
+            (Some(12), "dee-12"),
+            (Some(14), "dee-14"),
+            (Some(16), "dee-16"),
+            // What Dee would make of a count it does not have.
+            (Some(13), "dee-14"),
+            (Some(20), "dee-16"),
+        ] {
+            let mut m = manifest();
+            m.dee_elements = elements;
+            assert_eq!(name(Encoder::Dee, &mut m), expected, "{elements:?}");
+            // Nothing of it in another encoder's name.
+            assert_eq!(name(Encoder::Hz, &mut m), "hz");
+        }
     }
 
     #[test]

@@ -63,7 +63,8 @@ mod batch;
 pub(crate) use batch::Batch;
 
 use crate::config::{
-    Coded, Config, Encoder, IamfCodec, Track, has_switch, iamf_bits_for, names_codec, option_value,
+    Coded, Config, DTS_X_LAYOUT, Encoder, IamfCodec, Track, dee_clusters, has_switch,
+    iamf_bits_for, names_codec, option_value,
 };
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
@@ -183,7 +184,7 @@ pub fn dts_is_x(options: &str) -> bool {
 /// The layout `harlettizer dts` handed these options renders to in place of
 /// the DTS:X profile's 7.1.4; `None` when it writes that profile.
 fn dts_layout(options: &str) -> Option<String> {
-    option_value(options, "--layout").filter(|layout| layout != "7.1.4")
+    option_value(options, "--layout").filter(|layout| layout != DTS_X_LAYOUT)
 }
 
 /// What `encoder` writes in a run with these `dts_opts`, as a person names
@@ -981,11 +982,7 @@ pub fn dee(
     let (program, wine) = require_dee(config)?;
     let dir = job.master_dir();
     dee_opens(&dir)?;
-    let clusters = match clusters {
-        0..=12 => 12,
-        13..=14 => 14,
-        _ => 16,
-    };
+    let clusters = dee_clusters(clusters);
     let out = stream(job, Encoder::Dee);
     let log = dir.join(format!("dee_{REVOICED}.log"));
     let xml = dir.join(format!("dee_{REVOICED}.xml"));
@@ -1001,7 +998,7 @@ pub fn dee(
             &file_name(&out),
             &dir,
             &temporary,
-            clusters,
+            clusters as usize,
         ),
     )
     .map_err(|e| Error::io(&xml, e))?;

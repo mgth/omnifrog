@@ -1164,8 +1164,44 @@ const DEFAULT_JOC_BITRATE: u32 = 768;
 /// `--bitrate` reaches it.
 const ENCODER_JOC_BITRATE: u32 = 448;
 
+/// What a DTS stream made with these options puts in the output's name:
+/// `dtsx` for the profile harlettizer writes when it is asked for nothing,
+/// `dts-<layout>` for one without the extension, and the depth when it is
+/// not the usual one. Each is then written beside the others and not over
+/// them. The layout goes without its dot, `dts-51`: the name holds one.
+pub fn dts_part(options: &str) -> String {
+    let mut part = match option_value(options, "--layout") {
+        Some(layout) if layout != DTS_X_LAYOUT => {
+            let plain = |c: &char| c.is_ascii_alphanumeric();
+            format!("dts-{}", layout.chars().filter(plain).collect::<String>())
+        }
+        _ => "dtsx".to_string(),
+    };
+    let bits = option_value(options, "--bits").and_then(|bits| bits.parse::<u32>().ok());
+    if let Some(bits) = bits.filter(|bits| *bits != ENCODER_DTS_BITS) {
+        part.push_str(&format!("-{bits}bit"));
+    }
+    part
+}
+
+/// The layout of the DTS:X profile, what `harlettizer dts` renders to when
+/// no `--layout` reaches it.
+pub(crate) const DTS_X_LAYOUT: &str = "7.1.4";
+
+/// The depth `harlettizer dts` codes at when no `--bits` reaches it.
+const ENCODER_DTS_BITS: u32 = 24;
+
 /// The element counts Dee re-clusters a scene into.
 pub const DEE_ELEMENTS: [u32; 3] = [12, 14, 16];
+
+/// The count Dee makes of `elements`: the nearest it has at or above, and
+/// its largest for more.
+pub fn dee_clusters(elements: usize) -> u32 {
+    DEE_ELEMENTS
+        .into_iter()
+        .find(|count| *count as usize >= elements)
+        .unwrap_or(DEE_ELEMENTS[DEE_ELEMENTS.len() - 1])
+}
 
 /// A count chosen by hand is one Dee has: another would be rounded to one
 /// at the encode, and the track would say what it was not made with.
@@ -1175,7 +1211,7 @@ fn dee_elements<'de, D: serde::Deserializer<'de>>(
     let elements = Option::<u32>::deserialize(deserializer)?;
     match elements {
         Some(n) if !DEE_ELEMENTS.contains(&n) => Err(serde::de::Error::custom(format!(
-            "dee_elements: {n}: 12, 14 or 16, or left out for as many as the original has"
+            "dee_elements: {n}: 12, 14 or 16, or left out for the nearest at or above the original's"
         ))),
         _ => Ok(elements),
     }

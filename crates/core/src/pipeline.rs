@@ -2324,6 +2324,125 @@ echo "$said" > "$2"
         fakes.config.tools.harlettizer = Some(program);
     }
 
+    /// A harlettizer whose `dts` and a Dee that write what they were asked
+    /// for as their stream, and a mkvmerge that copies it into the track.
+    #[cfg(unix)]
+    fn settings_encoders(fakes: &mut Fakes) {
+        let harlettizer = r#"if [ "$1" = --version ]; then exit; fi
+if [ "$2" = --help ]; then echo "--out <OUT>"; echo "--layout <LAYOUT>"; exit; fi
+said="$*"
+while [ "$1" != --out ]; do shift; done
+echo "$said" > "$2""#;
+        let dee = r#"while [ "$1" != --xml ]; do shift; done
+grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
+        // The stream is the last argument.
+        let mkvmerge = r#"out="$3"; for stream; do :; done; cat "$stream" > "$out""#;
+        let tools = &mut fakes.config.tools;
+        tools.harlettizer = Some(fakes.tools.script("harlettizer-dts", harlettizer));
+        tools.dee = Some(fakes.tools.script("dee", dee));
+        tools.mkvmerge = Some(fakes.tools.script("mkvmerge-copy", mkvmerge));
+    }
+
+    /// The tracks beside the film, by what is after its name, and what each
+    /// holds.
+    #[cfg(unix)]
+    fn tracks_beside(fakes: &Fakes) -> std::collections::BTreeMap<String, String> {
+        let mut found = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(fakes.tools.dir()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if let Some((_, label)) = name.split_once("film.Omnifrog-")
+                && let Some(label) = label.strip_suffix(".mka")
+            {
+                // Without the codes of the models.
+                let label = label.splitn(3, '-').last().unwrap().to_string();
+                found.insert(label, fs::read_to_string(&path).unwrap());
+            }
+        }
+        found
+    }
+
+    /// Two runs of a film at two settings leave two tracks, each made at
+    /// its own; and a run at a setting already done makes nothing again.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_run_at_another_setting_leaves_the_first_one_s_track() {
+        let mut fakes = Fakes::new("two-settings");
+        settings_encoders(&mut fakes);
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        fakes.config.encoders = "dtsx,dee".parse().unwrap();
+        let dir = fakes.tools.dir().to_path_buf();
+        let mut run = |dts: &str, elements: Option<u32>| {
+            fakes.config.dts_opts = dts.into();
+            fakes.config.dee_elements = elements;
+            fakes.run(std::slice::from_ref(&film)).1.unwrap();
+            tracks_beside(&fakes)
+        };
+        let first = run("", None);
+        assert_eq!(first.keys().collect::<Vec<_>>(), ["dee", "dtsx"]);
+        assert!(first["dee"].contains(">12<"), "{first:?}");
+        let second = run("--layout 5.1 --bits 16", Some(14));
+        let third = run("--layout=5.1", Some(16));
+        let names = ["dee", "dee-14", "dee-16", "dts-51", "dts-51-16bit", "dtsx"];
+        assert_eq!(third.keys().collect::<Vec<_>>(), names);
+        for (name, held) in first.iter().chain(&second) {
+            assert_eq!(&third[name], held, "{name}");
+        }
+        assert!(third["dee-14"].contains(">14<"), "{third:?}");
+        assert!(third["dee-16"].contains(">16<"), "{third:?}");
+        assert!(third["dts-51-16bit"].contains("--layout 5.1 --bits 16"));
+        // The same again finds its tracks under these names: nothing to do.
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.to_str().unwrap();
+            if ["-dee-16.mka", "-dts-51.mka"]
+                .iter()
+                .any(|end| name.ends_with(end))
+            {
+                fs::write(path, "kept").unwrap();
+            }
+        }
+        let again = run("--layout=5.1", Some(16));
+        assert_eq!((&*again["dee-16"], &*again["dts-51"]), ("kept", "kept"));
+    }
+
+    /// A job kept from a version that named no setting: its track stays
+    /// where it is, and the stream is put under the new name, not encoded
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_named_without_its_setting_stays_and_is_not_encoded_again() {
+        for (encoder, old) in [(Encoder::Dee, "dee"), (Encoder::Dtsx, "dts")] {
+            let mut fakes = Fakes::new(&format!("old-name-{old}"));
+            settings_encoders(&mut fakes);
+            fakes.config.encoders = encoder.into();
+            fakes.config.dee_elements = Some(14);
+            fakes.config.dts_opts = "--layout 7.1".into();
+            let film = fakes.film("film.mkv");
+            let mut job = fakes.separated(&film);
+            record(&mut job, encoder);
+            let new = job.outputs()[0].clone();
+            let part = if encoder == Encoder::Dee {
+                "dee-14"
+            } else {
+                "dts-71"
+            };
+            let former = new.to_str().unwrap().replace(part, old);
+            fs::write(&former, "written before").unwrap();
+            job.manifest.outputs = vec![former.into()];
+            job.manifest.done = Step::Remux.number();
+            job.save().unwrap();
+
+            fakes.run(std::slice::from_ref(&film)).1.unwrap();
+            let tracks = tracks_beside(&fakes);
+            assert_eq!(tracks.len(), 2, "{tracks:?}");
+            assert_eq!(tracks[old], "written before");
+            // What `record` wrote as the stream: no encoder ran.
+            assert_eq!(tracks[part], "stream");
+        }
+    }
+
     /// Free options that say what to code with are the track's codec, in
     /// both modes: its stream is where a setting would have it, and a run
     /// whose settings then ask for the same keeps it and adds the other.
