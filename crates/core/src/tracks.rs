@@ -39,6 +39,64 @@ pub fn dub(media: &Media) -> Result<&AudioTrack> {
         })
 }
 
+/// What a dub that is not the usual one ([`dub`]) is called in the track's
+/// name, so that it lands beside the usual one's; `None` for that one. Its
+/// language, unless another track the voices could be taken from is in it
+/// too, as the home dub is for a Québec one: then its title, and its number
+/// when that says no more.
+pub fn dub_part(media: &Media, chosen: &AudioTrack) -> Option<String> {
+    if dub(media).is_ok_and(|usual| usual.index == chosen.index) {
+        return None;
+    }
+    let others = || {
+        let plain = media.audio.iter().filter(|t| !t.is_spatial());
+        plain.filter(|t| t.index != chosen.index)
+    };
+    let language = language_part(chosen);
+    if !language.is_empty() && others().all(|t| language_part(t) != language) {
+        return Some(language);
+    }
+    let title = title_part(chosen);
+    if !title.is_empty() && others().all(|t| title_part(t) != title && language_part(t) != title) {
+        return Some(title);
+    }
+    Some(format!("track-{}", chosen.index))
+}
+
+/// `eng`, `fre-ca`; empty when the track does not say.
+fn language_part(track: &AudioTrack) -> String {
+    let language = track.language.as_deref();
+    let code = match iso3(language) {
+        "und" => primary(language),
+        code => code.to_string(),
+    };
+    match code.as_str() {
+        "" | "und" => String::new(),
+        _ => name_part(&format!("{code} {}", region(language).unwrap_or_default())),
+    }
+}
+
+fn title_part(track: &AudioTrack) -> String {
+    name_part(track.title.as_deref().unwrap_or(""))
+}
+
+/// The first words of `text` as a part of a file's name: letters without
+/// their accents, digits, and hyphens between.
+fn name_part(text: &str) -> String {
+    let words = text::words(text).replace(|c: char| !c.is_ascii_alphanumeric(), " ");
+    let mut part = String::new();
+    for word in words.split_whitespace() {
+        if part.len() + word.len() >= 32 {
+            break;
+        }
+        if !part.is_empty() {
+            part.push('-');
+        }
+        part += word;
+    }
+    part
+}
+
 /// What the ranking compares, smallest first: not a side track, then the
 /// home dub before the Québec one, then more channels, a better codec, a
 /// higher bit rate, and — everything equal — the container's own order.
@@ -258,6 +316,50 @@ mod tests {
             track(3, Codec::Eac3, 6, "spa", ""),
         ]);
         assert_eq!(dub(&media).unwrap().index, 3);
+    }
+
+    /// The usual dub is not named; another is by the first of its language,
+    /// its title and its number that no other track has.
+    #[test]
+    fn a_dub_that_is_not_the_usual_one_is_named() {
+        let film = media(vec![
+            spatial(track(1, Codec::TrueHd, 8, "eng", "")),
+            track(2, Codec::Eac3, 8, "fre", "VFF DD+ 7.1"),
+            track(
+                3,
+                Codec::Ac3,
+                6,
+                "fre",
+                "VFQ (Québécois), AC-3 5.1 @ 448 kb/s, stéréo",
+            ),
+            track(4, Codec::Ac3, 6, "fr-CA", ""),
+            track(5, Codec::Ac3, 6, "en", "Commentary"),
+            track(6, Codec::Ac3, 2, "ger", "Kino"),
+            track(7, Codec::Ac3, 2, "ger", "KINO"),
+            track(8, Codec::Ac3, 2, "ger", "eng"),
+            track(9, Codec::Ac3, 2, "und", "日本語"),
+            track(10, Codec::Ac3, 2, "vie", ""),
+            track(11, Codec::Ac3, 2, "", ""),
+        ]);
+        let named: Vec<_> = film.audio[1..]
+            .iter()
+            .map(|t| dub_part(&film, t).unwrap_or_default())
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "",
+                "vfq-quebecois-ac-3-5-1-448-kb-s",
+                "fre-ca",
+                "eng",
+                "track-6",
+                "track-7",
+                "track-8",
+                "track-9",
+                "vie",
+                "track-11"
+            ]
+        );
     }
 
     #[test]

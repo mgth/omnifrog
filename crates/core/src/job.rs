@@ -339,6 +339,10 @@ pub struct Manifest {
     pub duration: f64,
     pub original: TrackRef,
     pub dub: TrackRef,
+    /// What the dub is called in the track's name, when it is not the one
+    /// a run takes by itself ([`crate::tracks::dub_part`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dub_part: Option<String>,
     /// Only this many seconds were read, for a trial run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
@@ -465,6 +469,7 @@ impl Manifest {
             duration: media.duration,
             original: TrackRef::of(original),
             dub: TrackRef::of(dub),
+            dub_part: crate::tracks::dub_part(media, dub),
             seconds: None,
             start: None,
             model_original: ModelRef::of(models.0),
@@ -929,8 +934,9 @@ impl Job {
             .join("-")
     }
 
-    /// `<film>.Omnifrog-<code>-<code>-<encoders>.<extension>`, a trial's
-    /// passage after the encoders ([`Manifest::trial_part`]).
+    /// `<film>.Omnifrog-<code>-<code>-<encoders>.<extension>`, after the
+    /// encoders a dub that is not the usual one ([`Manifest::dub_part`]) and
+    /// a trial's passage ([`Manifest::trial_part`]).
     ///
     /// One dotted segment after the film's name, never two: a tool that
     /// pairs the track with its film takes everything before the *last*
@@ -938,14 +944,15 @@ impl Job {
     /// `Some.Film.Omnifrog.uhav.mka` would make it believe in a film called
     /// `Some.Film.Omnifrog`.
     ///
-    /// The passage makes the name longer than the film's track: the film's
-    /// part of it is cut where the two would not fit, which a run would find
-    /// out once all is encoded.
+    /// The dub and the passage make the name longer than that of the film's
+    /// usual track: the film's part of it is cut where the two would not
+    /// fit, which a run would find out once all is encoded.
     fn named(&self, encoders: &str) -> String {
         let label = [
             "Omnifrog",
             &self.manifest.model_codes(),
             encoders,
+            self.manifest.dub_part.as_deref().unwrap_or(""),
             &self.manifest.trial_part(),
         ]
         .into_iter()
@@ -954,7 +961,7 @@ impl Job {
         .join("-");
         let extension = if self.manifest.mkv { "mkv" } else { "mka" };
         let rest = format!(".{label}.{extension}");
-        match self.manifest.is_trial() {
+        match self.manifest.is_trial() || self.manifest.dub_part.is_some() {
             true => fitted(&self.stem(), &rest, LONGEST_NAME),
             false => self.stem() + &rest,
         }
@@ -1112,6 +1119,7 @@ pub(crate) mod tests {
                 spatial: None,
                 start: 2.0,
             },
+            dub_part: None,
             seconds: None,
             start: None,
             model_original: ModelRef {
@@ -2109,6 +2117,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dub_that_is_not_the_usual_one_is_in_the_name() {
+        let mut m = manifest();
+        m.dub_part = Some("vfq".into());
+        m.encoders = "hz,joc".parse().unwrap();
+        m.joc_opts = "--bitrate 640".into();
+        let names = |m: &Manifest| Job::new(&Config::default(), m.clone()).output_names();
+        assert_eq!(
+            names(&m),
+            [
+                "Some.Film.Omnifrog-uhav-ubb7-hz-vfq.mka",
+                "Some.Film.Omnifrog-uhav-ubb7-joc-640-vfq.mka"
+            ]
+        );
+        m.seconds = Some(300.0);
+        assert_eq!(
+            names(&m)[0],
+            "Some.Film.Omnifrog-uhav-ubb7-hz-vfq-trial-300s.mka"
+        );
+        (m.seconds, m.mkv) = (None, true);
+        assert_eq!(
+            names(&m),
+            ["Some.Film.Omnifrog-uhav-ubb7-hz+joc-640-vfq.mkv"]
+        );
+    }
+
+    #[test]
     fn the_output_name_holds_one_dotted_segment_after_the_film() {
         let config = Config {
             work_dir: Some("/work".into()),
@@ -2323,6 +2357,12 @@ pub(crate) mod tests {
                 assert_ne!(trial, name(&format!("{film}b"), 3723.5));
                 let dir = job(&film, 3723.5).dir;
                 assert!(dir.file_name().unwrap().len() <= 255, "{dir:?}");
+                // Of another dub too, whole or not.
+                let mut other = job(&film, 0.0);
+                other.manifest.dub_part = Some("the-home-dub".into());
+                let named = other.output_names().remove(0);
+                assert!(named.ends_with("-hz-the-home-dub.mka"), "{named}");
+                assert!(named.len() <= LONGEST_NAME, "{} {named}", named.len());
                 // The film's own is what it was, whatever its length.
                 let own = format!("{film}.Omnifrog-uhav-ubb7-hz.mka");
                 assert_eq!(name(&film, 0.0), own);
