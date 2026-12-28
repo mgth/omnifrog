@@ -30,7 +30,17 @@ impl Tools {
     /// program starts, and until then nothing can run the script
     /// (`ETXTBSY`). So it is run here, to no effect, until it does. Nobody
     /// opens it for writing after that.
+    ///
+    /// One named harlettizer takes any option, and says of a master that is
+    /// not there what [`crate::judge`] waits for.
     pub(crate) fn script(&self, name: &str, body: &str) -> PathBuf {
+        let body = match name.starts_with("harlettizer") {
+            true => format!(
+                "case \"$2\" in */no-such-master.atmos) echo \"harlettizer: $2: not there\" >&2; \
+                 exit 1 ;; esac\n{body}"
+            ),
+            false => body.to_string(),
+        };
         let path = self.0.join(name);
         let mut file = fs::OpenOptions::new()
             .write(true)

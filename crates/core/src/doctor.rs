@@ -302,7 +302,7 @@ fn iamf(config: &Config, harlettizer: &Path) -> Check {
         encoding: true,
         ..check("iamf", status, detail)
     };
-    let help = match encode::iamf_help(harlettizer) {
+    let help = match encode::iamf_help(harlettizer, encode::HELP) {
         Ok(help) => help,
         Err(e) if config.encoders.any_iamf() => {
             return check(Status::Missing, &e.to_string());
@@ -368,7 +368,7 @@ fn rendering(config: &Config, harlettizer: &Path, encoder: Encoder) -> Check {
         encoding: true,
         ..check(name, status, detail)
     };
-    match encode::render_help(harlettizer, encoder) {
+    match encode::render_help(harlettizer, encoder, encode::HELP) {
         Ok(_) => check(
             name,
             Status::Ok,

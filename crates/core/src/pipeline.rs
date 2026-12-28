@@ -7,6 +7,7 @@
 
 use crate::config::{Config, Encoder, Encoders, IamfCodecs, Pairs, Track};
 use crate::job::{EncodeState, Job, Manifest, MasterState, SeparateState, Step};
+use crate::judge::{self, Verdict};
 use crate::master::{MasterSet, Revoiced, Trajectories};
 use crate::models::Catalogue;
 use crate::probe::{AudioTrack, Media};
@@ -166,6 +167,21 @@ fn run_one(
     result
 }
 
+/// An encode that failed for `why`, and what the next run has to do to use
+/// what was separated in `dir`: one that starts over, as this one was asked
+/// to (`restarted`), would begin at the extraction.
+fn encode_failed(why: &Error, dir: &Path, restarted: bool) -> Error {
+    let over = match restarted {
+        true => " without starting over (--restart)",
+        false => "",
+    };
+    Error::msg(format!(
+        "{why}\nWhat was separated is kept in {}. Run the film again{over}, with other options if \
+         those were refused, and it starts at the encode.",
+        dir.display()
+    ))
+}
+
 fn run_logged(
     config: &Config,
     options: &Options,
@@ -288,11 +304,33 @@ fn run_logged(
         let mut asked = Vec::new();
         for track in to_encode(&job) {
             // Options that do not read stop the encode: here, not there.
-            encode::split(&job.manifest.encoder_options(track))?;
+            let options = job.manifest.encoder_options(track);
+            encode::split(&options)?;
             // An IAMF in both codecs is one encoder.
             if !asked.contains(&track.encoder) {
                 encode::require(config, &job, track.encoder)?;
                 asked.push(track.encoder);
+            }
+            if track.encoder == Encoder::Dee {
+                continue;
+            }
+            // Nor are options harlettizer has something against.
+            let name = encode::described(track, &job.manifest.dts_opts);
+            match judge::options(config, track, &options) {
+                Verdict::Taken => {}
+                Verdict::Refused(why) => {
+                    return Err(Error::msg(format!(
+                        "{name}: harlettizer refuses `{options}`, and nothing was started:\n{why}"
+                    )));
+                }
+                Verdict::Unknown(why) => progress(Event::Warning {
+                    text: format!(
+                        "{name}: harlettizer could not be asked about `{options}` before the \
+                         run, which goes on; if it refuses them, it will be at the encode"
+                    ),
+                    why: vec![why],
+                    passages: Vec::new(),
+                }),
             }
         }
     }
@@ -574,7 +612,7 @@ fn run_logged(
                 {
                     series.batch.release();
                 }
-                encoded?;
+                encoded.map_err(|why| encode_failed(&why, &job.dir, options.restart))?;
             }
             Step::Remux => {
                 announce(step, progress);
@@ -829,9 +867,7 @@ fn warn(job: &Job, state: &EncodeState, warned: &mut Vec<Warned>, progress: Prog
     let Some(outside) = &state.outside else {
         return;
     };
-    let voices: Vec<String> = placement(job)
-        .map(|voices| voices.into_iter().map(|voice| voice.channel).collect())
-        .unwrap_or_default();
+    let voices = placement(job).map_or_else(|_| Vec::new(), |voices| voices::labels(&voices));
     let track = state.track().describe();
     let mut event = outside.warning(&track, &voices, job.manifest.original_begin());
     if let Event::Warning { why, passages, .. } = &mut event
@@ -2324,6 +2360,127 @@ echo "$said" > "$2"
         fakes.config.tools.harlettizer = Some(program);
     }
 
+    /// A harlettizer whose `dts` and a Dee that write what they were asked
+    /// for as their stream, and a mkvmerge that copies it into the track.
+    #[cfg(unix)]
+    fn settings_encoders(fakes: &mut Fakes) {
+        let harlettizer = r#"if [ "$1" = --version ]; then exit; fi
+if [ "$2" = --help ]; then echo "--out <OUT>"; echo "--layout <LAYOUT>"; exit; fi
+said="$*"
+while [ "$1" != --out ]; do shift; done
+echo "$said" > "$2""#;
+        let dee = r#"while [ "$1" != --xml ]; do shift; done
+grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
+        // The stream is the last argument.
+        let mkvmerge = r#"out="$3"; for stream; do :; done; cat "$stream" > "$out""#;
+        let tools = &mut fakes.config.tools;
+        tools.harlettizer = Some(fakes.tools.script("harlettizer-dts", harlettizer));
+        tools.dee = Some(fakes.tools.script("dee", dee));
+        tools.mkvmerge = Some(fakes.tools.script("mkvmerge-copy", mkvmerge));
+    }
+
+    /// The tracks beside the film, by what is after its name, and what each
+    /// holds.
+    #[cfg(unix)]
+    fn tracks_beside(fakes: &Fakes) -> std::collections::BTreeMap<String, String> {
+        let mut found = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(fakes.tools.dir()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if let Some((_, label)) = name.split_once("film.Omnifrog-")
+                && let Some(label) = label.strip_suffix(".mka")
+            {
+                // Without the codes of the models.
+                let label = label.splitn(3, '-').last().unwrap().to_string();
+                found.insert(label, fs::read_to_string(&path).unwrap());
+            }
+        }
+        found
+    }
+
+    /// Two runs of a film at two settings leave two tracks, each made at
+    /// its own; and a run at a setting already done makes nothing again.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_run_at_another_setting_leaves_the_first_one_s_track() {
+        let mut fakes = Fakes::new("two-settings");
+        settings_encoders(&mut fakes);
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        fakes.config.encoders = "dtsx,dee".parse().unwrap();
+        let dir = fakes.tools.dir().to_path_buf();
+        let mut run = |dts: &str, elements: Option<u32>| {
+            fakes.config.dts_opts = dts.into();
+            fakes.config.dee_elements = elements;
+            fakes.run(std::slice::from_ref(&film)).1.unwrap();
+            tracks_beside(&fakes)
+        };
+        let first = run("", None);
+        assert_eq!(first.keys().collect::<Vec<_>>(), ["dee", "dtsx"]);
+        assert!(first["dee"].contains(">12<"), "{first:?}");
+        let second = run("--layout 5.1 --bits 16", Some(14));
+        let third = run("--layout=5.1", Some(16));
+        let names = ["dee", "dee-14", "dee-16", "dts-51", "dts-51-16bit", "dtsx"];
+        assert_eq!(third.keys().collect::<Vec<_>>(), names);
+        for (name, held) in first.iter().chain(&second) {
+            assert_eq!(&third[name], held, "{name}");
+        }
+        assert!(third["dee-14"].contains(">14<"), "{third:?}");
+        assert!(third["dee-16"].contains(">16<"), "{third:?}");
+        assert!(third["dts-51-16bit"].contains("--layout 5.1 --bits 16"));
+        // The same again finds its tracks under these names: nothing to do.
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.to_str().unwrap();
+            if ["-dee-16.mka", "-dts-51.mka"]
+                .iter()
+                .any(|end| name.ends_with(end))
+            {
+                fs::write(path, "kept").unwrap();
+            }
+        }
+        let again = run("--layout=5.1", Some(16));
+        assert_eq!((&*again["dee-16"], &*again["dts-51"]), ("kept", "kept"));
+    }
+
+    /// A job kept from a version that named no setting: its track stays
+    /// where it is, and the stream is put under the new name, not encoded
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_named_without_its_setting_stays_and_is_not_encoded_again() {
+        for (encoder, old) in [(Encoder::Dee, "dee"), (Encoder::Dtsx, "dts")] {
+            let mut fakes = Fakes::new(&format!("old-name-{old}"));
+            settings_encoders(&mut fakes);
+            fakes.config.encoders = encoder.into();
+            fakes.config.dee_elements = Some(14);
+            fakes.config.dts_opts = "--layout 7.1".into();
+            let film = fakes.film("film.mkv");
+            let mut job = fakes.separated(&film);
+            record(&mut job, encoder);
+            let new = job.outputs()[0].clone();
+            let part = if encoder == Encoder::Dee {
+                "dee-14"
+            } else {
+                "dts-71"
+            };
+            let name = new.file_name().unwrap().to_str().unwrap();
+            let film_and_models = name.strip_suffix(&format!("{part}.mka")).unwrap();
+            let former = new.with_file_name(format!("{film_and_models}{old}.mka"));
+            fs::write(&former, "written before").unwrap();
+            job.manifest.outputs = vec![former];
+            job.manifest.done = Step::Remux.number();
+            job.save().unwrap();
+
+            fakes.run(std::slice::from_ref(&film)).1.unwrap();
+            let tracks = tracks_beside(&fakes);
+            assert_eq!(tracks.len(), 2, "{tracks:?}");
+            assert_eq!(tracks[old], "written before");
+            // What `record` wrote as the stream: no encoder ran.
+            assert_eq!(tracks[part], "stream");
+        }
+    }
+
     /// Free options that say what to code with are the track's codec, in
     /// both modes: its stream is where a setting would have it, and a run
     /// whose settings then ask for the same keeps it and adds the other.
@@ -3038,5 +3195,139 @@ exit 127"#,
             ..film
         };
         assert!(only_encodes(&fakes.config, &several));
+    }
+
+    /// The encoder is asked about its options with the command the encode
+    /// then runs, but for its master, where it writes and what is measured.
+    #[cfg(unix)]
+    #[test]
+    fn the_options_are_judged_with_the_command_of_the_encode() {
+        let mut fakes = Fakes::new("same-command");
+        let seen = fakes.tools.dir().join("seen");
+        let body = format!(
+            r#"case "$*" in *--help*) echo "--out <OUT>  .mka --overlay --voices-to-bed --joc --layout"
+  echo "--mono-prefix --overlay-passages"; exit ;; --version) exit ;; esac
+echo "$*" >> '{0}'
+case "$2" in */no-such-master.atmos) echo "$2: none" >&2; exit 1 ;; esac
+while [ "$1" != --out ]; do shift; done
+echo stream > "$2""#,
+            seen.display()
+        );
+        fakes.config.tools.harlettizer = Some(fakes.tools.script("any-harlettizer", &body));
+        fakes.config.encoders = "hz,joc,dtsx,iamf,iamf-bed".parse().unwrap();
+        fakes.config.iamf_codecs = "flac,opus".parse().unwrap();
+        fakes.config.hz_opts = "--thorough --fold-depth 21".into();
+        fakes.config.joc_opts = "--bitrate 640".into();
+        fakes.config.dts_opts = "--layout 5.1".into();
+        fakes.config.iamf_opts = "--positions polar".into();
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        run(&fakes.config, &film, &|_| {}).unwrap();
+        let seen = fs::read_to_string(&seen).unwrap();
+        // Paths by their file's name; the depths are measured by the run.
+        let plain = |line: &str| {
+            let mut words: Vec<String> = Vec::new();
+            for word in line.split(' ') {
+                words.push(match (words.last().map(String::as_str), word) {
+                    (Some("--fold-depth"), "21") => "21".into(),
+                    (Some("--fold-depth" | "--bits"), _) => "<bits>".into(),
+                    (Some("--overlay-passages"), _) => "<list>".into(),
+                    (_, path) => path
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .replace("no-such-master", "vf"),
+                });
+            }
+            // Not given when the original does not say its depth.
+            words.join(" ").replace(" --bits <bits>", "")
+        };
+        let (asked, ran): (Vec<&str>, Vec<&str>) = seen
+            .lines()
+            .partition(|line| line.contains("no-such-master"));
+        let asked: Vec<String> = asked.into_iter().map(plain).collect();
+        assert_eq!(ran.len(), 7, "{ran:?}");
+        for line in ran.into_iter().map(plain) {
+            assert!(asked.contains(&line), "{line}\nnot among\n{asked:#?}");
+        }
+    }
+
+    /// Options the encoder refuses stop a run before anything is made, and
+    /// leave the job as it was; an encoder that cannot tell stops nothing.
+    #[cfg(unix)]
+    #[test]
+    fn options_the_encoder_refuses_are_refused_before_the_run_starts() {
+        let mut fakes = Fakes::new("refused-options");
+        iamf_encoder(&mut fakes, "");
+        fakes.config.encoders = Encoder::Iamf.into();
+        let answers = |fakes: &mut Fakes, name: &str, says: &str| {
+            let own = fakes.config.tools.harlettizer.clone().unwrap();
+            let body = format!(
+                "case \"$*\" in *no-such-master*--nope*) {says} ;; esac\nexec '{}' \"$@\"",
+                own.display()
+            );
+            fakes.config.tools.harlettizer = Some(fakes.tools.script(name, &body));
+        };
+        answers(
+            &mut fakes,
+            "refuses",
+            "echo \"error: unexpected argument '--nope' found\" >&2; exit 2",
+        );
+        fakes.config.iamf_opts = "--nope".into();
+        // A new film, whose separation would start.
+        let film = fakes.film("new.mkv");
+        let (said, result) = fakes.run(std::slice::from_ref(&film));
+        let why = result.unwrap_err().to_string();
+        assert!(
+            why.contains("\nerror: unexpected argument '--nope' found"),
+            "{why}"
+        );
+        assert!(why.contains("nothing was started"), "{why}");
+        assert_eq!(said, ["film"]);
+        assert!(
+            !Job::directory(&fakes.config, &film.source)
+                .join("manifest.json")
+                .exists()
+        );
+
+        // Beside the first, which is asked no more: one that crashes.
+        answers(&mut fakes, "crashes", "echo out of memory >&2; exit 101");
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        let warned = std::sync::Mutex::new(Vec::new());
+        run(&fakes.config, &film, &|event| {
+            warned.lock().unwrap().extend(event.warning_lines());
+        })
+        .unwrap();
+        let warned = warned.into_inner().unwrap().join("\n");
+        assert!(
+            warned.contains("could not be asked about `--nope`"),
+            "{warned}"
+        );
+        assert!(warned.contains("out of memory"), "{warned}");
+    }
+
+    /// What the encoder only finds out at the encode costs no separation:
+    /// the failure says so, and the next run starts there.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_encode_says_that_the_separation_is_kept() {
+        let mut fakes = Fakes::new("kept-separation");
+        iamf_encoder(&mut fakes, "case \"$said\" in *' 90'*) exit 1 ;; esac");
+        fakes.config.encoders = Encoder::Iamf.into();
+        fakes.config.keep_work = false;
+        fakes.config.iamf_opts = "--dialnorm 90".into();
+        let film = fakes.film("film.mkv");
+        let job = fakes.separated(&film);
+        let why = run(&fakes.config, &film, &|_| {}).unwrap_err().to_string();
+        assert!(why.contains("What was separated is kept in"), "{why}");
+        assert!(why.contains(&job.dir.display().to_string()), "{why}");
+        assert!(!why.contains("--restart"), "{why}");
+        // Asked to start over once more, the next run would not start there.
+        let over = encode_failed(&Error::msg("no"), &job.dir, true).to_string();
+        assert!(over.contains("without starting over (--restart)"), "{over}");
+        fakes.config.iamf_opts = "--dialnorm -9".into();
+        let done = run(&fakes.config, &film, &|_| {}).unwrap();
+        assert_eq!(done.resumed_at, Some(Step::Encode));
     }
 }

@@ -25,6 +25,7 @@ pub mod extract;
 #[cfg(all(test, unix))]
 mod fake;
 pub mod job;
+pub mod judge;
 pub mod loudness;
 pub mod master;
 pub mod models;

@@ -903,7 +903,9 @@ fn cmd_config() -> Result<()> {
         "dee_elements: {}",
         match config.dee_elements {
             Some(elements) => format!("{elements} elements"),
-            None => "as many elements as the original has".to_string(),
+            None => {
+                "12, 14 or 16, the nearest at or above the original's count, 16 at most".to_string()
+            }
         }
     );
     println!("joc_opts:    {}", config.joc_opts);

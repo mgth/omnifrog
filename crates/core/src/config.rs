@@ -1047,6 +1047,15 @@ impl Track {
         tracks
     }
 
+    /// What it takes of an IAMF's free options: in a run of both codecs,
+    /// not the other's.
+    pub fn iamf_opts(self, codecs: &IamfCodecs, free: &str) -> String {
+        match self.codec {
+            Some(codec) if codecs.only().is_none() && !names_codec(free) => codec.taken(free),
+            _ => free.to_string(),
+        }
+    }
+
     /// What tells its files from another track's in the job's directory:
     /// the encoder's code, and the codec of an IAMF that is not FLAC,
     /// `iamf-opus`.
@@ -1164,8 +1173,44 @@ const DEFAULT_JOC_BITRATE: u32 = 768;
 /// `--bitrate` reaches it.
 const ENCODER_JOC_BITRATE: u32 = 448;
 
+/// What a DTS stream made with these options puts in the output's name:
+/// `dtsx` for the profile harlettizer writes when it is asked for nothing,
+/// `dts-<layout>` for one without the extension, and the depth when it is
+/// not the usual one. Each is then written beside the others and not over
+/// them. The layout goes without its dot, `dts-51`: the name holds one.
+pub fn dts_part(options: &str) -> String {
+    let mut part = match option_value(options, "--layout") {
+        Some(layout) if layout != DTS_X_LAYOUT => {
+            let plain = |c: &char| c.is_ascii_alphanumeric();
+            format!("dts-{}", layout.chars().filter(plain).collect::<String>())
+        }
+        _ => "dtsx".to_string(),
+    };
+    let bits = option_value(options, "--bits").and_then(|bits| bits.parse::<u32>().ok());
+    if let Some(bits) = bits.filter(|bits| *bits != ENCODER_DTS_BITS) {
+        part.push_str(&format!("-{bits}bit"));
+    }
+    part
+}
+
+/// The layout of the DTS:X profile, what `harlettizer dts` renders to when
+/// no `--layout` reaches it.
+pub(crate) const DTS_X_LAYOUT: &str = "7.1.4";
+
+/// The depth `harlettizer dts` codes at when no `--bits` reaches it.
+const ENCODER_DTS_BITS: u32 = 24;
+
 /// The element counts Dee re-clusters a scene into.
 pub const DEE_ELEMENTS: [u32; 3] = [12, 14, 16];
+
+/// The count Dee makes of `elements`: the nearest it has at or above, and
+/// its largest for more.
+pub fn dee_clusters(elements: usize) -> u32 {
+    DEE_ELEMENTS
+        .into_iter()
+        .find(|count| *count as usize >= elements)
+        .unwrap_or(DEE_ELEMENTS[DEE_ELEMENTS.len() - 1])
+}
 
 /// A count chosen by hand is one Dee has: another would be rounded to one
 /// at the encode, and the track would say what it was not made with.
@@ -1175,7 +1220,8 @@ fn dee_elements<'de, D: serde::Deserializer<'de>>(
     let elements = Option::<u32>::deserialize(deserializer)?;
     match elements {
         Some(n) if !DEE_ELEMENTS.contains(&n) => Err(serde::de::Error::custom(format!(
-            "dee_elements: {n}: 12, 14 or 16, or left out for as many as the original has"
+            "dee_elements: {n}: 12, 14 or 16, or left out for the nearest at or above the \
+             original's count, 16 at most"
         ))),
         _ => Ok(elements),
     }
@@ -1212,6 +1258,23 @@ pub fn iamf_bits_for(original: u32) -> u32 {
 }
 
 impl Config {
+    /// The options harlettizer is handed for `track`, as
+    /// [`crate::job::Manifest::encoder_options`] says them of a job; none
+    /// for Dee, which takes none.
+    pub fn encoder_options(&self, track: Track) -> String {
+        match track.encoder {
+            Encoder::Hz => self.hz_opts.clone(),
+            Encoder::Joc => self.joc_opts.clone(),
+            Encoder::Dtsx => self.dts_opts.clone(),
+            Encoder::Iamf | Encoder::IamfBed => {
+                let codec = track.codec.unwrap_or(self.iamf_codecs.first());
+                let free = track.iamf_opts(&self.iamf_codecs, &self.iamf_opts);
+                codec.options(self.iamf_bitrate, self.iamf_bits, &free)
+            }
+            Encoder::Dee => String::new(),
+        }
+    }
+
     /// Where the configuration file is: `$OMNIFROG_CONFIG`, else the
     /// platform's configuration directory.
     pub fn path() -> PathBuf {

@@ -123,6 +123,276 @@ pub fn watch(
     }
 }
 
+/// How a program that was asked something ended, and what it said.
+pub struct Answer {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// The leader of the process group a question is asked in, which stops that
+/// group once nobody holds its input any more: told to, or because this
+/// process is gone, however it went. A worker the window stops takes its own
+/// group with it, and what it asked is not in that one.
+#[cfg(unix)]
+struct Keeper(Child);
+
+#[cfg(unix)]
+impl Keeper {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        Command::new("/bin/sh")
+            .args(["-c", "read -r _; kill -s KILL 0"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+    }
+
+    /// Its group's number, nobody else's for as long as it is there.
+    fn group(&self) -> i32 {
+        self.0.id() as i32
+    }
+
+    /// Stop its group, itself included.
+    fn stop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Keeper {
+    /// Nothing left to keep: it goes alone.
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A program that was asked something, and whatever it started in turn, to
+/// be stopped together, by this process or by its end: a process group of
+/// its own, or a job on Windows.
+struct Asked {
+    child: Child,
+    #[cfg(unix)]
+    keeper: Keeper,
+    /// `None`: Windows made none, and only the program is stopped.
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Asked {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let keeper = Keeper::new()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(keeper.group());
+        }
+        // Begun only once it is in its job: what it starts is in it too,
+        // however soon.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        }
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = command.spawn()?;
+        #[cfg(all(windows, test))]
+        thread::sleep(tests::BEFORE_THE_JOB.get());
+        #[cfg(windows)]
+        let job = Self::job_of(&child);
+        #[cfg(windows)]
+        if let Err(why) = Self::resume(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(why);
+        }
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            keeper,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    /// Let `child`, created suspended, begin. The library keeps no handle on
+    /// its thread, which is found by the process it belongs to.
+    #[cfg(windows)]
+    fn resume(child: &Child) -> std::io::Result<()> {
+        use std::io::Error;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+        // SAFETY: plain Win32 calls; each handle is owned from the moment it
+        // is known to be one, and the entry says its own size.
+        unsafe {
+            let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if threads == INVALID_HANDLE_VALUE {
+                return Err(Error::last_os_error());
+            }
+            let threads = OwnedHandle::from_raw_handle(threads);
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(threads.as_raw_handle(), &mut entry);
+            while more != 0 {
+                if entry.th32OwnerProcessID == child.id() {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if thread.is_null() {
+                        return Err(Error::last_os_error());
+                    }
+                    let thread = OwnedHandle::from_raw_handle(thread);
+                    // How many times it was suspended: not at all for a
+                    // thread something else put there.
+                    match ResumeThread(thread.as_raw_handle()) {
+                        u32::MAX => return Err(Error::last_os_error()),
+                        0 => {}
+                        _ => return Ok(()),
+                    }
+                }
+                more = Thread32Next(threads.as_raw_handle(), &mut entry);
+            }
+        }
+        Err(Error::other("its first thread was not found"))
+    }
+
+    /// Whether what is in `job` is stopped once its last handle closes:
+    /// this one, dropped or gone with this process.
+    #[cfg(windows)]
+    fn ends_with_us(job: &std::os::windows::io::OwnedHandle, it_does: bool) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY: a plain Win32 call on a job the caller owns, with a zeroed
+        // structure of the size it is said to have.
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            if it_does {
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+    }
+
+    /// A job with `child` in it. What a program starts is in its job too.
+    #[cfg(windows)]
+    fn job_of(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: plain Win32 calls; the job's handle is owned from the
+        // moment it is known to be one, and the child's outlives the call.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let job = OwnedHandle::from_raw_handle(job);
+            Self::ends_with_us(&job, true);
+            (AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0)
+                .then_some(job)
+        }
+    }
+
+    /// Its status, if it ends before `until`. What it left running without
+    /// its outputs is then nobody's business here.
+    fn ended(&mut self, until: Instant) -> std::io::Result<Option<ExitStatus>> {
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                #[cfg(windows)]
+                if let Some(job) = &self.job {
+                    Self::ends_with_us(job, false);
+                }
+                return Ok(Some(status));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(left.min(Duration::from_millis(10)));
+        }
+    }
+
+    /// Stop it and what it started.
+    fn stop(mut self) {
+        #[cfg(unix)]
+        self.keeper.stop();
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: a plain Win32 call on a job this owns.
+            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Run `command`, which is only asked something, and hand over its answer:
+/// an error when it does not start, and when it, or what it started and
+/// left with its outputs, is not done `within` this time. All of it is
+/// stopped then.
+pub fn answer(mut command: Command, within: Duration) -> Result<Answer> {
+    let program = std::path::PathBuf::from(command.get_program());
+    let until = Instant::now() + within;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut asked = Asked::spawn(&mut command)
+        .map_err(|e| Error::msg(format!("{}: {}", program.display(), start_error(&e))))?;
+    // Read apart: a read cannot be given up, but whoever waits for it can.
+    // It ends once nobody holds the other end any more.
+    fn all(mut from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+        let (read, there) = mpsc::channel();
+        thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = from.read_to_end(&mut said);
+            let _ = read.send(String::from_utf8_lossy(&said).into_owned());
+        });
+        there
+    }
+    let stdout = all(asked.child.stdout.take().expect("piped"));
+    let stderr = all(asked.child.stderr.take().expect("piped"));
+    let left = || until.saturating_duration_since(Instant::now());
+    let said = stdout
+        .recv_timeout(left())
+        .and_then(|stdout| Ok((stdout, stderr.recv_timeout(left())?)));
+    if let Ok((stdout, stderr)) = said
+        && let Some(status) = asked.ended(until).map_err(|e| Error::io(&program, e))?
+    {
+        return Ok(Answer {
+            status,
+            stdout,
+            stderr,
+        });
+    }
+    asked.stop();
+    Err(Error::msg(format!(
+        "{}: no answer within {} s",
+        program.display(),
+        within.as_secs_f64()
+    )))
+}
+
 /// A command for `program`, as every program this crate starts is made.
 ///
 /// On Windows a console program started by one without a console — the
@@ -376,6 +646,14 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(windows)]
+    thread_local! {
+        /// How long a program waits, created, for its job: a machine so busy
+        /// that it would have started others meanwhile.
+        pub(super) static BEFORE_THE_JOB: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
     #[test]
     fn a_program_that_ends_is_its_status() {
         let mut command = if cfg!(windows) {
@@ -442,5 +720,116 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ended, Err(Cut::TimedOut));
+    }
+
+    /// **Nothing a question started outlives it.** Asked, this test starts
+    /// itself again and ends; that second one keeps the outputs and writes to
+    /// a file for as long as it lives. It is stopped with the question, and a
+    /// program started apart is not. On Windows the job comes late: the
+    /// program must not have begun without it.
+    #[test]
+    fn what_a_question_started_is_stopped_with_it() {
+        const ROLE: &str = "OMNIFROG_TEST_ASKED";
+        const BEATS: &str = "OMNIFROG_TEST_BEATS";
+        let again = |role: &str, beats: &std::path::Path| {
+            let mut command = super::command(std::env::current_exe().unwrap());
+            command
+                .args(["run::tests::what_a_question_started_is_stopped_with_it"])
+                .args(["--exact", "--nocapture"])
+                .env(ROLE, role)
+                .env(BEATS, beats);
+            command
+        };
+        if let Ok(role) = std::env::var(ROLE) {
+            let beats = std::path::PathBuf::from(std::env::var_os(BEATS).unwrap());
+            match &*role {
+                "asked" => {
+                    again("left", &beats).spawn().unwrap();
+                    std::process::exit(0);
+                }
+                "asks" => {
+                    let _ = answer(again("asked", &beats), Duration::from_secs(60));
+                    std::process::exit(0);
+                }
+                _ => {}
+            }
+            for beat in 0..600 {
+                std::fs::write(&beats, beat.to_string()).unwrap();
+                thread::sleep(Duration::from_millis(50));
+            }
+            std::process::exit(0);
+        }
+        // Of this run alone: Wine gives the next one the same number, and
+        // what a failed run left would pass for its own.
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("omnifrog-asked-{now}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (left, apart) = (dir.join("left"), dir.join("apart"));
+        let mut other = again("left", &apart)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        BEFORE_THE_JOB.set(Duration::from_secs(2));
+        let why = answer(again("asked", &left), Duration::from_secs(5)).err();
+        let why = why.unwrap().to_string();
+        assert!(why.ends_with("no answer within 5 s"), "{why}");
+        let last = std::fs::read_to_string(&left).expect("it was started");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(std::fs::read_to_string(&left).unwrap(), last);
+        assert!(other.try_wait().unwrap().is_none());
+        // Nor does it outlive the program that asked, killed meanwhile.
+        let orphan = dir.join("orphan");
+        let mut asks = again("asks", &orphan)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !orphan.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        asks.kill().unwrap();
+        asks.wait().unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let last = std::fs::read_to_string(&orphan).expect("it was started");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(std::fs::read_to_string(&orphan).unwrap(), last);
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_not_waited_for_past_its_time() {
+        let ask = |script: &str, within: f64| {
+            let mut sh = super::command("sh");
+            sh.args(["-c", script]);
+            let started = Instant::now();
+            let said = answer(sh, Duration::from_secs_f64(within));
+            assert!(started.elapsed() < Duration::from_secs(10), "{script}");
+            said
+        };
+        let said = ask("echo out; echo err >&2; exit 3", 60.0).unwrap();
+        assert_eq!((&*said.stdout, &*said.stderr), ("out\n", "err\n"));
+        assert_eq!(said.status.code(), Some(3));
+        // More than a pipe holds, on both.
+        let long = "head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero";
+        let said = ask(long, 60.0).unwrap();
+        assert_eq!((said.stdout.len(), said.stderr.len()), (300_000, 300_000));
+        for silent in [
+            "sleep 30",
+            // Its outputs closed, and what it left holding them.
+            "exec >&- 2>&-; sleep 30",
+            "sleep 30 & echo out",
+        ] {
+            let why = ask(silent, 0.3).err().unwrap().to_string();
+            assert_eq!(why, "sh: no answer within 0.3 s", "{silent}");
+        }
+        let none = answer(super::command("no-such-program"), Duration::from_secs(1));
+        assert!(none.is_err_and(|why| why.to_string().starts_with("no-such-program: ")));
     }
 }

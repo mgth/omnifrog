@@ -32,13 +32,8 @@ impl Batch {
             self.worker = None;
             self.program = path.to_owned();
             self.takes = super::Takes::of(path);
-            self.supported = run::command(path)
-                .args(["encode-batch", "--help"])
-                .stdin(Stdio::null())
-                .output()
-                .is_ok_and(|o| {
-                    o.status.success() && String::from_utf8_lossy(&o.stdout).contains("HZB1")
-                });
+            self.supported = super::help(path, "encode-batch", super::HELP)
+                .is_ok_and(|help| help.is_some_and(|help| help.contains("HZB1")));
         }
     }
 

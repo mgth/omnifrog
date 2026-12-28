@@ -6,9 +6,10 @@
 //! and light both exist, and the system's preference chooses.
 
 use egui::{
-    Align, Button, Checkbox, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Id, Label, Layout, Margin, ProgressBar, RadioButton, Rect, Response,
-    RichText, Sense, Sides, Stroke, TextStyle, Theme, Ui, UiBuilder, pos2, vec2,
+    Align, Button, Checkbox, Color32, ComboBox, CornerRadius, CursorIcon, FontData,
+    FontDefinitions, FontFamily, FontId, Frame, Id, Label, Layout, Margin, ProgressBar,
+    RadioButton, Rect, Response, RichText, Sense, Sides, Stroke, TextStyle, Theme, Ui, UiBuilder,
+    pos2, vec2,
 };
 use omnifrog_core::doctor::Status;
 use std::sync::Arc;
@@ -63,7 +64,7 @@ const TWO_COLUMNS: f32 = 880.0;
 pub const GAP: f32 = 10.0;
 /// The label of a [`row`].
 const LABEL_WIDTH: f32 = 104.0;
-/// A menu in a row.
+/// A menu in a row, where there is room for it.
 pub const MENU_WIDTH: f32 = 210.0;
 
 const SEMIBOLD: &str = "semibold";
@@ -433,6 +434,14 @@ pub fn row_stacked(ui: &mut Ui, name: &str, controls: impl FnOnce(&mut Ui)) {
         label_cell(ui, name);
         ui.vertical(controls);
     });
+}
+
+/// A menu `width` wide, or as wide as what is left of its row: what it shows
+/// is then cut short.
+pub fn menu(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, width: f32) -> ComboBox {
+    ComboBox::from_id_salt(id)
+        .width(width.min(ui.available_width()))
+        .truncate()
 }
 
 fn label_cell(ui: &mut Ui, name: &str) {

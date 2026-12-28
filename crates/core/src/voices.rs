@@ -347,6 +347,22 @@ pub fn voice_objects(
         .collect()
 }
 
+/// What to call each voice to somebody who listens: its channel, and where
+/// it is placed when it shares that channel with another.
+pub fn labels(voices: &[VoiceObject]) -> Vec<String> {
+    let label = |voice: &VoiceObject| {
+        let sharing = voices.iter().filter(|other| other.channel == voice.channel);
+        let side = match voice.position[0] {
+            _ if sharing.count() == 1 => return voice.channel.clone(),
+            x if x < 0.0 => "left",
+            x if x > 0.0 => "right",
+            _ => "centre",
+        };
+        format!("{} ({side})", voice.channel)
+    };
+    voices.iter().map(label).collect()
+}
+
 /// The speaker position of a bed channel, in [-1, 1]: x left to right,
 /// y back to screen, z on the floor.
 pub(crate) fn position(name: &str, rears: bool) -> [f64; 3] {
@@ -491,6 +507,14 @@ fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn voices_of_one_channel_are_told_apart_by_their_place() {
+        let names = ["L", "C", "R"].map(String::from);
+        let called = |identical| labels(&voice_objects(identical, &names, &["L", "R", "C"]));
+        assert_eq!(called(true), ["C (centre)", "C (left)", "C (right)"]);
+        assert_eq!(called(false), names);
+    }
 
     #[test]
     fn parallel_analysis_preserves_channel_order_and_serial_measurements() {
