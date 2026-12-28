@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 
 mod follow;
 mod record;
-use follow::Machine;
+use follow::{Early, Machine};
 pub use follow::{Followed, Follower, Handed, follows, follows_dub};
 use record::Record;
 
@@ -120,7 +120,7 @@ pub struct Separated {
 
 impl Handed {
     /// Keep the dub workers and their locks together while the original
-    /// runs. The local one may be used between the last remote updates.
+    /// runs. Each may advance the dub while other machines finish theirs.
     pub(crate) fn separate_original(
         &mut self,
         config: &Config,
@@ -818,8 +818,8 @@ const TAIL_PATIENCE: Duration = if cfg!(test) {
 };
 
 /// The passes still to make, shared by this machine (0) and the remotes.
-/// The local worker can advance the dub while the last remote passes
-/// go on. On a stall, whichever copy finishes first claims the pass.
+/// A machine with none left to take can advance the dub while the others'
+/// last passes go on. On a stall, whichever copy finishes first claims the pass.
 struct Shared {
     stall: Duration,
     queue: Mutex<Queue>,
@@ -827,6 +827,9 @@ struct Shared {
     /// Per device: raised to stop whatever it is running — its pass was
     /// made first elsewhere, or the step is over.
     stops: Vec<Stop>,
+    /// Per device: raised to stop the block of the dub it is on before the
+    /// dub's step ([`Shared::early`]).
+    early_stops: Vec<Stop>,
 }
 
 struct Queue {
@@ -851,6 +854,15 @@ struct Queue {
     pending: Vec<usize>,
     /// Per device: what beats while it works ([`Shared::listen`]).
     pulses: Vec<Vec<Pulse>>,
+    /// Per device: on a block of the dub, since when, and what beats while
+    /// it is ([`Shared::early`]).
+    early: Vec<Option<(Instant, Pulse)>>,
+    /// This machine still finishes what it followed during the extraction,
+    /// which `total` does not count.
+    tails_here: bool,
+    /// How many channels of the dub went back in line since the step began:
+    /// a machine that found nothing to advance looks again.
+    returned: usize,
     /// Passes this run has to make.
     total: usize,
     /// Passes taken in this run, for « pair 3/12 ».
@@ -874,6 +886,10 @@ struct Run {
 }
 
 impl Queue {
+    fn over(&self) -> bool {
+        self.failed.is_some() || (self.finished == self.total && !self.tails_here)
+    }
+
     /// When `device`, on `run`, was last seen to move.
     fn moved(&self, device: usize, run: &Run) -> Instant {
         self.pulses[device]
@@ -909,12 +925,16 @@ impl Shared {
                 numbers: vec![0; passes],
                 pending: vec![0; devices],
                 pulses: vec![Vec::new(); devices],
+                early: vec![None; devices],
+                tails_here: false,
+                returned: 0,
                 taken: 0,
                 finished: 0,
                 failed: None,
             }),
             changed: Condvar::new(),
             stops: (0..devices).map(|_| Stop::new()).collect(),
+            early_stops: (0..devices).map(|_| Stop::new()).collect(),
         }
     }
 
@@ -955,7 +975,8 @@ impl Shared {
         prefer: Option<usize>,
         mut advance: impl FnMut() -> bool,
     ) -> Option<Took> {
-        let mut can_advance = true;
+        // What had come back in line when there was last nothing to advance.
+        let mut nothing_at: Option<usize> = None;
         let mut queue = self.queue();
         loop {
             if queue.failed.is_some() || queue.finished == queue.total {
@@ -1001,9 +1022,10 @@ impl Shared {
             // outside the queue lock. Recheck all conditions even if no work
             // was available: a remote may have returned a pass or signalled
             // completion while the lock was released.
-            if can_advance {
+            if nothing_at != Some(queue.returned) {
+                let returned = queue.returned;
                 drop(queue);
-                can_advance = advance();
+                nothing_at = (!advance()).then_some(returned);
                 queue = self.queue();
                 continue;
             }
@@ -1238,6 +1260,10 @@ impl Shared {
         queue.running[device] = None;
         queue.failed.get_or_insert(why);
         self.stop_all();
+        // The dub's too, with a block's stems still coming back.
+        for stop in &self.early_stops {
+            stop.raise();
+        }
         self.changed.notify_all();
     }
 
@@ -1255,11 +1281,92 @@ impl Shared {
         });
     }
 
+    /// Whether nothing is left of the step, on any machine, or it failed.
+    fn over(&self) -> bool {
+        self.queue().over()
+    }
+
+    /// Whether this machine is finishing what it followed.
+    fn tails_here(&self, finishing: bool) {
+        self.queue().tails_here = finishing;
+    }
+
+    /// `device`, a remote with no pass to take, goes on one block of the
+    /// dub, over when what is returned is dropped. `None` when the original
+    /// has a pass for it after all, or is over.
+    fn early(&self, device: usize, pulse: &Pulse) -> Option<EarlyBlock<'_>> {
+        let mut queue = self.queue();
+        if queue.over() || !queue.todo.is_empty() {
+            return None;
+        }
+        queue.early[device] = Some((Instant::now(), pulse.clone()));
+        Some(EarlyBlock {
+            shared: self,
+            device,
+            returned: false,
+        })
+    }
+
+    /// The original is over: wait for the blocks of the dub the remotes are
+    /// still on, this machine advancing it meanwhile. One that did not move
+    /// for as long as a pass may stall is stopped; all of them already were
+    /// when the step failed ([`Shared::fail`]).
+    fn wait_early(&self, mut advance: impl FnMut() -> bool) {
+        loop {
+            let queue = self.queue();
+            if queue.early.iter().all(Option::is_none) {
+                return;
+            }
+            let failed = queue.failed.is_some();
+            drop(queue);
+            let advanced = !failed && advance();
+            let queue = self.queue();
+            let now = Instant::now();
+            let mut soonest = self.stall;
+            for (device, on) in queue.early.iter().enumerate() {
+                let Some((since, pulse)) = on else {
+                    continue;
+                };
+                let moved = pulse.last().map_or(*since, |last| last.max(*since));
+                let left = (moved + self.stall).saturating_duration_since(now);
+                if left.is_zero() {
+                    self.early_stops[device].raise();
+                } else {
+                    soonest = soonest.min(left);
+                }
+            }
+            if !advanced && queue.early.iter().any(Option::is_some) {
+                let _ = self
+                    .changed
+                    .wait_timeout(queue, soonest)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+
     fn into_failure(self) -> Option<Error> {
         self.queue
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .failed
+    }
+}
+
+/// A remote on a block of the dub while the original finishes: until it is
+/// dropped, however that ends, the step waits for it.
+struct EarlyBlock<'s> {
+    shared: &'s Shared,
+    device: usize,
+    /// Its channel went back in line.
+    returned: bool,
+}
+
+impl Drop for EarlyBlock<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.shared.queue();
+        queue.early[self.device] = None;
+        queue.returned += usize::from(self.returned);
+        self.shared.changed.notify_all();
     }
 }
 
@@ -1295,7 +1402,7 @@ fn run(
     mastered_at: u32,
     followed: Option<Followed>,
     beside: &Beside,
-    mut dub: Option<&mut Followed>,
+    dub: Option<&mut Followed>,
     start: Option<Start>,
     progress: Progress,
 ) -> Result<usize> {
@@ -1598,10 +1705,34 @@ fn run(
                 )));
             };
 
+            // What each machine may make of the dub once the original has no
+            // pass left for it, with the worker it keeps for the dub's step.
+            let mut early = match dub {
+                Some(dub) => dub.early(devices),
+                None => (0..devices).map(|_| None).collect(),
+            };
+            let mut early_here = early[0].take();
+            // One block of it here: whether there was one to make. Asked
+            // again after `false`: a remote may put a channel back in line.
+            let mut advance_here = || {
+                let Some(waiting) = &mut early_here else {
+                    return false;
+                };
+                waiting.advance(&prefix(0), progress).unwrap_or_else(|why| {
+                    progress(Event::message(format!(
+                        "{}dub deferred to its own step: {why}",
+                        prefix(0)
+                    )));
+                    early_here = None;
+                    false
+                })
+            };
+
             // This machine: one worker for the whole step, as before there
             // were remotes. It checks for a stalled pass between dub blocks.
             let mut began_here = handed[0].take();
-            let mut here = || {
+            shared.tails_here(began_here.is_some());
+            let mut here = |advance: &mut dyn FnMut() -> bool| {
                 let stop = shared.stop(0);
                 let mut worker: Option<Worker> = None;
                 // What the extraction's follower began, finished first by the
@@ -1623,21 +1754,18 @@ fn run(
                             names[pass],
                             stream.describe(),
                         )));
-                        let finished = match &mut worker {
-                            Some(running) => stream.finish(
-                                running,
-                                units,
-                                &frames,
-                                mastered_at,
-                                |made| {
-                                    *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
-                                    fraction(0, 0.0);
-                                },
-                                &serves(pass),
-                                || note(0, pass).map(|()| true),
-                            ),
-                            None => Err(Error::msg("the worker that followed it is gone")),
-                        };
+                        let finished = stream.finish(
+                            worker.as_mut(),
+                            units,
+                            &frames,
+                            mastered_at,
+                            |made| {
+                                *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
+                                fraction(0, 0.0);
+                            },
+                            &serves(pass),
+                            || note(0, pass).map(|()| true),
+                        );
                         match finished {
                             Ok(_) => done_in(0, pass, started),
                             Err(why) => {
@@ -1658,30 +1786,14 @@ fn run(
                     for pass in left {
                         shared.add(pass);
                     }
+                    shared.tails_here(false);
                     if let Some(worker) = &mut worker {
                         // From here on it serves the step, as a worker it
                         // had started itself would.
                         worker.set_stop(Some(stop.clone()));
                     }
                 }
-                let mut advance = || {
-                    let Some(waiting) = dub.as_deref_mut() else {
-                        return false;
-                    };
-                    match waiting.advance_dub(progress) {
-                        Ok(true) => true,
-                        result => {
-                            if let Err(why) = result {
-                                progress(Event::message(format!(
-                                    "[local] dub deferred to its own step: {why}"
-                                )));
-                            }
-                            dub = None;
-                            false
-                        }
-                    }
-                };
-                while let Some(took) = shared.take_or_advance(0, true, None, &mut advance) {
+                while let Some(took) = shared.take_or_advance(0, true, None, &mut *advance) {
                     let pass = took.pass;
                     let started = Instant::now();
                     announce(0, took);
@@ -1774,8 +1886,13 @@ fn run(
             // block at a time, its transfers under its compute, and the
             // next in line's first block sent ahead; once it made a pass's
             // last block, it takes and begins the next one while that pass's
-            // last stems come back and its outputs are written (`Tail`).
-            let far = |device: usize, remote: &Remote, began: Option<Machine>| {
+            // last stems come back and its outputs are written (`Tail`). With
+            // no pass left to take, it advances the dub a block at a time
+            // while the others finish theirs.
+            let far = |device: usize,
+                       remote: &Remote,
+                       began: Option<Machine>,
+                       mut early: Option<Early>| {
                 let who = &remote.host;
                 let ssh = Ssh::new(who).stopped_by(shared.stop(device));
                 let stop = ssh.stop().clone();
@@ -1823,27 +1940,24 @@ fn run(
                             names[pass],
                             stream.describe(),
                         )));
-                        let finished = match &mut worker {
-                            Some(running) => stream.finish(
-                                running,
-                                units,
-                                &frames,
-                                mastered_at,
-                                |made| {
-                                    *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
-                                    fraction(device, 0.0);
-                                },
-                                &serves(pass),
-                                || {
-                                    let ours = shared.claim(device);
-                                    if ours {
-                                        note(device, pass)?;
-                                    }
-                                    Ok(ours)
-                                },
-                            ),
-                            None => Err(Error::msg("the worker that followed it is gone")),
-                        };
+                        let finished = stream.finish(
+                            worker.as_deref_mut(),
+                            units,
+                            &frames,
+                            mastered_at,
+                            |made| {
+                                *tails.lock().unwrap_or_else(|p| p.into_inner()) += made;
+                                fraction(device, 0.0);
+                            },
+                            &serves(pass),
+                            || {
+                                let ours = shared.claim(device);
+                                if ours {
+                                    note(device, pass)?;
+                                }
+                                Ok(ours)
+                            },
+                        );
                         // From here on, the line counts it, made or not.
                         *tails.lock().unwrap_or_else(|p| p.into_inner()) -= stream.made();
                         match finished {
@@ -2010,7 +2124,15 @@ fn run(
                 let mut ahead: Option<usize> = None;
                 // The pass before, its last block's stems still there.
                 let mut tail: Option<Tail> = None;
+                let early_stop = &shared.early_stops[device];
+                let early_pulse = early.as_mut().map(|early| early.watch(early_stop.clone()));
                 loop {
+                    if failures >= REMOTE_FAILURES {
+                        progress(Event::message(format!(
+                            "{who}: left out for the rest of this step"
+                        )));
+                        break;
+                    }
                     let prefer = ahead.take();
                     let took = shared.take_preferring(device, false, prefer);
                     // Sent ahead of a pass another machine took first: it
@@ -2023,7 +2145,38 @@ fn run(
                         let _ = running.recall(&names[sent]);
                     }
                     let Some(took) = took else {
-                        break;
+                        let (Some(waiting), Some(pulse)) = (&mut early, &early_pulse) else {
+                            break;
+                        };
+                        // The original first: what it made is written, and
+                        // whatever came back in line meanwhile is taken.
+                        if let Some(before) = tail.take() {
+                            settle(before, &mut failures);
+                            continue;
+                        }
+                        if shared.over() {
+                            break;
+                        }
+                        let Some(mut block) = shared.early(device, pulse) else {
+                            continue;
+                        };
+                        match waiting.advance(&prefix(device), progress) {
+                            Ok(true) => {}
+                            Ok(false) => early = None,
+                            Err(why) => {
+                                let why = match early_stop.raised() {
+                                    true => "it no longer moved".to_string(),
+                                    false => why.to_string(),
+                                };
+                                progress(Event::message(format!(
+                                    "{}the dub waits for its own step there: {why}",
+                                    prefix(device)
+                                )));
+                                block.returned = true;
+                                early = None;
+                            }
+                        }
+                        continue;
                     };
                     let pass = took.pass;
                     let started = Instant::now();
@@ -2192,12 +2345,6 @@ fn run(
                             )));
                         }
                     }
-                    if failures >= REMOTE_FAILURES {
-                        progress(Event::message(format!(
-                            "{who}: left out for the rest of this step"
-                        )));
-                        break;
-                    }
                 }
                 // The last pass's outputs, before the worker goes.
                 if let Some(before) = tail.take() {
@@ -2222,14 +2369,16 @@ fn run(
                 for (index, remote) in config.remotes.iter().enumerate() {
                     let far = &far;
                     let began = handed[index + 1].take();
-                    if !todo.is_empty() || began.is_some() {
-                        scope.spawn(move || far(index + 1, remote, began));
+                    let early = early[index + 1].take();
+                    if !todo.is_empty() || began.is_some() || early.is_some() {
+                        scope.spawn(move || far(index + 1, remote, began, early));
                     }
                 }
-                here();
+                here(&mut advance_here);
                 // Whatever a remote still runs — asked what it is, or a pass
                 // this machine made first — has no step left to serve.
                 shared.stop_all();
+                shared.wait_early(&mut advance_here);
             });
             if let Some(why) = shared.into_failure() {
                 return Err(why);
@@ -2686,6 +2835,65 @@ mod tests {
         let started = Instant::now();
         assert_eq!(shared.take(0, true), again(0, 1, 1));
         assert!(started.elapsed() >= TAIL_PATIENCE - Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_pass_back_in_line_goes_before_the_dub() {
+        let shared = stalled([0].into(), 1, 3);
+        let pulse = Pulse::default();
+        // The original's first, while one is in line.
+        assert!(shared.early(2, &pulse).is_none());
+        assert_eq!(shared.take(1, false), next(0, 1));
+        drop(shared.early(2, &pulse).unwrap());
+        // Given back by the remote that had it, it is taken by the other.
+        shared.give_back(1);
+        assert!(shared.early(2, &pulse).is_none());
+        assert_eq!(shared.take(2, false), next(0, 1));
+        assert!(shared.claim(2));
+        shared.done(2);
+        assert!(shared.early(1, &pulse).is_none());
+        // Unless this machine still finishes what it followed.
+        shared.tails_here(true);
+        assert!(shared.early(1, &pulse).is_some());
+    }
+
+    #[test]
+    fn a_step_that_fails_stops_the_dub_on_every_machine() {
+        let shared = stalled([0].into(), 1, 3);
+        shared.fail(0, Error::msg("the disk is full"));
+        assert!(shared.early_stops.iter().all(Stop::raised));
+    }
+
+    #[test]
+    fn a_channel_back_in_line_is_offered_to_this_machine_again() {
+        // Two remotes: one on the original's last pass, the other on a
+        // channel of the dub, which it gives back.
+        let shared = Shared::new([0].into(), 1, 3);
+        assert_eq!(shared.take(1, false), next(0, 1));
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let until = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while asked.load(Ordering::SeqCst) < count && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            asked.load(Ordering::SeqCst)
+        };
+        std::thread::scope(|scope| {
+            let here = scope.spawn(|| {
+                shared.take_or_advance(0, true, None, || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    false
+                })
+            });
+            let mut block = shared.early(2, &Pulse::default()).unwrap();
+            assert_eq!(until(1), 1);
+            block.returned = true;
+            drop(block);
+            assert_eq!(until(2), 2);
+            assert!(shared.claim(1));
+            shared.done(1);
+            assert_eq!(here.join().unwrap(), None);
+        });
     }
 
     #[test]

@@ -109,7 +109,7 @@ use crate::master::MasterSet;
 use crate::models::{self, Model};
 use crate::progress::{Event, Progress};
 use crate::remote::{self, Seat, Ssh};
-use crate::run::Stop;
+use crate::run::{Pulse, Stop};
 use crate::worker::{Ask, Block, Grid, Lock, REST_SUFFIX, Started, Took, VOICE_SUFFIX, Worker};
 use crate::{Error, Result, wav};
 use std::collections::VecDeque;
@@ -284,6 +284,14 @@ impl Common {
             *slot = by;
         }
         self.tell(&made, progress);
+    }
+
+    /// `pass`, which a machine took and let go, is in line again, where the
+    /// plan has it.
+    fn back(&self, pass: usize) {
+        let mut line = self.line.lock().unwrap_or_else(|p| p.into_inner());
+        line.push_back(pass);
+        line.make_contiguous().sort_unstable();
     }
 
     /// `device` is left out: what it was making is lost.
@@ -1784,76 +1792,21 @@ pub struct Followed {
 }
 
 impl Followed {
-    /// Advance the local dub by at most one block between checks of the
-    /// original's queue. Leave the fade and growing outputs with the same
-    /// worker for the normal dub step, including an already complete channel.
-    pub(super) fn advance_dub(&mut self, progress: Progress) -> Result<bool> {
+    /// What each of `devices` machines may make of the dub before its step:
+    /// `None` for one that has no worker loaded for it.
+    pub(super) fn early(&mut self, devices: usize) -> Vec<Option<Early<'_>>> {
         let common = &self.common;
         debug_assert_eq!(common.stage, Stage::Dub);
-        let Some(machine) = self.machines.iter_mut().find(|m| m.device == 0) else {
-            return Ok(false);
-        };
-        let Some(worker) = machine.worker.as_mut() else {
-            return Ok(false);
-        };
-        if !worker.is_alive() {
-            return Ok(false);
-        }
-        let index = match machine.streams.iter().position(|s| s.written < s.length) {
-            Some(i) => i,
-            None => {
-                // Extraction took each pass from this line before assigning
-                // it, including passes held on other machines, and put back
-                // the ones nobody had begun ([`Machine::keep_begun`]).
-                let Some(pass) = common
-                    .line
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pop_front()
-                else {
-                    return Ok(false);
-                };
-                let grid = worker.grid(common.rate)?;
-                let mut stream = Stream::new(pass, common, grid)?;
-                stream.length = stream.held();
-                if stream.length == 0 {
-                    stream.remove();
-                    return Ok(false);
-                }
-                machine.streams.push(stream);
-                machine.streams.len() - 1
+        let mut early: Vec<Option<Early>> = (0..devices).map(|_| None).collect();
+        for machine in &mut self.machines {
+            let device = machine.device;
+            if let Some(slot) = early.get_mut(device)
+                && machine.worker.is_some()
+            {
+                *slot = Some(Early { common, machine });
             }
-        };
-        let stream = &mut machine.streams[index];
-        let before = stream.written;
-        let inputs = stream.raw.clone();
-        let started = Instant::now();
-        let result = stream
-            .step(worker, &inputs, stream.length, true)
-            .and_then(|block| {
-                if stream.written > before
-                    && block.is_some_and(|b| b.last == (stream.written == stream.length))
-                {
-                    Ok(())
-                } else {
-                    Err(Error::msg("inconsistent block while advancing the dub"))
-                }
-            });
-        if let Err(why) = result {
-            // The ordinary dub plan will pick up the abandoned channel.
-            let lost = machine.streams.remove(index);
-            common.made(lost.pass, None, progress);
-            machine.let_go(lost);
-            return Err(why);
         }
-        progress(Event::message(format!(
-            "[local] dub channel {} while the original finishes: {} in {}",
-            stream.base,
-            stream.describe(),
-            secs(started.elapsed())
-        )));
-        common.made(stream.pass, Some((0, stream.written)), progress);
-        Ok(true)
+        early
     }
 
     /// The passes being followed.
@@ -1959,6 +1912,123 @@ impl Drop for Followed {
     }
 }
 
+/// One machine's part of the dub while the original finishes: the worker it
+/// keeps loaded for the dub's step, the channels it began, and those in line
+/// for whichever machine is free first.
+pub(super) struct Early<'a> {
+    common: &'a Common,
+    machine: &'a mut Machine,
+}
+
+impl Early<'_> {
+    /// Stop what its worker does when `stop` is raised, and say when that
+    /// worker last moved.
+    pub(super) fn watch(&mut self, stop: Stop) -> Pulse {
+        match &mut self.machine.worker {
+            Some(worker) => {
+                worker.set_stop(Some(stop));
+                worker.pulse().clone()
+            }
+            None => Pulse::default(),
+        }
+    }
+
+    /// Advance the dub by at most one block, between two looks at the
+    /// original's queue. Leave the fade and growing outputs with the same
+    /// worker for the normal dub step, including an already complete
+    /// channel. `Ok(false)`: there is nothing to advance. A channel that
+    /// fails goes back in line, from its beginning, for another machine or
+    /// for the dub's step.
+    pub(super) fn advance(&mut self, who: &str, progress: Progress) -> Result<bool> {
+        let common = self.common;
+        let machine = &mut *self.machine;
+        let Some(worker) = machine.worker.as_mut() else {
+            return Ok(false);
+        };
+        if !worker.is_alive() {
+            return Ok(false);
+        }
+        let index = match machine.streams.iter().position(|s| s.written < s.length) {
+            Some(i) => i,
+            None => {
+                // Extraction took each pass from this line before assigning
+                // it, including passes held on other machines, and put back
+                // the ones nobody had begun ([`Machine::keep_begun`]).
+                let Some(pass) = common
+                    .line
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+                else {
+                    return Ok(false);
+                };
+                let begun = worker
+                    .grid(common.rate)
+                    .and_then(|grid| Stream::new(pass, common, grid));
+                let mut stream = match begun {
+                    Ok(stream) => stream,
+                    Err(why) => {
+                        common.back(pass);
+                        return Err(why);
+                    }
+                };
+                stream.length = stream.held();
+                if stream.length == 0 {
+                    stream.remove();
+                    return Ok(false);
+                }
+                machine.streams.push(stream);
+                machine.streams.len() - 1
+            }
+        };
+        let stream = &mut machine.streams[index];
+        let before = stream.written;
+        let inputs = stream.raw.clone();
+        // Only what this block needs: a remote is not sent the whole channel
+        // before its first one, and its stems come back under the next.
+        let last = stream.blocks + 1 >= stream.grid.blocks(stream.length);
+        let held = if last {
+            stream.length
+        } else {
+            stream.grid.ready_at(stream.blocks)
+        };
+        let started = Instant::now();
+        let result = stream.step(worker, &inputs, held, last).and_then(|block| {
+            // A block still coming back is not in `block`, which is then
+            // the one before; the last one never is.
+            if stream.written > before
+                && (stream.written == stream.length) == last
+                && (!last || block.is_some_and(|b| b.last))
+            {
+                Ok(())
+            } else {
+                Err(Error::msg("inconsistent block while advancing the dub"))
+            }
+        });
+        if let Err(why) = result {
+            let lost = machine.streams.remove(index);
+            let pass = lost.pass;
+            common.made(pass, None, progress);
+            // Gone from the disk first: whoever takes the pass writes there.
+            machine.let_go(lost);
+            common.back(pass);
+            return Err(why);
+        }
+        progress(Event::message(format!(
+            "{who}dub channel {} while the original finishes: {} in {}",
+            stream.base,
+            stream.describe(),
+            secs(started.elapsed())
+        )));
+        common.made(
+            stream.pass,
+            Some((machine.device, stream.written)),
+            progress,
+        );
+        Ok(true)
+    }
+}
+
 /// What one machine followed of a separation, and its worker. Dropped, the
 /// worker lets the device go and what the streams grew goes.
 pub(super) struct Machine {
@@ -1991,7 +2061,7 @@ impl Machine {
     /// The decoder is done, and every file as long as it will be: what was
     /// begun is kept, and finished by this machine; the rest goes, back in
     /// the line for the time the original leaves the dub
-    /// ([`Followed::advance_dub`]).
+    /// ([`Early::advance`]).
     ///
     /// A first block's prefix is a beginning too, if the element turned out
     /// long enough for the worker to use it. Beside other machines only one
@@ -2024,9 +2094,7 @@ impl Machine {
             common.made(pass, None, progress);
             // Gone from the disk first: whoever takes the pass writes there.
             self.let_go(stream);
-            let mut line = common.line.lock().unwrap_or_else(|p| p.into_inner());
-            line.push_back(pass);
-            line.make_contiguous().sort_unstable();
+            common.back(pass);
         }
         self.streams = kept;
     }
@@ -2307,11 +2375,12 @@ impl Stream {
     /// outputs of the units it `serves` written whole: the other side of its
     /// pair may have been made by an earlier run, whose stems stay. `made` is told each block's share of the pass.
     /// `claim` is asked before anything is written: `false` (another machine
-    /// made the pass first), nothing is, and `Ok(false)` says so.
+    /// made the pass first), nothing is, and `Ok(false)` says so. Without a
+    /// `worker`, gone since, only one with every block made is finished.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &mut self,
-        worker: &mut Worker,
+        mut worker: Option<&mut Worker>,
         units: &[Unit],
         frames: &[u64],
         mastered_at: u32,
@@ -2334,6 +2403,9 @@ impl Stream {
         // A dub channel may already have reached its last block while
         // the original was finishing. Never ask for its first block again.
         while self.written < length {
+            let worker = worker
+                .as_deref_mut()
+                .ok_or_else(|| Error::msg("the worker that followed it is gone"))?;
             let before = self.written;
             let last = self
                 .step(worker, &inputs, length, true)?
@@ -2462,13 +2534,16 @@ mod tests {
     /// the last one, asked while another element's input is there, for a
     /// block of another element — and answers for that one only once they
     /// were fetched: they wait in named pipes, which a fetch made before
-    /// the next request would wait on in vain.
+    /// the next request would wait on in vain. `first`, only an element's
+    /// first block; `voice`, that one's voice alone, all that is fetched of
+    /// a dub.
     const MOCK_HOLD: &str = "OMNIFROG_MOCK_HOLD";
     const MOCK_PRIME: &str = "OMNIFROG_MOCK_PRIME";
     const MOCK_LOSE_FIRST: &str = "OMNIFROG_MOCK_LOSE_FIRST";
     /// A file the mock as a remote's `remote-worker` adds a line to for
-    /// every block it is asked for — `ask <base> <block> sent <bases>`, the
-    /// elements whose inputs are in its directory — and, held back
+    /// every block it is asked for — `ask <base> <block> sent <bases> holds
+    /// <bytes>`, the elements whose inputs are in its directory and what is
+    /// there of this one's — and, held back
     /// ([`MOCK_HOLD`]), `fetched <base> <block> during <base> <block>`.
     const MOCK_LOG: &str = "OMNIFROG_MOCK_LOG";
     /// A file the mock as a remote's `remote-worker` waits for (a minute at
@@ -2575,7 +2650,7 @@ mod tests {
         Ok(channels)
     }
 
-    fn write_stems(out: &str, base: &str, rate: u32, stems: &Stems) {
+    fn write_stems(out: &str, base: &str, rate: u32, stems: &[Vec<Vec<f32>>]) {
         for (stem, suffix) in stems.iter().zip([VOICE_SUFFIX, REST_SUFFIX]) {
             let path = Path::new(out).join(format!("{base}{suffix}"));
             let mut w = BufWriter::new(fs::File::create(path).unwrap());
@@ -2621,6 +2696,7 @@ mod tests {
         let creep = std::env::var(MOCK_CREEP).ok();
         let whole_only = std::env::var_os(MOCK_WHOLE_ONLY).is_some();
         let hold = std::env::var_os(MOCK_HOLD).is_some();
+        let hold_voice = std::env::var(MOCK_HOLD).as_deref() == Ok("voice");
         let log = std::env::var_os(MOCK_LOG).map(PathBuf::from);
         let wait_for = std::env::var_os(MOCK_WAIT_FOR).map(PathBuf::from);
         let sep_wait = std::env::var_os(MOCK_SEP_WAIT).map(PathBuf::from);
@@ -2805,7 +2881,11 @@ mod tests {
                     sent.sort();
                     let another = sent.iter().any(|other| other != base);
                     if far_dir.is_some() {
-                        note(format!("ask {base} {k} sent {}", sent.join(",")));
+                        let there = fs::metadata(fields[6]).map_or(0, |m| m.len());
+                        note(format!(
+                            "ask {base} {k} sent {} holds {there}",
+                            sent.join(",")
+                        ));
                         if let Some(flag) = std::env::var_os("OMNIFROG_WAIT_DUB") {
                             await_file(Path::new(&flag));
                         }
@@ -2828,8 +2908,9 @@ mod tests {
                         .map(|(b, j, out, rate, piece, _)| {
                             let (went, gone) = channel();
                             let what = format!("{b} {j}");
+                            let stems = if hold_voice { 1 } else { 2 };
                             std::thread::spawn(move || {
-                                write_stems(&out, &b, rate, &piece);
+                                write_stems(&out, &b, rate, &piece[..stems]);
                                 let _ = went.send(());
                             });
                             (what, gone)
@@ -2869,7 +2950,8 @@ mod tests {
                     let made = piece[0][0].len() as u64;
                     // The last block too, when another element was sent
                     // ahead: one comes after it.
-                    let first_only = std::env::var(MOCK_HOLD).as_deref() == Ok("first");
+                    let first_only =
+                        hold_voice || std::env::var(MOCK_HOLD).as_deref() == Ok("first");
                     if hold && (ready || another) && (!first_only || k == 0) {
                         for suffix in [VOICE_SUFFIX, REST_SUFFIX] {
                             let pipe = Path::new(out).join(format!("{base}{suffix}"));
@@ -3832,6 +3914,17 @@ mod tests {
         }
     }
 
+    /// The passes no machine has.
+    fn in_line(dub: &Followed) -> Vec<usize> {
+        dub.common.line.lock().unwrap().iter().copied().collect()
+    }
+
+    /// One block of the dub made by this machine before its step.
+    fn advance_here(dub: &mut Followed) -> Result<bool> {
+        let here = dub.early(1).remove(0);
+        here.unwrap().advance("[local] ", &quiet)
+    }
+
     /// **What the end of the extraction finds barely begun.** The prefixes
     /// computed serve the elements long enough for them, one alone beside
     /// other machines; the rest is let go.
@@ -3923,7 +4016,7 @@ mod tests {
         machine.keep_begun(&dub.common, &quiet);
         assert!(dub.passes().is_empty());
         assert_eq!(*dub.common.line.lock().unwrap(), taken);
-        assert!(dub.advance_dub(&quiet).unwrap());
+        assert!(advance_here(&mut dub).unwrap());
         assert_eq!(dub.passes(), taken[..1]);
         bench.separate_dub(&job, &film.channels(), Some(dub), &[], &quiet);
         same(&Bench::outputs(&job), &expected);
@@ -3939,7 +4032,7 @@ mod tests {
         bench.separate(&job, None, &Beside::default(), &[], &quiet);
         let mut dub = waiting_dub(&bench, &job, &film, &[]);
         for _ in 0..=plan(film.frames).len() {
-            assert!(dub.advance_dub(&quiet).unwrap());
+            assert!(advance_here(&mut dub).unwrap());
         }
         assert_eq!(dub.passes(), [0, 1]);
         assert!(dub.made() > 1.0 && dub.made() < 2.0);
@@ -3956,11 +4049,35 @@ mod tests {
         film.extracted(&job.extract_dir());
         bench.separate(&job, None, &Beside::default(), &[], &quiet);
         let mut dub = waiting_dub(&bench, &job, &film, &[(MOCK_FAIL, "*:1".into())]);
-        assert!(dub.advance_dub(&quiet).unwrap());
-        assert!(dub.advance_dub(&quiet).is_err());
+        let line = in_line(&dub);
+        assert!(advance_here(&mut dub).unwrap());
+        assert_eq!(in_line(&dub), line[1..]);
+        assert!(advance_here(&mut dub).is_err());
         assert!(dub.passes().is_empty());
+        // For another machine to take before the step too.
+        assert_eq!(in_line(&dub), line);
         bench.separate_dub(&job, &film.channels(), Some(dub), &[], &quiet);
         same(&Bench::outputs(&job), &expected);
+    }
+
+    /// A channel that could not even be begun is still in line: its worker
+    /// does not say how it cuts one, or its outputs cannot be made here.
+    #[test]
+    fn an_early_channel_that_cannot_be_begun_stays_in_line() {
+        let bench = Bench::new("ahead-unbegun");
+        let film = Film::objects(1, 60_000).dubbed();
+        let job = bench.job("ahead", Pairs::default());
+        film.extracted(&job.extract_dir());
+        let mut dub = waiting_dub(&bench, &job, &film, &[(MOCK_WHOLE_ONLY, "1".into())]);
+        let line = in_line(&dub);
+        assert!(advance_here(&mut dub).is_err());
+        assert_eq!(in_line(&dub), line);
+
+        let mut dub = waiting_dub(&bench, &job, &film, &[]);
+        fs::create_dir_all(job.separate_dir()).unwrap();
+        fs::write(&dub.common.dir, "a file, where the directory goes").unwrap();
+        assert!(advance_here(&mut dub).is_err());
+        assert_eq!(in_line(&dub), line);
     }
 
     #[cfg(unix)]
@@ -4031,7 +4148,7 @@ mod tests {
         let worker = worker.as_mut().unwrap();
         worker.kill_now();
         assert!(!worker.is_alive());
-        assert!(!followed.advance_dub(&quiet).unwrap());
+        assert!(!advance_here(&mut followed).unwrap());
         let beside = followed.beside();
         assert!(beside.lock().is_some());
         // Nobody else gets it meanwhile; once both let go, anyone does.
@@ -4039,6 +4156,281 @@ mod tests {
         drop(beside);
         drop(followed);
         drop(crate::worker::soon(|| Lock::take(&work)).unwrap());
+    }
+
+    /// The dub waiting for its step, this machine's worker and a remote's
+    /// (the mock for `there`) both loaded, nothing begun.
+    #[cfg(unix)]
+    fn waiting_dub_beside(
+        bench: &Bench,
+        job: &Job,
+        film: &Film,
+        there: &[(&str, String)],
+    ) -> Followed {
+        let mut dub = waiting_dub(bench, job, film, &[]);
+        let far = far_mock(bench, there);
+        let started = Worker::start_remote(
+            &far,
+            &Ssh::new(&far.host),
+            &bench.model,
+            bench.config.inference,
+            &quiet,
+            None,
+        );
+        let Ok(Started::Ready(worker)) = started else {
+            panic!("the remote's worker for the dub did not start");
+        };
+        dub.machines.push(Machine {
+            device: 1,
+            worker: Some(*worker),
+            streams: Vec::new(),
+        });
+        dub
+    }
+
+    /// One block of the dub made by the remote before its step.
+    #[cfg(unix)]
+    fn advance_there(dub: &mut Followed) -> Result<bool> {
+        let there = dub.early(2).remove(1);
+        there.unwrap().advance("", &quiet)
+    }
+
+    /// **One block at a time there too.** A remote is sent what the channel's
+    /// first block needs, not the whole channel, and that block's stems come
+    /// back while it makes the next: the mock holds them until it is asked for
+    /// that one. The dub's step takes up a channel whose last block made is
+    /// still coming back.
+    #[cfg(unix)]
+    #[test]
+    fn an_early_block_on_a_remote_is_sent_alone_and_comes_back_under_the_next() {
+        for blocks in [1, 2] {
+            let mut bench = Bench::new(&format!("early-sent-{blocks}"));
+            let film = Film::objects(1, 60_000).dubbed();
+            let expected = bench.whole(&film, Pairs::default());
+            let log = bench.root.join("dub.log");
+            let job = bench.job("early", Pairs::default());
+            film.extracted(&job.extract_dir());
+            bench.separate(&job, None, &Beside::default(), &[], &quiet);
+            bench.config.remotes = vec![far_mock(&bench, &[])];
+            let there = [
+                (MOCK_LOG, log.to_string_lossy().into_owned()),
+                (MOCK_HOLD, "voice".to_string()),
+            ];
+            let mut dub = waiting_dub_beside(&bench, &job, &film, &there);
+            for _ in 0..blocks {
+                assert!(advance_there(&mut dub).unwrap());
+            }
+            let stream = &dub.machines[1].streams[0];
+            assert!(stream.pending.is_some());
+            let format = wav::read_header(&stream.raw[0]).unwrap();
+            let base = stream.base.clone();
+            let said = fs::read_to_string(&log).unwrap();
+            for k in 0..blocks {
+                let bytes = format.data_offset + stream.grid.ready_at(k) * format.bytes_per_frame();
+                let ask = format!("ask {base} {k} sent {base} holds {bytes}");
+                assert!(said.lines().any(|line| line == ask), "{ask}, in:\n{said}");
+            }
+            bench.separate_dub(&job, &film.channels(), Some(dub), &[], &quiet);
+            let said = fs::read_to_string(&log).unwrap();
+            let fetched = format!("fetched {base} 0 during {base} 1");
+            assert!(said.lines().any(|line| line == fetched), "{said}");
+            same(&Bench::outputs(&job), &expected);
+        }
+    }
+
+    /// Stems that do not come back lose the channel, found out at the next
+    /// block: it is in line again, or made whole by the dub's step when that
+    /// is what asks for it.
+    #[cfg(unix)]
+    #[test]
+    fn an_early_block_that_does_not_come_back_gives_its_channel_back() {
+        for again in [true, false] {
+            let mut bench = Bench::new(&format!("early-lost-{again}"));
+            let film = Film::objects(1, 60_000).dubbed();
+            let expected = bench.whole(&film, Pairs::default());
+            let job = bench.job("early", Pairs::default());
+            film.extracted(&job.extract_dir());
+            bench.separate(&job, None, &Beside::default(), &[], &quiet);
+            bench.config.remotes = vec![far_mock(&bench, &[])];
+            let there = [(MOCK_LOSE_FIRST, "1".to_string())];
+            let mut dub = waiting_dub_beside(&bench, &job, &film, &there);
+            let line = in_line(&dub);
+            assert!(advance_there(&mut dub).unwrap());
+            if again {
+                assert!(advance_there(&mut dub).is_err());
+                assert!(dub.passes().is_empty());
+                assert_eq!(in_line(&dub), line);
+            }
+            let said = Arc::new(Said::default());
+            bench.separate_dub(&job, &film.channels(), Some(dub), &[], &said.progress());
+            assert_eq!(said.any("made whole instead"), !again, "{}", said.lines());
+            same(&Bench::outputs(&job), &expected);
+        }
+    }
+
+    /// The channels a remote completed before it died are all here: the dub's
+    /// step finishes each of them, and makes none again.
+    #[cfg(unix)]
+    #[test]
+    fn every_channel_a_dead_remote_completed_is_kept() {
+        let mut bench = Bench::new("early-dead-whole");
+        let film = Film::objects(1, 60_000).dubbed();
+        let expected = bench.whole(&film, Pairs::default());
+        let job = bench.job("early", Pairs::default());
+        film.extracted(&job.extract_dir());
+        bench.separate(&job, None, &Beside::default(), &[], &quiet);
+        bench.config.remotes = vec![far_mock(&bench, &[])];
+        let mut dub = waiting_dub_beside(&bench, &job, &film, &[]);
+        for _ in 0..3 * plan(film.frames).len() {
+            assert!(advance_there(&mut dub).unwrap());
+        }
+        assert_eq!(dub.passes().len(), 3);
+        assert_eq!(dub.made(), 3.0);
+        dub.machines[1].worker.as_mut().unwrap().kill_now();
+        let said = Arc::new(Said::default());
+        bench.separate_dub(&job, &film.channels(), Some(dub), &[], &said.progress());
+        assert!(!said.any("made whole instead"), "{}", said.lines());
+        same(&Bench::outputs(&job), &expected);
+    }
+
+    /// The original of `film` separated beside a remote, the mock for
+    /// `original_there`, with `dub` waiting, then the dub's own step: what
+    /// was said during each, and the outputs of both. This machine takes an
+    /// element at once, but its worker starts only once `until` holds.
+    #[cfg(unix)]
+    fn original_then_dub(
+        bench: &Bench,
+        job: &Job,
+        film: &Film,
+        mut dub: Followed,
+        until: impl Fn(&Said) -> bool + Sync,
+    ) -> (Arc<Said>, Arc<Said>, Outputs) {
+        let master = MasterSet::read(&job.extract_dir().join("vo.atmos")).unwrap();
+        let beside = dub.beside();
+        let said = Arc::new(Said::default());
+        let start = |stop: Stop| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !until(&said) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Worker::start_command(mock(&[]), Some(stop), &quiet)
+        };
+        super::super::original_with(
+            &bench.config,
+            job,
+            &bench.model,
+            &master,
+            Pairs::default(),
+            None,
+            &beside,
+            Some(&mut dub),
+            Some(&start),
+            &said.progress(),
+        )
+        .unwrap();
+        let after = Arc::new(Said::default());
+        bench.separate_dub(job, &film.channels(), Some(dub), &[], &after.progress());
+        (said, after, Bench::outputs(job))
+    }
+
+    /// The channels of the dub each machine says it made a block of before
+    /// the dub's step, one entry a block: `(this machine's, the remote's)`.
+    #[cfg(unix)]
+    fn early_blocks(said: &Said) -> (Vec<String>, Vec<String>) {
+        let of = |who: &str| {
+            lines_with(said, "while the original finishes")
+                .iter()
+                .filter_map(|line| line.strip_prefix(&format!("[{who}] dub channel ")))
+                .filter_map(|line| line.split(' ').next().map(str::to_string))
+                .collect()
+        };
+        (of("local"), of(remote::SHELL))
+    }
+
+    /// **A remote does not wait for this machine's last element.** With no
+    /// element left to take, it makes the dub's first channel, then begins
+    /// the next one, and the dub's step goes on from there: the same outputs,
+    /// and no block asked for twice.
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_advances_the_dub_while_this_machine_finishes_the_original() {
+        let mut bench = Bench::new("early-far");
+        let film = Film::objects(3, 60_000).dubbed();
+        let expected = bench.whole(&film, Pairs::default());
+        let log = bench.root.join("dub.log");
+        bench.config.remotes = vec![far_mock(&bench, &[])];
+        let job = bench.job("early", Pairs::default());
+        film.extracted(&job.extract_dir());
+        let there = [(MOCK_LOG, log.to_string_lossy().into_owned())];
+        let dub = waiting_dub_beside(&bench, &job, &film, &there);
+        let whole = plan(film.frames).len();
+        let (said, after, made) = original_then_dub(&bench, &job, &film, dub, |said| {
+            early_blocks(said).1.len() >= whole + 2
+        });
+        let (_, there) = early_blocks(&said);
+        assert!(there.len() >= whole + 2, "{}", said.lines());
+        assert_eq!(there[0], there[whole - 1], "{}", said.lines());
+        assert_ne!(there[0], there[whole], "{}", said.lines());
+        assert_eq!(made_there(&said), 2, "{}", said.lines());
+        assert!(!said.any("again, beside"), "{}", said.lines());
+        let mut blocks: Vec<(String, u64)> = asked(&fs::read_to_string(&log).unwrap())
+            .into_iter()
+            .map(|(base, k, _)| (base, k))
+            .collect();
+        let count = blocks.len();
+        blocks.sort();
+        blocks.dedup();
+        assert_eq!(blocks.len(), count, "{}\n{}", said.lines(), after.lines());
+        same(&made, &expected);
+    }
+
+    /// A remote that dies on the dub before its step gives its channel back:
+    /// the step makes it from its beginning.
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_that_dies_on_the_early_dub_gives_its_channel_back() {
+        let mut bench = Bench::new("early-dies");
+        let film = Film::objects(3, 60_000).dubbed();
+        let expected = bench.whole(&film, Pairs::default());
+        bench.config.remotes = vec![far_mock(&bench, &[])];
+        let job = bench.job("early", Pairs::default());
+        film.extracted(&job.extract_dir());
+        let dub = waiting_dub_beside(&bench, &job, &film, &[(MOCK_DIE, "*:2".into())]);
+        let gone = "the dub waits for its own step there";
+        let (said, after, made) =
+            original_then_dub(&bench, &job, &film, dub, |said| said.any(gone));
+        assert!(said.any(gone), "{}", said.lines());
+        let (_, there) = early_blocks(&said);
+        assert_eq!(there.len(), 2, "{}", said.lines());
+        assert!(
+            !after.any("followed before the dub step"),
+            "{}",
+            after.lines()
+        );
+        assert!(after.any(&format!("({})", there[0])), "{}", after.lines());
+        same(&made, &expected);
+    }
+
+    /// One that hangs there does not hold the original's end: this machine
+    /// advances the dub meanwhile, then lets it go.
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_that_hangs_on_the_early_dub_is_let_go() {
+        let mut bench = Bench::new("early-hangs");
+        let film = Film::objects(3, 60_000).dubbed();
+        let expected = bench.whole(&film, Pairs::default());
+        bench.config.remotes = vec![far_mock(&bench, &[])];
+        let job = bench.job("early", Pairs::default());
+        film.extracted(&job.extract_dir());
+        let dub = waiting_dub_beside(&bench, &job, &film, &[(MOCK_HANG, "*:2".into())]);
+        let started = Instant::now();
+        let (said, _, made) = original_then_dub(&bench, &job, &film, dub, |said| {
+            early_blocks(said).1.len() >= 2
+        });
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(said.any("it no longer moved"), "{}", said.lines());
+        assert!(!early_blocks(&said).0.is_empty(), "{}", said.lines());
+        same(&made, &expected);
     }
 
     #[test]
