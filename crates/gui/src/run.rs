@@ -722,6 +722,47 @@ mod tests {
         }
     }
 
+    /// A panel left short by a small task, or by a run that has only just
+    /// started, is no shorter for the run that follows in the same window.
+    #[test]
+    fn a_short_panel_grows_again_for_the_next_run() {
+        use egui::vec2;
+        for size in [vec2(760.0, 560.0), vec2(1040.0, 820.0)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let settled = |run: &mut Run| {
+                for _ in 0..5 {
+                    panel(&ctx, run, size, Vec::new());
+                }
+                panel(&ctx, run, size, Vec::new()).0
+            };
+            let mut setup = Run::new(Kind::Setup, "Setting up");
+            settled(&mut setup);
+            setup.finish(Ending::Done(Vec::new()), Instant::now());
+            settled(&mut setup);
+            let mut run = Run::new(Kind::Dub, "the film");
+            settled(&mut run);
+            run.event(step(1));
+            settled(&mut run);
+            run.event(Event::Fraction {
+                what: "elements extracted".into(),
+                done: 3,
+                total: Some(14),
+                unit: Unit::Items,
+            });
+            let seen = settled(&mut run);
+            for what in ["elements extracted", "The whole run", "Log"] {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+            let output = PathBuf::from("/films/film.mka");
+            run.finish(Ending::Done(vec![output]), Instant::now());
+            let seen = settled(&mut run);
+            for what in ["/films/film.mka", "Show in folder", "Log"] {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+        }
+    }
+
     /// The last lines of a command that failed can be more than the window
     /// holds: the head stays in view, the panel leaves room for the tab, and
     /// the end of the error and the log are scrolled to.
