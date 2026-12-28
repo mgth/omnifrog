@@ -16,6 +16,9 @@ use std::path::PathBuf;
 /// What the checks' and the machines' names are given, so details line up.
 const NAME_WIDTH: f32 = 112.0;
 
+/// The least a state's detail is given beside its name.
+const DETAIL_WIDTH: f32 = 170.0;
+
 pub fn ui(app: &mut App, ui: &mut Ui) {
     app.config_banner(ui);
     automatic(app, ui);
@@ -237,7 +240,8 @@ fn again(ui: &mut Ui, checking: bool, about: &str) -> bool {
 /// A line of a list of states: its mark, a name, the detail, which wraps,
 /// and an action at the right end, in the `keep` points left to it. Not a
 /// grid: one gives a wrapped column the width of its narrowest cell, and a
-/// path then breaks at every slash.
+/// path then breaks at every slash. Where that leaves the detail no room,
+/// it goes under the name and the action.
 fn state_row(
     ui: &mut Ui,
     status: Status,
@@ -247,6 +251,18 @@ fn state_row(
     action: impl FnOnce(&mut Ui),
 ) {
     let p = palette(ui);
+    if ui.available_width() < NAME_WIDTH + 26.0 + DETAIL_WIDTH + keep {
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                theme::status(ui, status);
+                ui.label(RichText::new(name).color(p.strong));
+            },
+            action,
+        );
+        theme::note(ui, detail);
+        return;
+    }
     ui.horizontal_top(|ui| {
         let row = ui.spacing().interact_size.y;
         let centred = egui::Layout::left_to_right(egui::Align::Center);
@@ -256,7 +272,7 @@ fn state_row(
             theme::status(ui, status);
             ui.add(Label::new(RichText::new(name).color(p.strong)).truncate());
         });
-        let width = (ui.available_width() - keep).max(160.0);
+        let width = ui.available_width() - keep;
         ui.allocate_ui_with_layout(
             egui::vec2(width, row),
             egui::Layout::top_down(egui::Align::Min),
@@ -289,7 +305,7 @@ fn automatic(app: &mut App, ui: &mut Ui) {
             ))
             .wrap(),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // The thing to do here as long as something is missing.
             let set_up = if needed {
                 theme::action(ui, enabled, icon::MAGIC_WAND, "Set up automatically")
@@ -1002,7 +1018,8 @@ mod tests {
             detail: detail.into(),
             encoding: false,
         };
-        for width in [760.0, 1040.0, 1900.0] {
+        // The first is the narrowest window with its text twice as large.
+        for width in [380.0, 760.0, 1040.0, 1900.0] {
             let ctx = egui::Context::default();
             let mut app = App::build(&ctx, Ok(Config::default()), None, false);
             app.config.remotes = vec![Remote::new("gpu-box"), Remote::new("attic")];
@@ -1017,15 +1034,20 @@ mod tests {
             ]);
             let texts = texts(width, |ui| {
                 theme::content(ui, |ui| {
-                    batches(&mut app, ui);
-                    other_machines(&mut app, ui);
-                    checks(&mut app, ui);
+                    super::ui(&mut app, ui);
                 });
             });
             for what in ["unreachable: no route", "left out: an old one", "mkvmerge"] {
                 assert!(texts.iter().any(|t| t == what), "{what} at {width}");
             }
-            for what in ["Choose…", "Download", "1 found", "ssh has to get in"] {
+            for what in [
+                "Choose…",
+                "Download",
+                "1 found",
+                "ssh has to get in",
+                "Rebuild the environment",
+                "Check again",
+            ] {
                 assert!(texts.iter().any(|t| t.contains(what)), "{what} at {width}");
             }
             assert!(!texts.iter().any(|t| t == "/usr/bin/ffmpeg"));

@@ -317,11 +317,8 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             }
             parts.extend(drc(options, HZ_DRC));
             parts.push(gpu(options));
-            others = unshown(
-                options,
-                &["--drc", "--gpu"],
-                &["--presentations", "--fast", "--thorough"],
-            )?;
+            let controls = ["--drc", "--gpu", "--presentations", "--fast", "--thorough"];
+            others = unshown(options, &controls)?;
             if has_switch(options, "--fast") && has_switch(options, "--thorough") {
                 return Err("--fast and --thorough exclude each other".into());
             }
@@ -335,25 +332,22 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             parts.push(rate(options, JOC_RATES));
             parts.extend(dialogue(options));
             parts.push(gpu(options));
-            others = unshown(options, &["--bitrate", "--dialnorm", "--gpu"], &[])?;
+            others = unshown(options, &["--bitrate", "--dialnorm", "--gpu"])?;
         }
         Encoder::Dtsx => {
             let options = config.dts_opts.as_str();
             parts.push(shown(options, "--layout", DTS_LAYOUTS));
             parts.push(shown(options, "--bits", DTS_BITS));
             parts.push(gpu(options));
-            others = unshown(options, &["--layout", "--bits", "--gpu"], &[])?;
+            others = unshown(options, &["--layout", "--bits", "--gpu"])?;
             if dts_is_x(options) && option_value(options, "--bits").is_some_and(|b| b != "24") {
                 return Err("--bits: 7.1.4 is 24 bits".into());
             }
         }
         Encoder::Iamf | Encoder::IamfBed => {
             let options = config.iamf_opts.as_str();
-            others = unshown(
-                options,
-                &["--headphones", "--codec", "--bitrate", "--bits"],
-                &[],
-            )?;
+            let controls = ["--headphones", "--codec", "--bitrate", "--bits"];
+            others = unshown(options, &controls)?;
             if names_codec(options) {
                 parts.push(free_codec(options)?);
             } else {
@@ -386,11 +380,69 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
     Ok(parts.join(" · "))
 }
 
-/// How many of these options no control shows: `valued` are the flags with a
-/// value that the controls read, `switches` those without. An error for one
-/// of them the encoder would refuse and the controls cannot show: without
-/// its value, with one it does not take, or given twice.
-fn unshown(options: &str, valued: &[&str], switches: &[&str]) -> Result<usize, String> {
+/// The options of harlettizer's encoding commands that take a value, and
+/// those that take none. A flag two commands have is the same in both, and
+/// none may be given twice.
+const VALUED: &[&str] = &[
+    "--beds",
+    "--bitrate",
+    "--bits",
+    "--cluster",
+    "--codec",
+    "--config",
+    "--core-residual",
+    "--dialnorm",
+    "--drc",
+    "--elements",
+    "--fold-depth",
+    "--fold-hold",
+    "--fold-search",
+    "--frame-size",
+    "--frames",
+    "--gpu",
+    "--headphones",
+    "--headroom",
+    "--layout",
+    "--loudness",
+    "--mono-prefix",
+    "--opus-batch",
+    "--out",
+    "--overlay",
+    "--overlay-beds",
+    "--overlay-cost",
+    "--overlay-drift",
+    "--overlay-level",
+    "--overlay-masking",
+    "--overlay-passages",
+    "--overlay-report",
+    "--overlay-spread",
+    "--overlay-wobble",
+    "--positions",
+    "--smooth-behind",
+    "--voices-to-bed",
+];
+const SWITCHES: &[&str] = &[
+    "--adpcm",
+    "--curves",
+    "--eac3",
+    "--fast",
+    "--gpu-verify",
+    "--joc",
+    "--no-coupling",
+    "--objects",
+    "--overlay-spare",
+    "--presentations",
+    "--progress",
+    "--strict-presentations",
+    "--thorough",
+];
+/// The one whose value may be left out.
+const EITHER: &str = "--overlay-fallback";
+
+/// How many of these options none of the `controls` shows. An error for one
+/// the encoder would refuse: without its value, with one it does not take,
+/// or given twice. An option this version does not know is only counted.
+fn unshown(options: &str, controls: &[&str]) -> Result<usize, String> {
     let words = split(options).map_err(|why| why.to_string())?;
     let mut words = words.iter().peekable();
     let mut seen = Vec::new();
@@ -400,25 +452,26 @@ fn unshown(options: &str, valued: &[&str], switches: &[&str]) -> Result<usize, S
             Some((flag, value)) => (flag, Some(value)),
             None => (word.as_str(), None),
         };
-        let takes = valued.contains(&flag);
-        if !takes && !switches.contains(&flag) {
-            others += 1;
-            // Its value, if it takes one, is not an option more.
-            if is_flag(word) && glued.is_none() {
-                words.next_if(|next| !is_flag(next));
-            }
+        others += usize::from(!controls.contains(&flag));
+        let (valued, switch) = (VALUED.contains(&flag), SWITCHES.contains(&flag));
+        // What follows a flag that takes a value, or may, is not an option
+        // more.
+        let value = if switch || !is_flag(word) || glued.is_some() {
+            glued
+        } else {
+            words.next_if(|next| !is_flag(next)).map(String::as_str)
+        };
+        if !valued && !switch && flag != EITHER {
             continue;
         }
         if seen.contains(&flag) {
             return Err(format!("{flag} is given twice"));
         }
         seen.push(flag);
-        if takes {
-            let value = glued.or_else(|| words.next_if(|next| !is_flag(next)).map(String::as_str));
-            if value.is_none_or(str::is_empty) {
-                return Err(format!("{flag} has no value"));
-            }
-        } else if glued.is_some() {
+        if valued && value.is_none_or(str::is_empty) {
+            return Err(format!("{flag} has no value"));
+        }
+        if switch && value.is_some() {
             return Err(format!("{flag} takes no value"));
         }
     }
@@ -530,7 +583,7 @@ fn truehd(ui: &mut Ui, options: &mut String) {
 
 fn elements_label(elements: Option<u32>) -> String {
     match elements {
-        None => "as many as the original".to_string(),
+        None => "12 to 16, as the original".to_string(),
         Some(n) => n.to_string(),
     }
 }
@@ -548,7 +601,9 @@ fn dee(ui: &mut Ui, elements: &mut Option<u32>) {
             .response
             .on_hover_text(
                 "how many the whole scene is re-clustered into; more keep its objects further \
-                 apart, in a larger file",
+                 apart, in a larger file. As the original: Dee has 12, 14 or 16, and takes the \
+                 nearest at or above the original's count, 16 at most. A count chosen here is in \
+                 the file's name, …-dee-14.mka",
             );
     });
 }
@@ -1260,7 +1315,7 @@ mod tests {
             encoders: "hz,joc,iamf".parse().unwrap(),
             iamf_codecs: "flac,opus".parse().unwrap(),
             iamf_bitrate: 96,
-            hz_opts: "--thorough --gpu hip --fold-depth 3 --curves=x".into(),
+            hz_opts: "--thorough --gpu hip --fold-depth 3 --curves".into(),
             joc_opts: "--bitrate 700 --dialnorm -24".into(),
             dts_opts: "--layout 7.1 --bits 16".into(),
             ..Config::default()
@@ -1322,6 +1377,25 @@ mod tests {
             (Encoder::Hz, "--thorough --thorough", "given twice"),
             (Encoder::Hz, "--fast=1", "--fast takes no value"),
             (Encoder::Dtsx, "--layout --adpcm", "--layout has no value"),
+            // Of the options no control shows too.
+            (Encoder::Hz, "--fold-depth", "--fold-depth has no value"),
+            (
+                Encoder::Hz,
+                "--fold-depth 16 --fold-depth=24",
+                "given twice",
+            ),
+            (
+                Encoder::Iamf,
+                "--overlay-cost 0 --overlay-cost 0",
+                "given twice",
+            ),
+            (Encoder::Joc, "--no-coupling --no-coupling", "given twice"),
+            (Encoder::Joc, "--curves=x", "--curves takes no value"),
+            (
+                Encoder::Hz,
+                "--overlay-fallback --overlay-fallback false",
+                "given twice",
+            ),
             (Encoder::Dtsx, "--bits 16", "7.1.4 is 24 bits"),
             (Encoder::Iamf, "--codec --positions", "--codec has no value"),
             (Encoder::Iamf, "--codec wav", "flac, opus or lpcm"),
@@ -1337,6 +1411,11 @@ mod tests {
             ("--bitrate 640 --curves", " · + 1 option"),
             ("--fold-depth 3 --bitrate 640", " · + 1 option"),
             ("--bitrate 640 768", " · + 1 option"),
+            // One that may go without its value, and ones this version does
+            // not know: only the encoder can tell.
+            ("--bitrate 640 --overlay-fallback", " · + 1 option"),
+            ("--bitrate 640 --overlay-fallback false", " · + 1 option"),
+            ("--bitrate 640 --new 1 --new", " · + 2 options"),
             ("--curves --bitrate=640 --fold-depth=3", " · + 2 options"),
         ] {
             let said = row(Encoder::Joc, options).unwrap();

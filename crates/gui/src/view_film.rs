@@ -211,8 +211,18 @@ fn tracks(app: &mut App, ui: &mut Ui, media: &Media) {
         .iter()
         .map(|track| chosen.contains(&Some(track.index)))
         .collect();
-    egui::Grid::new("tracks")
-        .num_columns(8)
+    // Short of room, as with the text made larger, what a track is goes
+    // under one heading, over its description.
+    let stacked = ui.available_width() < TRACKS_WIDTH;
+    let headings: &[&str] = if stacked {
+        &["Original", "Dub", "#", "Track"]
+    } else {
+        &[
+            "Original", "Dub", "#", "Codec", "Channels", "Bitrate", "Language", "Track",
+        ]
+    };
+    egui::Grid::new(("tracks", stacked))
+        .num_columns(headings.len())
         .min_col_width(20.0)
         .spacing([14.0, 4.0])
         .with_row_color(move |row, _| {
@@ -220,14 +230,12 @@ fn tracks(app: &mut App, ui: &mut Ui, media: &Media) {
             chosen.then_some(p.tint)
         })
         .show(ui, |ui| {
-            for name in [
-                "Original", "Dub", "#", "Codec", "Channels", "Bitrate", "Language", "Track",
-            ] {
-                ui.label(RichText::new(name).small().color(p.muted));
+            for name in headings {
+                ui.label(RichText::new(*name).small().color(p.muted));
             }
             ui.end_row();
             for track in &media.audio {
-                track_row(app, ui, track);
+                track_row(app, ui, track, stacked);
                 ui.end_row();
             }
         });
@@ -240,7 +248,10 @@ fn tracks(app: &mut App, ui: &mut Ui, media: &Media) {
     }
 }
 
-fn track_row(app: &mut App, ui: &mut Ui, track: &AudioTrack) {
+/// The width the tracks need to have a column for each thing said of them.
+const TRACKS_WIDTH: f32 = 560.0;
+
+fn track_row(app: &mut App, ui: &mut Ui, track: &AudioTrack, stacked: bool) {
     let p = palette(ui);
     let spatial = track.is_spatial();
     let this = Some(track.index);
@@ -282,19 +293,27 @@ fn track_row(app: &mut App, ui: &mut Ui, track: &AudioTrack) {
         whole,
         RichText::new(track.index.to_string()).color(p.muted),
     );
-    cell(ui, whole, theme::title(track.codec.name()).color(color));
-    cell(ui, whole, RichText::new(track.layout()).color(color));
     let rate = match track.bit_rate {
         0 => "—".to_string(),
         rate => format!("{} kb/s", rate / 1000),
     };
-    cell(ui, whole, RichText::new(rate).color(color));
     let language = track.language.as_deref().unwrap_or("und");
-    cell(ui, whole, RichText::new(language).color(color));
+    let (codec, layout) = (track.codec.name(), track.layout());
+    if !stacked {
+        cell(ui, whole, theme::title(codec).color(color));
+        for text in [&*layout, &*rate, language] {
+            cell(ui, whole, RichText::new(text).color(color));
+        }
+    }
     // The last column takes what is left, so the row is as wide as the card.
     let width = ui.available_width();
     ui.vertical(|ui| {
         ui.set_min_width(width);
+        if stacked {
+            let text = format!("{codec} · {layout} · {rate} · {language}");
+            let text = theme::title(text).color(color);
+            cell(ui, TextWrapMode::Truncate, text);
+        }
         let row = vec2(width, ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
             let text = RichText::new(description(track)).color(color);
@@ -683,7 +702,8 @@ pub(crate) mod tests {
             presentation: None,
             experimental: false,
         };
-        for width in [760.0, 1040.0, 1900.0] {
+        // The first is the narrowest window with its text twice as large.
+        for width in [380.0, 760.0, 1040.0, 1900.0] {
             let ctx = egui::Context::default();
             let mut app = App::build(&ctx, Ok(Config::default()), None, false);
             app.config.encoders = "hz,dee,joc,dtsx,iamf".parse().unwrap();
@@ -718,7 +738,13 @@ pub(crate) mod tests {
             for what in ["Tracks", "Formats", "Output", "missing harletty."] {
                 assert!(texts.iter().any(|t| t == what), "{what} at {width}");
             }
-            for what in ["Start", "the setup is not complete", "2 films in order"] {
+            for what in [
+                "Start",
+                "the setup is not complete",
+                "2 films in order",
+                "a title that",
+                "640 kb/s",
+            ] {
                 assert!(texts.iter().any(|t| t.contains(what)), "{what} at {width}");
             }
         }
