@@ -75,10 +75,10 @@ enum Command {
         /// Which encoder (default: the configuration's): hz and dee write TrueHD Atmos; joc writes E-AC-3 with joint object coding, the lossy Atmos; dtsx writes DTS-HD Master Audio with DTS:X, a fixed 7.1.4; iamf writes IAMF objects (harlettizer, into an .mka) with the voices panned onto them as hz does, iamf-bed with the voices on the bed. Several, apart by commas, write a track each from one run: --encoder hz,joc,iamf
         #[arg(long, value_name = "hz|dee|joc|dtsx|iamf|iamf-bed[,…]", value_parser = parse_encoders)]
         encoder: Option<Encoders>,
-        /// Read only this many seconds of the film, for a trial run
+        /// Read only this many seconds of the film, for a trial: it has a track and a work directory of its own, beside the film's
         #[arg(long)]
         seconds: Option<f64>,
-        /// Read from this point of the film rather than its beginning, for a trial of a scene: seconds or [h:]mm:ss; the run starts at the original's first keyframe at or after it
+        /// Read from this point of the film rather than its beginning, for a trial of a scene, on its own as with --seconds, to the end of the film without it: seconds or [h:]mm:ss (0 alone is the whole film, not a trial); the run starts at the original's first keyframe at or after it
         #[arg(long, value_parser = parse_time)]
         start: Option<f64>,
         /// Offset of the dub's voices against the original's dialogue, in dB
@@ -239,18 +239,7 @@ fn parse_bits(s: &str) -> Result<Bits, String> {
 
 /// Seconds, or `[h:]mm:ss` with a fraction of a second if wanted.
 fn parse_time(s: &str) -> Result<f64, String> {
-    let mut seconds = 0.0;
-    for part in s.split(':') {
-        let value: f64 = part
-            .trim()
-            .parse()
-            .map_err(|_| format!("`{s}`: seconds, or [h:]mm:ss"))?;
-        seconds = seconds * 60.0 + value;
-    }
-    if seconds < 0.0 || !seconds.is_finite() || s.split(':').count() > 3 {
-        return Err(format!("`{s}`: seconds, or [h:]mm:ss"));
-    }
-    Ok(seconds)
+    omnifrog_core::extract::parse_clock(s).ok_or_else(|| format!("`{s}`: seconds, or [h:]mm:ss"))
 }
 
 fn parse_dee_elements(text: &str) -> Result<u32, String> {

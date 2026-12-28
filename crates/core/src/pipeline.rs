@@ -64,6 +64,19 @@ pub struct Options {
     pub restart: bool,
 }
 
+impl Options {
+    /// Where in the film the run starts; `None` for its beginning.
+    fn starts_at(&self) -> Option<f64> {
+        self.start.filter(|start| *start > 0.0)
+    }
+
+    /// The directory the run works in, the film's or its trials'.
+    pub(crate) fn job_dir(&self, config: &Config) -> PathBuf {
+        let trial = self.seconds.is_some() || self.starts_at().is_some();
+        Job::directory(config, &self.source, trial)
+    }
+}
+
 /// Where a run got to.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -132,13 +145,13 @@ fn only_encodes(config: &Config, next: &Options) -> bool {
             .as_ref()
             .unwrap_or(&config.encoders)
             .contains(Encoder::Hz)
-        && Job::left_at(&Job::directory(config, &next.source)) >= Step::Master.number()
+        && Job::left_at(&next.job_dir(config)) >= Step::Master.number()
 }
 
 fn check_series(config: &Config, jobs: &[Options]) -> Result<()> {
     let mut dirs = std::collections::HashSet::new();
     for job in jobs {
-        let dir = Job::directory(config, &job.source);
+        let dir = job.job_dir(config);
         if !dirs.insert(dir.clone()) {
             return Err(Error::msg(format!(
                 "two inputs share the work directory {}. Run them separately",
@@ -197,7 +210,7 @@ fn run_logged(
             "--seconds makes a trial, which is an .mka to listen to; --mkv writes the whole film",
         ));
     }
-    if options.mkv && options.start.is_some_and(|start| start > 0.0) {
+    if options.mkv && options.starts_at().is_some() {
         return Err(Error::msg(
             "--start makes a trial, which is an .mka to listen to; --mkv writes the whole film",
         ));
@@ -220,7 +233,7 @@ fn run_logged(
     let model_dub = catalogue.get(&config.models.vf)?;
     let mut manifest = Manifest::new(&media, original, dub, (model_original, model_dub), config);
     manifest.seconds = options.seconds;
-    manifest.start = options.start.filter(|start| *start > 0.0);
+    manifest.start = options.starts_at();
     manifest.mkv = options.mkv;
     manifest.gain_db = options.gain_db;
     if let Some(encoders) = &options.encoders {
@@ -1248,6 +1261,12 @@ mod tests {
         let config = Config::default();
         assert!(check_series(&config, &[options("a/input.mkv"), options("b/input.mkv")]).is_err());
         assert!(check_series(&config, &[options("first.mkv"), options("second.mkv")]).is_ok());
+        // A film and a trial of it have one each.
+        let trial = Options {
+            seconds: Some(60.0),
+            ..options("first.mkv")
+        };
+        assert!(check_series(&config, &[options("first.mkv"), trial]).is_ok());
     }
 
     use crate::config::IamfCodec;
@@ -2155,6 +2174,8 @@ sleep 0.2
             );
             let mut m = Manifest::new(&media, original, dub, models, &self.config);
             m.done = Step::Master.number();
+            m.seconds = film.seconds;
+            m.start = film.starts_at();
             m.extract = Some(crate::job::ExtractState {
                 source_codec: String::new(),
                 elements: vec![10],
@@ -2611,6 +2632,134 @@ grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
         }
     }
 
+    /// Every file under `dir`, and what each holds.
+    #[cfg(unix)]
+    fn holds(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut all = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                all.extend(holds(&path));
+            } else {
+                all.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+        all
+    }
+
+    /// `film`, a passage of it.
+    #[cfg(unix)]
+    fn passage(film: &Options, seconds: f64, start: Option<f64>) -> Options {
+        Options {
+            seconds: Some(seconds),
+            start,
+            ..film.clone()
+        }
+    }
+
+    /// A trial of a film that stopped halfway, and a film whose trial did:
+    /// each finds its own work as it left it, whether the other fails or
+    /// goes to its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_film_and_its_trial_each_resume_where_they_stopped() {
+        for keep_work in [true, false] {
+            let mut fakes = Fakes::new(&format!("apart-{keep_work}"));
+            fakes.config.hz_opts = String::new();
+            fakes.config.encoders = Encoder::Iamf.into();
+            fakes.config.keep_work = keep_work;
+            let film = fakes.film("film.mkv");
+            // From the beginning to the end is the film, not a trial of it.
+            let from = |start| Options {
+                start: Some(start),
+                ..film.clone()
+            };
+            let dir = film.job_dir(&fakes.config);
+            assert_eq!(from(0.0).job_dir(&fakes.config), dir);
+            assert_ne!(from(0.5).job_dir(&fakes.config), dir);
+            let trial = passage(&film, 300.0, Some(3723.0));
+            let (whole, part) = (fakes.separated(&film), fakes.separated(&trial));
+            assert_ne!(whole.dir, part.dir);
+            let halfway = holds(&whole.dir);
+            // Another passage, which has all to do and fails at the
+            // extraction: the trial's own work is what it starts over.
+            iamf_encoder(&mut fakes, "");
+            let other = passage(&film, 60.0, None);
+            assert!(run(&fakes.config, &other, &|_| {}).is_err());
+            assert_eq!(holds(&whole.dir), halfway);
+            // The first, halfway again, goes on to its end.
+            fs::remove_dir_all(&part.dir).unwrap();
+            let part = fakes.separated(&trial);
+            let done = run(&fakes.config, &trial, &|_| {}).unwrap();
+            assert_eq!(done.resumed_at, Some(Step::Encode));
+            assert_eq!(done.dir, part.dir);
+            assert_eq!(holds(&whole.dir), halfway);
+            assert_eq!(part.dir.exists(), keep_work);
+            // And the film, with a trial left halfway.
+            let _ = fs::remove_dir_all(&part.dir);
+            let part = fakes.separated(&trial);
+            let halfway = holds(&part.dir);
+            let done = run(&fakes.config, &film, &|_| {}).unwrap();
+            assert_eq!(done.resumed_at, Some(Step::Encode));
+            assert_eq!(done.dir, whole.dir);
+            assert_eq!(holds(&part.dir), halfway);
+            assert_eq!(whole.dir.exists(), keep_work);
+            // Starting one over leaves the other alone too.
+            let again = Options {
+                restart: true,
+                ..film.clone()
+            };
+            assert!(run(&fakes.config, &again, &|_| {}).is_err());
+            assert_eq!(holds(&part.dir), halfway);
+        }
+    }
+
+    /// The film's track, its trials' and a trial an earlier version wrote
+    /// under the film's name: a run writes its own and touches no other.
+    #[cfg(unix)]
+    #[test]
+    fn a_trial_writes_beside_the_film_s_track_and_the_other_trials() {
+        let mut fakes = Fakes::new("trials");
+        iamf_encoder(&mut fakes, "");
+        fakes.config.encoders = Encoder::Iamf.into();
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        let whole = run(&fakes.config, &film, &|_| {}).unwrap().outputs;
+        // A trial of an earlier version, or the film: the name is the same.
+        fs::write(&whole[0], "written before").unwrap();
+        let mut outputs = whole.clone();
+        for (seconds, start) in [(300.0, None), (300.0, Some(3723.0)), (60.0, Some(3723.0))] {
+            let trial = passage(&film, seconds, start);
+            fakes.separated(&trial);
+            outputs.extend(run(&fakes.config, &trial, &|_| {}).unwrap().outputs);
+        }
+        let names: std::collections::BTreeSet<_> = outputs.iter().collect();
+        assert_eq!(names.len(), 4, "{outputs:?}");
+        assert!(outputs.iter().all(|output| output.is_file()));
+        assert_eq!(fs::read_to_string(&whole[0]).unwrap(), "written before");
+        // The film is still done, and says so.
+        let again = run(&fakes.config, &film, &|_| {}).unwrap();
+        assert_eq!((again.resumed_at, again.outputs), (None, whole));
+    }
+
+    /// A film whose name leaves room for its track, and not for a passage
+    /// after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_trial_of_a_film_with_a_long_name_is_written() {
+        let mut fakes = Fakes::new("long-name");
+        iamf_encoder(&mut fakes, "");
+        fakes.config.encoders = Encoder::Iamf.into();
+        for stem in ["a".repeat(198), "長".repeat(66)] {
+            let film = fakes.film(&format!("{stem}.mkv"));
+            for options in [film.clone(), passage(&film, 300.0, Some(3723.5))] {
+                fakes.separated(&options);
+                let done = run(&fakes.config, &options, &|_| {}).unwrap();
+                assert!(done.outputs[0].is_file(), "{:?}", done.outputs);
+            }
+        }
+    }
+
     /// Options with a quote left open are refused before anything runs.
     #[cfg(unix)]
     #[test]
@@ -2624,7 +2773,7 @@ grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
         let why = result.unwrap_err().to_string();
         assert!(why.contains("unbalanced quote"), "{why}");
         assert_eq!(said, ["film"]);
-        assert!(!Job::directory(&fakes.config, &film.source).exists());
+        assert!(!film.job_dir(&fakes.config).exists());
     }
 
     /// An encoder that refuses the overlay it has written, and lists where
@@ -2948,7 +3097,7 @@ exit 1"#,
         assert!(why.contains("which does not exist"), "{why}");
         assert!(!why.contains("spatial"), "{why}");
         assert_eq!(said, ["film"], "{why}");
-        assert!(!Job::directory(&fakes.config, &film.source).exists());
+        assert!(!film.job_dir(&fakes.config).exists());
     }
 
     /// A work directory Dee cannot open stops a run that has a Dee stream
@@ -2976,7 +3125,7 @@ exit 1"#,
             assert_eq!(said, ["film"], "{why}");
         }
         assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
-        assert!(!Job::directory(&fakes.config, &new.source).exists());
+        assert!(!new.job_dir(&fakes.config).exists());
     }
 
     /// Every tool an encoder needs, not there or not a program: a run with
@@ -3078,7 +3227,7 @@ exit 127"#,
                 assert_eq!(said, ["film"], "{why}");
             }
             assert_eq!(fs::read_to_string(job.manifest_path()).unwrap(), before);
-            assert!(!Job::directory(&fakes.config, &new.source).exists());
+            assert!(!new.job_dir(&fakes.config).exists());
         }
     }
 
@@ -3112,7 +3261,7 @@ exit 127"#,
             [1, 0, 0],
             "the first film's track alone"
         );
-        assert!(!Job::directory(&fakes.config, &films[1].source).exists());
+        assert!(!films[1].job_dir(&fakes.config).exists());
     }
 
     /// Nor has it to render anything for a stream that is there: its `ac3`
@@ -3285,7 +3434,7 @@ echo stream > "$2""#,
         assert!(why.contains("nothing was started"), "{why}");
         assert_eq!(said, ["film"]);
         assert!(
-            !Job::directory(&fakes.config, &film.source)
+            !Job::directory(&fakes.config, &film.source, false)
                 .join("manifest.json")
                 .exists()
         );

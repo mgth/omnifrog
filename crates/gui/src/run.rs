@@ -1081,4 +1081,34 @@ mod tests {
             output.textures_delta.clear();
         }
     }
+
+    /// A film, a warning, an error and a log line as long as can be, in the
+    /// narrowest window.
+    #[test]
+    fn the_longest_values_fit_the_narrowest_window() {
+        use crate::view_film::tests::{long_path, texts};
+        let path = long_path().display().to_string();
+        for n in 0..4 {
+            let mut run = Run::new(Kind::Dub, path.clone());
+            run.event(took(1, 893_400.4, true));
+            run.event(step(2));
+            run.event(Event::bytes(&path, 3 << 40, (n > 0).then_some(8 << 40)));
+            run.event(Event::ratio(Step::SeparateDub.label(), 0.2));
+            run.event(Event::Warning {
+                text: path.clone(),
+                why: vec![path.clone()],
+                passages: vec![path.clone(); 120],
+            });
+            run.push_log(path.clone());
+            match n {
+                0 | 1 => {}
+                2 => run.finish(Ending::Done(vec![long_path(); 2]), Instant::now()),
+                _ => run.finish(Ending::Failed(path.clone()), Instant::now()),
+            }
+            texts(380.0, |ui| {
+                theme::set_open(ui.ctx(), egui::Id::new("run-log"), true);
+                shown(ui, &mut run);
+            });
+        }
+    }
 }

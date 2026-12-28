@@ -1042,4 +1042,40 @@ mod tests {
         assert_eq!((app.original, app.dub), (Some(3), Some(5)));
         assert!(!app.probing);
     }
+
+    /// The card and the other machines, whatever they are called, in the
+    /// narrowest window.
+    #[test]
+    fn the_top_bar_fits_the_narrowest_window() {
+        let word = "w".repeat(150);
+        let ctx = egui::Context::default();
+        let mut app = App::build(&ctx, Ok(Config::default()), None, false);
+        app.checks = Some(vec![Check {
+            name: word.clone(),
+            status: Status::Missing,
+            detail: String::new(),
+            encoding: false,
+        }]);
+        let device = Device {
+            gpu: setup::Gpu::Cpu,
+            name: word.clone(),
+            memory: Some(u64::MAX),
+        };
+        let advice = setup::recommend(&device);
+        app.device = Some((device, advice));
+        let ready = || Verdict::Ready {
+            probe: remote::Probe {
+                version: word.clone(),
+                protocol: remote::protocol(),
+                device: word.clone(),
+                vram: None,
+                missing: Vec::new(),
+            },
+            busy: false,
+        };
+        for machines in [0, 1, 128] {
+            app.remotes = Some((0..machines).map(|n| (n.to_string(), ready())).collect());
+            crate::view_film::tests::texts(380.0, |ui| app.top_bar(ui));
+        }
+    }
 }

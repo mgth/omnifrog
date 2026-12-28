@@ -280,6 +280,13 @@ fn merge(command: Command, temporary: &Path, output: &Path, progress: Progress) 
     fs::rename(temporary, output).map_err(|e| Error::io(output, e))
 }
 
+/// What the temporary's name has before and after the final file's.
+const HIDDEN: (&str, &str) = (".", ".part");
+
+/// The longest name of a file here whose temporary can be written beside it,
+/// in bytes: most file systems take 255.
+pub(crate) const LONGEST_NAME: usize = 255 - HIDDEN.0.len() - HIDDEN.1.len();
+
 /// `.<name>.part` beside the final file: hidden, and with an extension no
 /// library scanner takes for a track.
 fn temporary(output: &Path) -> Result<PathBuf> {
@@ -291,9 +298,9 @@ fn temporary(output: &Path) -> Result<PathBuf> {
     let name = output
         .file_name()
         .ok_or_else(|| Error::msg(format!("{}: not a file name", output.display())))?;
-    let mut hidden = std::ffi::OsString::from(".");
+    let mut hidden = std::ffi::OsString::from(HIDDEN.0);
     hidden.push(name);
-    hidden.push(".part");
+    hidden.push(HIDDEN.1);
     let path = dir.join(hidden);
     let _ = fs::remove_file(&path);
     Ok(path)

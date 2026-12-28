@@ -321,6 +321,31 @@ pub fn clock(seconds: f64) -> String {
     )
 }
 
+/// The seconds of what is typed: seconds, or `[h:]mm:ss` with a fraction
+/// of a second if wanted. The fraction is read with the whole seconds at
+/// once: `1:08.04` is `68.04`, to the last bit.
+pub fn parse_clock(text: &str) -> Option<f64> {
+    let seconds: f64 = match text.trim().rsplit_once(':') {
+        None => text.trim().parse().ok()?,
+        Some((before, last)) => {
+            let last = last.trim();
+            let (whole, fraction) = last.split_once('.').unwrap_or((last, ""));
+            if before.split(':').count() > 2 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let whole = before
+                .split(':')
+                .chain([whole])
+                .try_fold(0u64, |sum, part| {
+                    let part: u64 = part.trim().parse().ok()?;
+                    sum.checked_mul(60)?.checked_add(part)
+                })?;
+            format!("{whole}.{fraction}").parse().ok()?
+        }
+    };
+    (seconds >= 0.0 && seconds.is_finite()).then_some(seconds)
+}
+
 /// Whether everything an extraction recorded is still on disk and whole:
 /// the master set, one waveform per element, one file per channel of the
 /// dub, all of the same length.
@@ -569,6 +594,49 @@ mod tests {
         assert_eq!(first_keyframe(packets, 59.939), Some(59.939));
         assert_eq!(first_keyframe(packets, 61.0), None);
         assert_eq!(first_keyframe("", 0.0), None);
+    }
+
+    #[test]
+    fn a_typed_time_is_the_same_in_seconds_and_as_a_clock() {
+        for (clock, seconds) in [
+            ("1:08.04", "68.04"),
+            ("1:01.029", "61.029"),
+            ("01:02:03.025", "3723.025"),
+            (" 0:12:59 ", "779"),
+            ("2:00:00.1", "7200.1"),
+            ("0:0.3", ".3"),
+            ("90:00", "5400"),
+        ] {
+            let read = parse_clock(clock).unwrap();
+            assert_eq!(read, seconds.parse::<f64>().unwrap(), "{clock}");
+            assert_eq!(parse_clock(seconds), Some(read), "{seconds}");
+        }
+        // Every millisecond of a minute, wherever it is in the film.
+        for ms in 0..60_000 {
+            let (s, ms) = (ms / 1000, ms % 1000);
+            let clock = parse_clock(&format!("1:59:{s:02}.{ms:03}"));
+            assert_eq!(clock, parse_clock(&format!("{}.{ms:03}", 7140 + s)));
+        }
+        for wrong in [
+            "",
+            ":",
+            "1:",
+            "1:2:3:4",
+            "-3",
+            "1:-3",
+            "-1:03",
+            "1.5:30",
+            "1:2.x",
+            "1:2.-3",
+            "1:2e3",
+            "abc",
+            "inf",
+            "nan",
+            "1:inf",
+            "99999999999999999999:00",
+        ] {
+            assert_eq!(parse_clock(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
