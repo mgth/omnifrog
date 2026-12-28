@@ -93,6 +93,7 @@ fn truehd(ui: &mut Ui, options: &mut String) {
             _ => "",
         };
         let mut effort = before;
+        let mut picked = false;
         let label = |effort: &str| match effort {
             "--fast" => "fast",
             "--thorough" => "thorough",
@@ -102,14 +103,17 @@ fn truehd(ui: &mut Ui, options: &mut String) {
             .selected_text(label(effort))
             .show_ui(ui, |ui| {
                 for choice in ["--fast", "", "--thorough"] {
-                    ui.selectable_value(&mut effort, choice, label(choice));
+                    picked |= ui
+                        .selectable_value(&mut effort, choice, label(choice))
+                        .clicked();
                 }
             })
             .response
             .on_hover_text(
                 "lossless all the same: a thorough search makes a smaller file and takes longer",
             );
-        if effort != before {
+        // Normal is shown for both flags at once too, and takes both out.
+        if picked {
             for flag in ["--fast", "--thorough"] {
                 set_switch(options, flag, effort == flag);
             }
@@ -347,9 +351,9 @@ fn bits_label(bits: Option<u32>) -> String {
     }
 }
 
-/// A menu of an option's values; whether choosing one changed the options:
-/// the default takes out a flag left without its value too. A value typed by
-/// hand that is not among them is shown as it is.
+/// A menu of an option's values; whether one was chosen, be it the one
+/// shown: the default takes out a flag left without its value too. A value
+/// typed by hand that is not among them is shown as it is.
 fn menu(
     ui: &mut Ui,
     options: &mut String,
@@ -379,12 +383,10 @@ fn menu(
         })
         .response
         .on_hover_text(about);
-    if !picked {
-        return false;
+    if picked {
+        set_option(options, flag, chosen.as_deref());
     }
-    let before = options.clone();
-    set_option(options, flag, chosen.as_deref());
-    *options != before
+    picked
 }
 
 /// The switch of a flag that takes no value.
@@ -510,54 +512,77 @@ mod tests {
         );
     }
 
+    /// The options `before` once `name` is clicked in the menu that shows
+    /// `shown`, of the controls `draw` draws.
+    fn choose(draw: fn(&mut Ui, &mut String), before: &str, shown: &str, name: &str) -> String {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        let mut options = before.to_string();
+        // Where each text was last painted; the menu opens after its button.
+        let mut at = |events: Vec<Event>, text: &str| -> Option<Pos2> {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |root| draw(root, &mut options));
+            output.textures_delta.clear();
+            let painted = output.shapes.iter().rev();
+            painted
+                .filter(|shape| match &shape.shape {
+                    egui::Shape::Text(shown) => shown.galley.text() == text,
+                    _ => false,
+                })
+                .map(|shape| shape.shape.visual_bounding_rect().center())
+                .next()
+        };
+        let press = |pos, pressed| {
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        at(Vec::new(), shown);
+        for text in [shown, name] {
+            let pos = at(Vec::new(), text).expect(text);
+            at(vec![Event::PointerMoved(pos)], text);
+            at(press(pos, true), text);
+            at(press(pos, false), text);
+            at(Vec::new(), text);
+        }
+        options
+    }
+
+    /// A choice made in a menu holds though it is the one already shown: the
+    /// options may say more than the menu can.
+    #[test]
+    fn the_choice_already_shown_clears_what_goes_against_it() {
+        let search = |before, shown, name| choose(truehd, before, shown, name);
+        let both = "--fast --curves --thorough";
+        assert_eq!(search(both, "normal", "normal"), "--curves");
+        assert_eq!(search(both, "normal", "fast"), "--fast --curves");
+        assert_eq!(search("--fast --curves", "fast", "fast"), "--fast --curves");
+        let speakers = |before, shown, name| choose(dts, before, shown, name);
+        let x = "7.1.4, DTS:X";
+        assert_eq!(speakers("--bits 16 --adpcm", x, x), "--adpcm");
+        assert_eq!(
+            speakers("--layout 7.1 --bits 16", "7.1, DTS-HD MA", "5.1, DTS-HD MA"),
+            "--layout 5.1 --bits 16"
+        );
+        assert_eq!(speakers("--layout 5.1 --bits 16", "5.1, DTS-HD MA", x), "");
+    }
+
     /// The default chosen in a menu takes the flag out, one left without its
     /// value too, and nothing after it.
     #[test]
     fn a_default_chosen_takes_out_a_flag_without_its_value() {
-        use egui::{Event, Modifiers, PointerButton, Pos2};
         let click = |before: &str, name: &str| {
-            let ctx = egui::Context::default();
-            let mut options = before.to_string();
-            // Where each text was last painted; the menu opens after its button.
-            let mut at = |events: Vec<Event>, text: &str| -> Option<Pos2> {
-                let input = egui::RawInput {
-                    events,
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(input, |root| {
-                    menu(root, &mut options, "Bitrate", "--bitrate", JOC_RATES, "");
-                });
-                output.textures_delta.clear();
-                let painted = output.shapes.iter().rev();
-                painted
-                    .filter(|shape| match &shape.shape {
-                        egui::Shape::Text(shown) => shown.galley.text() == text,
-                        _ => false,
-                    })
-                    .map(|shape| shape.shape.visual_bounding_rect().center())
-                    .next()
-            };
-            let press = |pos, pressed| {
-                vec![Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }]
-            };
             let shown = match option_value(before, "--bitrate") {
                 Some(rate) => format!("{rate} kbit/s"),
                 None => "448 kbit/s (the encoder's own)".to_string(),
             };
-            at(Vec::new(), &shown);
-            for text in [shown.as_str(), name] {
-                let pos = at(Vec::new(), text).expect(text);
-                at(vec![Event::PointerMoved(pos)], text);
-                at(press(pos, true), text);
-                at(press(pos, false), text);
-                at(Vec::new(), text);
-            }
-            options
+            choose(joc, before, &shown, name)
         };
         let default = "448 kbit/s (the encoder's own)";
         assert_eq!(click("--bitrate --curves", default), "--curves");

@@ -573,6 +573,9 @@ mod tests {
     struct Window {
         ctx: egui::Context,
         app: App,
+        /// Whether the tab, open, has its fields: one may have a wait or an
+        /// error in their place.
+        fields: bool,
         /// How many times the configuration was to be written.
         saves: u32,
     }
@@ -586,8 +589,12 @@ mod tests {
             };
             let mut app = App::build(&ctx, Ok(config), None, false);
             app.tab = Tab::Setup;
-            let saves = 0;
-            let mut window = Self { ctx, app, saves };
+            let mut window = Self {
+                ctx,
+                app,
+                fields: true,
+                saves: 0,
+            };
             window.frame(Vec::new());
             window
         }
@@ -595,16 +602,28 @@ mod tests {
         /// What [`App`] draws and does with what is typed, but for writing
         /// the file.
         fn frame(&mut self, events: Vec<Event>) {
-            let input = RawInput {
+            self.draw(RawInput {
                 events,
                 ..Default::default()
-            };
+            });
+        }
+
+        /// The frame drawn when the window is asked to close, its last.
+        fn close(&mut self) {
+            let mut input = RawInput::default();
+            let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            window.events.push(egui::ViewportEvent::Close);
+            self.draw(input);
+        }
+
+        fn draw(&mut self, input: RawInput) {
             let (app, saves) = (&mut self.app, &mut self.saves);
+            let fields = self.fields;
             let mut output = self.ctx.run_ui(input, |ui| {
-                if app.tab == Tab::Setup {
+                if app.tab == Tab::Setup && fields {
                     *saves += u32::from(batch_fields(app, ui));
                 }
-                *saves += u32::from(app.edit_left(Tab::Setup));
+                *saves += u32::from(app.edit_left(Tab::Setup, ui.ctx()));
             });
             // No renderer takes the font atlas here.
             output.textures_delta.clear();
@@ -672,6 +691,36 @@ mod tests {
             window.frame(Vec::new());
             assert_eq!((window.sizes(), window.saves), (with(device, 12), 1));
         }
+    }
+
+    /// As when a film is dropped on the window: its tab stays, without the
+    /// fields until the film is read, and for good if it cannot be.
+    #[test]
+    fn a_batch_size_typed_is_kept_when_its_field_goes_away() {
+        let mut window = Window::new();
+        window.type_in(0, "12");
+        assert_eq!(window.saves, 0);
+        window.fields = false;
+        window.frame(Vec::new());
+        assert_eq!((window.sizes(), window.saves), (with(0, 12), 1));
+        window.frame(Vec::new());
+        window.fields = true;
+        window.frame(Vec::new());
+        window.frame(Vec::new());
+        assert_eq!((window.sizes(), window.saves), (with(0, 12), 1));
+    }
+
+    #[test]
+    fn a_batch_size_typed_is_kept_when_the_window_is_closed() {
+        let mut window = Window::new();
+        window.type_in(0, "12");
+        window.close();
+        assert_eq!((window.sizes(), window.saves), (with(0, 12), 1));
+        // Nothing is written for a window that changed nothing.
+        let mut window = Window::new();
+        window.type_in(0, "");
+        window.close();
+        assert_eq!(window.saves, 0);
     }
 
     #[test]

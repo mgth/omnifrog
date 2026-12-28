@@ -287,11 +287,13 @@ impl App {
         });
     }
 
-    /// The tab `drawn` was left with a setting typed and not yet entered:
-    /// it is in the configuration as typed, and `true` if that is to be
-    /// written.
-    pub fn edit_left(&mut self, drawn: Tab) -> bool {
-        if self.tab == drawn {
+    /// The tab `drawn` was left with a setting typed and not yet entered,
+    /// or the field went away with the tab still there, or the window is
+    /// closing: it is in the configuration as typed, and `true` if that is
+    /// to be written.
+    pub fn edit_left(&mut self, drawn: Tab, ctx: &egui::Context) -> bool {
+        let there = self.tab == drawn && self.edit.as_ref().is_none_or(|edit| edit.is_drawn(ctx));
+        if there && !ctx.input(|i| i.viewport().close_requested()) {
             return false;
         }
         self.edit
@@ -645,7 +647,7 @@ impl eframe::App for App {
                     Tab::Setup => crate::view_setup::ui(self, ui),
                 });
         });
-        if self.edit_left(tab) {
+        if self.edit_left(tab, ui.ctx()) {
             self.save_config();
         }
     }
