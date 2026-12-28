@@ -89,7 +89,8 @@ would rather not type it:
   bitrate, its codecs, what it runs on), and unfolds its settings with a click. A control there
   writes its option into the format's own `…_opts`; *Options*, folded at the end of the settings,
   shows them and takes any other. An option no control shows is counted under the format's name,
-  and one harlettizer would refuse is said there: without its value, with one it does not take,
+  and one harlettizer would refuse is said there: another format's, without its value, with one it
+  does not take,
   given twice, given by omnifrog already (`--joc`, `--overlay`, `--out`), without the one it needs
   (`--gpu-verify` and `--gpu`), or against the rest of the run (`--cluster`, which no overlay takes).
   Then the voices' offset, the duplicates, where the track goes, start over.

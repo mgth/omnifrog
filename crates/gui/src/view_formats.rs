@@ -389,75 +389,158 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
     Ok(parts.join(" · "))
 }
 
-/// The options of harlettizer's encoding commands that take a value, and
-/// those that take none. A flag two commands have is the same in both, and
-/// none may be given twice.
-const VALUED: &[&str] = &[
-    "--beds",
-    "--bitrate",
-    "--bits",
-    "--cluster",
-    "--codec",
-    "--config",
-    "--core-residual",
-    "--dialnorm",
-    "--drc",
-    "--elements",
-    "--fold-depth",
-    "--fold-hold",
-    "--fold-search",
-    "--frame-size",
-    "--frames",
-    "--gpu",
-    "--headphones",
-    "--headroom",
-    "--layout",
-    "--loudness",
-    "--mono-prefix",
-    "--opus-batch",
-    "--out",
-    "--overlay",
-    "--overlay-beds",
-    "--overlay-cost",
-    "--overlay-drift",
-    "--overlay-level",
-    "--overlay-masking",
-    "--overlay-passages",
-    "--overlay-report",
-    "--overlay-spread",
-    "--overlay-wobble",
-    "--positions",
-    "--smooth-behind",
-    "--voices-to-bed",
+/// What an option of harlettizer's has after it.
+#[derive(Debug, Clone, Copy)]
+enum Takes {
+    Nothing,
+    /// A value only harlettizer can judge, or that is judged with the codec.
+    Value,
+    Number,
+    /// A count.
+    Whole,
+    Within(i32, i32),
+    OneOf(&'static [&'static str]),
+    /// One of these, or nothing.
+    Maybe(&'static [&'static str]),
+}
+use Takes::{Maybe, Nothing, Number, OneOf, Value, Whole, Within};
+
+type Known = &'static [(&'static str, Takes)];
+
+const EVERY: Known = &[("--config", Value), ("--frames", Whole)];
+/// Of the three commands that run on a GPU.
+const ON_GPU: Known = &[("--gpu", Value), ("--gpu-verify", Nothing)];
+/// Of the two that overlay the voices.
+const OVERLAID: Known = &[
+    ("--curves", Nothing),
+    ("--dialnorm", Number),
+    ("--headroom", OneOf(&["both", "bound", "limit", "off"])),
+    (
+        "--loudness",
+        OneOf(&["flat", "kweighted", "k", "perceptual"]),
+    ),
+    ("--overlay-beds", Number),
+    ("--overlay-cost", Number),
+    ("--overlay-drift", Number),
+    ("--overlay-fallback", Maybe(&["true", "false"])),
+    ("--overlay-level", Number),
+    ("--overlay-masking", Number),
+    ("--overlay-passages", Value),
+    ("--overlay-report", Value),
+    ("--overlay-spare", Nothing),
+    ("--overlay-spread", Number),
+    ("--overlay-wobble", Number),
 ];
-const SWITCHES: &[&str] = &[
-    "--adpcm",
-    "--curves",
-    "--eac3",
-    "--fast",
-    "--gpu-verify",
-    "--joc",
-    "--no-coupling",
-    "--objects",
-    "--overlay-spare",
-    "--presentations",
-    "--progress",
-    "--strict-presentations",
-    "--thorough",
+const TRUEHD: Known = &[
+    ("--beds", OneOf(&["auto", "pinned", "free"])),
+    ("--cluster", Whole),
+    ("--drc", Value),
+    ("--fast", Nothing),
+    ("--fold-depth", Within(17, 24)),
+    ("--fold-hold", Number),
+    ("--fold-search", Whole),
+    ("--presentations", Nothing),
+    ("--smooth-behind", Whole),
+    ("--strict-presentations", Nothing),
+    ("--thorough", Nothing),
 ];
+const JOC: Known = &[
+    ("--bitrate", Within(1, 1024)),
+    ("--curves", Nothing),
+    ("--dialnorm", Within(-31, -1)),
+    // The command has others, which the joint coding does not go with.
+    ("--layout", OneOf(&["5.1"])),
+    ("--no-coupling", Nothing),
+];
+const DTS: Known = &[
+    ("--adpcm", Nothing),
+    ("--bits", OneOf(&["16", "24"])),
+    ("--core-residual", OneOf(&["never", "cheapest", "always"])),
+    ("--layout", OneOf(&["7.1.4", "7.1", "5.1"])),
+];
+const IAMF: Known = &[
+    ("--bitrate", Whole),
+    ("--bits", Whole),
+    ("--codec", Value),
+    ("--elements", Whole),
+    ("--fold-depth", Within(16, 24)),
+    ("--frame-size", Whole),
+    ("--headphones", OneOf(&["stereo", "binaural"])),
+    ("--objects", Nothing),
+    ("--opus-batch", Within(1, 16)),
+    ("--positions", OneOf(&["cart16", "cart8", "polar"])),
+];
+
+/// The command of harlettizer's that writes `encoder`, and its options but
+/// for the ones the run gives it ([`supplied`]).
+fn command(encoder: Encoder) -> (&'static str, &'static [Known]) {
+    match encoder {
+        Encoder::Hz => ("encode", &[EVERY, ON_GPU, OVERLAID, TRUEHD]),
+        Encoder::Joc => ("ac3", &[EVERY, ON_GPU, JOC]),
+        Encoder::Dtsx => ("dts", &[EVERY, ON_GPU, DTS]),
+        Encoder::Iamf | Encoder::IamfBed => ("iamf", &[EVERY, OVERLAID, IAMF]),
+        Encoder::Dee => ("", &[]),
+    }
+}
+
+/// What `flag` takes in the command that writes `encoder`; `None` when it
+/// has no such option.
+fn taken_by(encoder: Encoder, flag: &str) -> Option<Takes> {
+    let mut known = command(encoder).1.iter().copied().flatten();
+    known
+        .find(|(name, _)| *name == flag)
+        .map(|(_, takes)| *takes)
+}
+
+/// `16, 24 or 32`.
+fn either(choices: &[&str]) -> String {
+    match choices {
+        [most @ .., last] if !most.is_empty() => format!("{} or {last}", most.join(", ")),
+        _ => choices.concat(),
+    }
+}
+
+/// An error for a `value` of `flag` that is none it takes.
+fn judge(flag: &str, takes: Takes, value: Option<&str>) -> Result<(), String> {
+    let Some(value) = value else {
+        return match takes {
+            Nothing | Maybe(_) => Ok(()),
+            _ => Err(format!("{flag} has no value")),
+        };
+    };
+    if matches!(takes, Nothing) {
+        return Err(format!("{flag} takes no value"));
+    }
+    if value.is_empty() {
+        return Err(format!("{flag} has no value"));
+    }
+    let wanted = match takes {
+        Nothing | Value => return Ok(()),
+        Number if value.parse::<f64>().is_ok() => return Ok(()),
+        Number => "a number".to_string(),
+        Whole if value.parse::<u64>().is_ok() => return Ok(()),
+        Whole => "a whole number".to_string(),
+        Within(least, most) => match value.parse::<i32>() {
+            Ok(n) if (least..=most).contains(&n) => return Ok(()),
+            _ => format!("{least} to {most}"),
+        },
+        OneOf(words) | Maybe(words) if words.contains(&value) => return Ok(()),
+        OneOf(words) | Maybe(words) => either(words),
+    };
+    Err(format!("{flag} {value}: it takes {wanted}"))
+}
+
 /// Those that ask for another, which has to be there too.
 const NEEDS: &[(&str, &str)] = &[
     ("--gpu-verify", "--gpu"),
     ("--strict-presentations", "--presentations"),
 ];
-/// The one whose value may be left out.
-const EITHER: &str = "--overlay-fallback";
 
 /// How many of these options of `encoder` none of the `controls` shows. An
-/// error for what the encoder would refuse: an option without its value,
-/// with one it does not take, given twice, given by the run itself or
-/// without the one it needs, and a word that is no option's. One this
-/// version does not know is only counted.
+/// error for what the encoder would refuse: an option of another format's,
+/// without its value, with one it does not take, given twice, given by the
+/// run itself or without the one it needs, and a word that is no option's.
+/// One this version does not know is only counted.
 fn unshown(encoder: Encoder, options: &str, controls: &[&str]) -> Result<usize, String> {
     let words = split(options).map_err(|why| why.to_string())?;
     let mut words = words.iter().peekable();
@@ -477,21 +560,23 @@ fn unshown(encoder: Encoder, options: &str, controls: &[&str]) -> Result<usize, 
         if supplied(encoder).contains(&flag) {
             return Err(format!("{flag} is given by omnifrog already"));
         }
-        let (valued, switch) = (VALUED.contains(&flag), SWITCHES.contains(&flag));
-        if !valued && !switch && flag != EITHER {
+        let Some(takes) = taken_by(encoder, flag) else {
+            // One of these lists is known to be another command's.
+            let formats = [Encoder::Hz, Encoder::Joc, Encoder::Dtsx, Encoder::Iamf];
+            if formats
+                .iter()
+                .any(|other| taken_by(*other, flag).is_some() || supplied(*other).contains(&flag))
+            {
+                let name = command(encoder).0;
+                return Err(format!("{flag} is no option of `harlettizer {name}`"));
+            }
             continue;
-        }
+        };
         if seen.contains(&flag) {
             return Err(format!("{flag} is given twice"));
         }
         seen.push(flag);
-        if switch && value.is_some() {
-            return Err(format!("{flag} takes no value"));
-        }
-        // Left out where it may be is one thing, and empty another.
-        if value == Some("") || (valued && value.is_none()) {
-            return Err(format!("{flag} has no value"));
-        }
+        judge(flag, takes, value)?;
     }
     for (flag, needed) in NEEDS {
         if seen.contains(flag) && !seen.contains(needed) {
@@ -515,12 +600,20 @@ fn iamf_codecs_take(options: &str, config: &Config) -> Result<(), String> {
             1 => options.to_string(),
             _ => codec.taken(options),
         };
+        let name = codec.label();
         if *codec != IamfCodec::Opus && option_value(&handed, "--opus-batch").is_some() {
-            return Err(format!("--opus-batch does not go with {}", codec.label()));
+            return Err(format!("--opus-batch does not go with {name}"));
         }
-        // What an Opus would not be handed beside another codec.
-        if *codec == IamfCodec::Opus && codec.taken(&handed) != handed {
-            return Err("--frame-size: 480, 960, 1920 or 2880 with Opus".into());
+        if let Some(size) = option_value(&handed, "--frame-size") {
+            let samples = size.parse::<u32>().unwrap_or(0);
+            let wanted = match codec {
+                IamfCodec::Flac if !(16..=4608).contains(&samples) => "16 to 4608",
+                // What an Opus would not be handed beside another codec.
+                IamfCodec::Opus if codec.taken(&handed) != handed => "480, 960, 1920 or 2880",
+                _ if samples == 0 => "a number of samples",
+                _ => continue,
+            };
+            return Err(format!("--frame-size {size}: {name} takes {wanted}"));
         }
     }
     Ok(())
@@ -547,6 +640,13 @@ fn free_codec(options: &str) -> Result<String, String> {
         return refused("--bitrate", name);
     }
     let bits = given("--bits").unwrap_or_else(|| "24".into());
+    let depths: &[&str] = match codec {
+        IamfCodec::Lpcm => &["16", "24", "32"],
+        _ => &["16", "24"],
+    };
+    if !depths.contains(&bits.as_str()) {
+        return Err(format!("--bits {bits}: {name} takes {}", either(depths)));
+    }
     Ok(format!("{name}, {bits} bits"))
 }
 
@@ -1363,7 +1463,7 @@ mod tests {
             encoders: "hz,joc,iamf".parse().unwrap(),
             iamf_codecs: "flac,opus".parse().unwrap(),
             iamf_bitrate: 96,
-            hz_opts: "--thorough --gpu hip --fold-depth 3 --curves".into(),
+            hz_opts: "--thorough --gpu hip --fold-depth 20 --curves".into(),
             joc_opts: "--bitrate 700 --dialnorm -24".into(),
             dts_opts: "--layout 7.1 --bits 16".into(),
             ..Config::default()
@@ -1429,7 +1529,7 @@ mod tests {
             (Encoder::Hz, "--fold-depth", "--fold-depth has no value"),
             (
                 Encoder::Hz,
-                "--fold-depth 16 --fold-depth=24",
+                "--fold-depth 17 --fold-depth=24",
                 "given twice",
             ),
             (
@@ -1480,8 +1580,34 @@ mod tests {
             (
                 Encoder::Iamf,
                 "--codec opus --frame-size 4096",
-                "2880 with Opus",
+                "Opus takes 480, 960",
             ),
+            (Encoder::Iamf, "--frame-size 8192", "FLAC takes 16 to 4608"),
+            (Encoder::Iamf, "--codec lpcm --frame-size 0", "a number of"),
+            (Encoder::Iamf, "--bits 32", "FLAC takes 16 or 24"),
+            (Encoder::Iamf, "--codec lpcm --bits 20", "16, 24 or 32"),
+            // Another command's.
+            (
+                Encoder::Iamf,
+                "--gpu hip",
+                "no option of `harlettizer iamf`",
+            ),
+            (Encoder::Joc, "--fold-depth 20", "`harlettizer ac3`"),
+            (Encoder::Dtsx, "--curves", "`harlettizer dts`"),
+            (Encoder::Hz, "--bits 16", "`harlettizer encode`"),
+            (Encoder::Joc, "--overlay 3", "`harlettizer ac3`"),
+            (Encoder::Hz, "--joc", "`harlettizer encode`"),
+            // A value it does not take.
+            (Encoder::Joc, "--layout 2.0", "it takes 5.1"),
+            (Encoder::Joc, "--layout=stereo", "it takes 5.1"),
+            (Encoder::Joc, "--bitrate 1536", "1 to 1024"),
+            (Encoder::Hz, "--fold-depth 16", "17 to 24"),
+            (Encoder::Hz, "--overlay-cost no", "a number"),
+            (Encoder::Hz, "--frames 1.5", "a whole number"),
+            (Encoder::Joc, "--dialnorm -40", "-31 to -1"),
+            (Encoder::Hz, "--overlay-fallback no", "true or false"),
+            (Encoder::Dtsx, "--layout 5.1 --bits 20", "16 or 24"),
+            (Encoder::Dtsx, "--layout 2.0", "7.1.4, 7.1 or 5.1"),
             (Encoder::Dtsx, "--bits 16", "7.1.4 is 24 bits"),
             (Encoder::Iamf, "--codec --positions", "--codec has no value"),
             (Encoder::Iamf, "--codec wav", "flac, opus or lpcm"),
@@ -1495,17 +1621,19 @@ mod tests {
             ("--bitrate 640", ""),
             ("--bitrate 640 --dialnorm -27", ""),
             ("--bitrate 640 --curves", " · + 1 option"),
-            ("--fold-depth 3 --bitrate 640", " · + 1 option"),
-            // One that may go without its value, and ones this version does
-            // not know: only the encoder can tell.
-            ("--bitrate 640 --overlay-fallback", " · + 1 option"),
-            ("--bitrate 640 --overlay-fallback false", " · + 1 option"),
+            ("--layout 5.1 --bitrate 640", " · + 1 option"),
+            // Ones this version does not know: only the encoder can tell.
             ("--bitrate 640 --new 1 --new", " · + 2 options"),
-            ("--curves --bitrate=640 --fold-depth=3", " · + 2 options"),
+            ("--curves --bitrate=640 --frames=3", " · + 2 options"),
         ] {
             let said = row(Encoder::Joc, options).unwrap();
             assert!(said.starts_with("640 kbit/s"), "{options}: {said}");
             assert!(said.ends_with(&format!("CPU{more}")), "{options}: {said}");
+        }
+        // One that may go without its value.
+        for options in ["--overlay-fallback", "--overlay-fallback false"] {
+            let said = row(Encoder::Hz, options).unwrap();
+            assert!(said.ends_with(" · + 1 option"), "{options}: {said}");
         }
     }
 
@@ -1519,6 +1647,8 @@ mod tests {
             (Encoder::Iamf, "--codec opus --opus-batch 4"),
             (Encoder::Iamf, "--codec opus --frame-size 960"),
             (Encoder::Iamf, "--frame-size 4096"),
+            (Encoder::Iamf, "--codec lpcm --frame-size 8192"),
+            (Encoder::Iamf, "--codec lpcm --bits 32 --fold-depth 16"),
         ] {
             let config = Config {
                 hz_opts: options.into(),
@@ -1547,6 +1677,8 @@ mod tests {
         for options in ["--opus-batch 4", "--frame-size 4096"] {
             assert!(iamf("iamf", "flac,opus", options).is_ok(), "{options}");
         }
+        // A frame too long for either is spared the Opus alone.
+        assert!(iamf("iamf", "flac,opus", "--frame-size 8192").is_err());
         assert!(iamf("iamf", "opus", "--opus-batch 4").is_ok());
         assert!(iamf("iamf", "flac", "--opus-batch 4").is_err());
         assert!(iamf("iamf", "opus", "--frame-size 4096").is_err());

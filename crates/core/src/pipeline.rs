@@ -2426,9 +2426,11 @@ grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
             } else {
                 "dts-71"
             };
-            let former = new.to_str().unwrap().replace(part, old);
+            let name = new.file_name().unwrap().to_str().unwrap();
+            let film_and_models = name.strip_suffix(&format!("{part}.mka")).unwrap();
+            let former = new.with_file_name(format!("{film_and_models}{old}.mka"));
             fs::write(&former, "written before").unwrap();
-            job.manifest.outputs = vec![former.into()];
+            job.manifest.outputs = vec![former];
             job.manifest.done = Step::Remux.number();
             job.save().unwrap();
 
