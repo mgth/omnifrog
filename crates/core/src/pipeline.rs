@@ -829,9 +829,7 @@ fn warn(job: &Job, state: &EncodeState, warned: &mut Vec<Warned>, progress: Prog
     let Some(outside) = &state.outside else {
         return;
     };
-    let voices: Vec<String> = placement(job)
-        .map(|voices| voices.into_iter().map(|voice| voice.channel).collect())
-        .unwrap_or_default();
+    let voices = placement(job).map_or_else(|_| Vec::new(), |voices| voices::labels(&voices));
     let track = state.track().describe();
     let mut event = outside.warning(&track, &voices, job.manifest.original_begin());
     if let Event::Warning { why, passages, .. } = &mut event
