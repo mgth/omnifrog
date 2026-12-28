@@ -356,6 +356,8 @@ impl Run {
         let most = ui.ctx().content_rect().height() * 0.4;
         let body = egui::ScrollArea::vertical()
             .id_salt("run-body")
+            // The least it takes is what makes the panel grow.
+            .min_scrolled_height(self.height.min(most))
             .max_height(room.max(self.height.min(most)))
             .auto_shrink([false, true])
             .show(ui, |ui| self.body(ui, room));
@@ -592,6 +594,17 @@ impl Run {
     }
 }
 
+/// The run's panel, at the bottom of the window; its inner value is whether
+/// the user put an ended task away.
+pub fn shown(ui: &mut Ui, run: &mut Run) -> egui::InnerResponse<bool> {
+    egui::Panel::bottom("run")
+        .resizable(true)
+        .default_size(190.0)
+        .min_size(90.0)
+        .frame(theme::bar(ui))
+        .show(ui, |ui| run.ui(ui))
+}
+
 /// The time left at the rate this fraction has gone since it started.
 fn time_left(f: &Fraction, now: f64) -> Option<Duration> {
     let elapsed = f.since.elapsed().as_secs_f64();
@@ -633,12 +646,88 @@ pub fn reveal(path: &std::path::Path) {
 mod tests {
     use super::*;
 
+    /// The run's panel at the bottom of a window of this size, with these
+    /// events: the lines of text that can be read, and where it starts.
+    fn panel(
+        ctx: &egui::Context,
+        run: &mut Run,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (Vec<String>, f32) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut top = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            top = shown(ui, run).response.rect.top();
+        });
+        output.textures_delta.clear();
+        let mut seen = Vec::new();
+        for shape in &output.shapes {
+            let egui::Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            let clip = shape.clip_rect.intersect(screen);
+            for row in &text.galley.rows {
+                if clip.contains_rect(row.rect().translate(text.pos.to_vec2())) {
+                    seen.push(row.text());
+                }
+            }
+        }
+        (seen, top)
+    }
+
+    fn sees(seen: &[String], what: &str) -> bool {
+        seen.iter().any(|text| text.contains(what))
+    }
+
+    /// The panel grows for all a run shows, up to the log's line: every bar
+    /// while it works, every track once it is done.
+    #[test]
+    fn the_panel_grows_for_what_a_run_shows() {
+        use egui::vec2;
+        let fraction = |what: &str| Event::Fraction {
+            what: what.into(),
+            done: 3,
+            total: Some(14),
+            unit: Unit::Items,
+        };
+        for size in [vec2(760.0, 560.0), vec2(1040.0, 820.0)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut run = Run::new(Kind::Dub, "the film");
+            run.event(step(1));
+            run.event(fraction("elements extracted"));
+            run.event(fraction(Step::ALL[1].label()));
+            let settled = |run: &mut Run| {
+                for _ in 0..5 {
+                    panel(&ctx, run, size, Vec::new());
+                }
+                panel(&ctx, run, size, Vec::new())
+            };
+            let (seen, _) = settled(&mut run);
+            for what in ["elements extracted", "The whole run", "Log"] {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+            let tracks = ["hz", "joc", "iamf", "iamf-opus96"];
+            let outputs = tracks.map(|track| format!("/films/film-{track}.mka").into());
+            run.finish(Ending::Done(outputs.to_vec()), Instant::now());
+            let (seen, _) = settled(&mut run);
+            for what in tracks.iter().copied().chain(["Log"]) {
+                assert!(sees(&seen, what), "{what} at {size:?}: {seen:?}");
+            }
+        }
+    }
+
     /// The last lines of a command that failed can be more than the window
     /// holds: the head stays in view, the panel leaves room for the tab, and
     /// the end of the error and the log are scrolled to.
     #[test]
     fn a_long_error_is_scrolled_under_the_head() {
-        use egui::{Event, Modifiers, MouseWheelUnit, Shape, TouchPhase, pos2, vec2};
+        use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, pos2, vec2};
         for size in [vec2(760.0, 560.0), vec2(1040.0, 820.0)] {
             for log_open in [false, true] {
                 let ctx = egui::Context::default();
@@ -651,51 +740,17 @@ mod tests {
                 }
                 let lines: Vec<_> = (1..=40).map(|i| format!("error line {i}")).collect();
                 run.finish(Ending::Failed(lines.join("\n")), Instant::now());
-                let mut top = 0.0;
-                // The texts that can be read, line by line.
-                let mut frame = |events: Vec<Event>| -> Vec<String> {
-                    let input = egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size)),
-                        events,
-                        ..Default::default()
-                    };
-                    let mut output = ctx.run_ui(input, |ui| {
-                        let panel = egui::Panel::bottom("run")
-                            .resizable(true)
-                            .default_size(190.0)
-                            .min_size(90.0)
-                            .frame(theme::bar(ui))
-                            .show(ui, |ui| run.ui(ui));
-                        top = panel.response.rect.top();
-                    });
-                    output.textures_delta.clear();
-                    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), size);
-                    let mut seen = Vec::new();
-                    for shape in &output.shapes {
-                        let Shape::Text(text) = &shape.shape else {
-                            continue;
-                        };
-                        let clip = shape.clip_rect.intersect(screen);
-                        for row in &text.galley.rows {
-                            if clip.contains_rect(row.rect().translate(text.pos.to_vec2())) {
-                                seen.push(row.text());
-                            }
-                        }
-                    }
-                    seen
-                };
                 for _ in 0..5 {
-                    frame(Vec::new());
+                    panel(&ctx, &mut run, size, Vec::new());
                 }
-                let seen = frame(Vec::new());
-                let sees = |seen: &[String], what: &str| seen.iter().any(|t| t.contains(what));
+                let (seen, _) = panel(&ctx, &mut run, size, Vec::new());
                 assert!(sees(&seen, "the film") && sees(&seen, icon::X), "{seen:?}");
                 assert!(sees(&seen, "error line 1"), "{seen:?}");
                 // Down over the error, a little at a time.
                 let mut all = Vec::new();
-                let mut last = Vec::new();
+                let (mut last, mut top) = (Vec::new(), 0.0);
                 for _ in 0..80 {
-                    last = frame(vec![
+                    let down = vec![
                         Event::PointerMoved(pos2(size.x / 2.0, size.y - 60.0)),
                         Event::MouseWheel {
                             unit: MouseWheelUnit::Point,
@@ -703,7 +758,8 @@ mod tests {
                             phase: TouchPhase::Move,
                             modifiers: Modifiers::NONE,
                         },
-                    ]);
+                    ];
+                    (last, top) = panel(&ctx, &mut run, size, down);
                     all.extend(last.clone());
                 }
                 assert!(sees(&all, "error line 40"), "{size:?} {all:?}");

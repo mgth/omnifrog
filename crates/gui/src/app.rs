@@ -668,12 +668,7 @@ impl eframe::App for App {
         }
         let mut dismissed = false;
         if let Some(run) = &mut self.run {
-            egui::Panel::bottom("run")
-                .resizable(true)
-                .default_size(190.0)
-                .min_size(90.0)
-                .frame(theme::bar(ui))
-                .show(ui, |ui| dismissed = run.ui(ui));
+            dismissed = crate::run::shown(ui, run).inner;
             // Time moves while the worker is quiet: the clock and the
             // estimate have to be redrawn anyway.
             if run.active() {
