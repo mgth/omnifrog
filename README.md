@@ -89,7 +89,8 @@ would rather not type it:
   bitrate, its codecs, what it runs on), and unfolds its settings with a click. A control there
   writes its option into the format's own `…_opts`; *Options*, folded at the end of the settings,
   shows them and takes any other. An option no control shows is counted under the format's name,
-  and an option of harlettizer's without its value, or given twice, is said there.
+  and one harlettizer would refuse is said there: without its value, with one it does not take,
+  given twice, or given by omnifrog already (`--joc`, `--overlay`, `--out`).
   Then the voices' offset, the duplicates, where the track goes, start over.
   `omnifrog-gui FILM.mkv` opens with it.
 - **Progress.** The six steps, each with the time it took once it is done (those an earlier run did
@@ -243,7 +244,9 @@ beside the first, not over it: `joc` at a rate other than 768, `…-joc-640.mka`
 harlettizer codes 448, and the output is `…-joc-448.mka`); `dtsx` in another layout or at 16 bits,
 `…-dts-51-16bit.mka`; Dee with `dee_elements` chosen, `…-dee-14.mka`. A track an earlier version
 wrote as `…-dts.mka`, or as `…-dee.mka` with its elements chosen, stays as it is, and the next run
-writes its own under the new name. No other option of an encoder's is in the name: a run that
+writes its own under the new name — but for one: a `…-dee.mka` made with its elements chosen has the
+name of the automatic count, and a run without `dee_elements` writes over it. Move it elsewhere
+first to keep both. No other option of an encoder's is in the name: a run that
 changes one writes over the track before it.
 
 Each needs a harlettizer that has the command (`ac3` with `--joc`, `dts`); one that has not is
@@ -510,7 +513,7 @@ iamf_opts: ""                    # `harlettizer iamf`'s options, either mode
 iamf_codec: flac                 # flac (lossless) | opus (lossy); or both, a track each: [flac, opus]
 iamf_bitrate: 64                 # Opus only: kbit/s a channel
 iamf_bits: 24                    # FLAC only: 16 | 24; left out, by the original's depth
-dee_elements: 16                 # Dee only: 12 | 14 | 16; left out, the nearest at or above the original's
+dee_elements: 16                 # Dee only: 12 | 14 | 16; left out, the nearest at or above the original's count, 16 at most
 pairs: { original: false, dub: false, centre_twice: false }
 cancel_duplicates: true          # the dub's voices on the original's clock, the original's M&E taken out of them
 inference: { engine: pymss, overlap: 25, block_seconds: 300, batch_size: 1 }   # see below

@@ -160,6 +160,27 @@ pub(crate) fn voices_flag(encoder: Encoder) -> Option<&'static str> {
     }
 }
 
+/// The flags this program gives harlettizer itself whatever the free
+/// options of `encoder` say, and which those cannot hold too: one given
+/// twice is refused, and so are the two ways of placing an IAMF's voices
+/// together. `--objects`, `--fold-depth` and an IAMF's `--bits` are not
+/// among them, being left to the options that have them.
+pub fn supplied(encoder: Encoder) -> &'static [&'static str] {
+    match encoder {
+        Encoder::Hz => &["--overlay", "--out", "--progress", "--mono-prefix"],
+        Encoder::Joc => &["--eac3", "--joc", "--out", "--progress", "--mono-prefix"],
+        Encoder::Dtsx => &["--out", "--progress", "--mono-prefix"],
+        Encoder::Iamf | Encoder::IamfBed => &[
+            "--overlay",
+            "--voices-to-bed",
+            "--out",
+            "--progress",
+            "--mono-prefix",
+        ],
+        Encoder::Dee => &[],
+    }
+}
+
 /// The command of harlettizer's that writes what `encoder` asks for by
 /// rendering the whole scene, the flags that make it that format, and what
 /// its `--help` has to offer for it; `None` for an encoder that is not one
@@ -1867,6 +1888,26 @@ mod tests {
             "harlettizer dts /job/3.master/vf.atmos --out /job/3.master/vf-dts.mka --progress \
              --mono-prefix /job/3.master/wave --layout 7.1 --bits 16"
         );
+    }
+
+    /// [`supplied`] names every flag the commands are built with, but for
+    /// the ones left to the options.
+    #[test]
+    fn the_flags_given_by_this_program_are_the_commands_own() {
+        let (program, header) = (Path::new("harlettizer"), Path::new("vf.atmos"));
+        let (out, audio) = (Path::new("out"), Audio::Mono("wave".into()));
+        for encoder in [Encoder::Joc, Encoder::Dtsx, Encoder::Iamf, Encoder::IamfBed] {
+            let command = if encoder.is_iamf() {
+                iamf_command(program, header, encoder, 2, out, &audio, &[])
+            } else {
+                render_command(program, header, encoder, out, &audio, &[])
+            };
+            for arg in command.get_args().map(|arg| arg.to_str().unwrap()) {
+                if arg.starts_with("--") && arg != "--objects" {
+                    assert!(supplied(encoder).contains(&arg), "{encoder:?} {arg}");
+                }
+            }
+        }
     }
 
     #[test]

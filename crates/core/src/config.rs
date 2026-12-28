@@ -1211,7 +1211,8 @@ fn dee_elements<'de, D: serde::Deserializer<'de>>(
     let elements = Option::<u32>::deserialize(deserializer)?;
     match elements {
         Some(n) if !DEE_ELEMENTS.contains(&n) => Err(serde::de::Error::custom(format!(
-            "dee_elements: {n}: 12, 14 or 16, or left out for the nearest at or above the original's"
+            "dee_elements: {n}: 12, 14 or 16, or left out for the nearest at or above the \
+             original's count, 16 at most"
         ))),
         _ => Ok(elements),
     }

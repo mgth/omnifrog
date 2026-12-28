@@ -15,7 +15,7 @@ use omnifrog_core::config::{
     Coded, Config, DEE_ELEMENTS, Encoder, Encoders, IAMF_BITS, IamfCodec, has_switch, is_flag,
     names_codec, option_value, set_option, set_switch,
 };
-use omnifrog_core::encode::{dts_is_x, split};
+use omnifrog_core::encode::{dts_is_x, split, supplied};
 use std::ops::RangeInclusive;
 
 /// What a menu offers: a value of the option and what it is called; `None`
@@ -318,7 +318,7 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             parts.extend(drc(options, HZ_DRC));
             parts.push(gpu(options));
             let controls = ["--drc", "--gpu", "--presentations", "--fast", "--thorough"];
-            others = unshown(options, &controls)?;
+            others = unshown(encoder, options, &controls)?;
             if has_switch(options, "--fast") && has_switch(options, "--thorough") {
                 return Err("--fast and --thorough exclude each other".into());
             }
@@ -332,14 +332,14 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             parts.push(rate(options, JOC_RATES));
             parts.extend(dialogue(options));
             parts.push(gpu(options));
-            others = unshown(options, &["--bitrate", "--dialnorm", "--gpu"])?;
+            others = unshown(encoder, options, &["--bitrate", "--dialnorm", "--gpu"])?;
         }
         Encoder::Dtsx => {
             let options = config.dts_opts.as_str();
             parts.push(shown(options, "--layout", DTS_LAYOUTS));
             parts.push(shown(options, "--bits", DTS_BITS));
             parts.push(gpu(options));
-            others = unshown(options, &["--layout", "--bits", "--gpu"])?;
+            others = unshown(encoder, options, &["--layout", "--bits", "--gpu"])?;
             if dts_is_x(options) && option_value(options, "--bits").is_some_and(|b| b != "24") {
                 return Err("--bits: 7.1.4 is 24 bits".into());
             }
@@ -347,7 +347,7 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
         Encoder::Iamf | Encoder::IamfBed => {
             let options = config.iamf_opts.as_str();
             let controls = ["--headphones", "--codec", "--bitrate", "--bits"];
-            others = unshown(options, &controls)?;
+            others = unshown(encoder, options, &controls)?;
             if names_codec(options) {
                 parts.push(free_codec(options)?);
             } else {
@@ -439,28 +439,30 @@ const SWITCHES: &[&str] = &[
 /// The one whose value may be left out.
 const EITHER: &str = "--overlay-fallback";
 
-/// How many of these options none of the `controls` shows. An error for one
-/// the encoder would refuse: without its value, with one it does not take,
-/// or given twice. An option this version does not know is only counted.
-fn unshown(options: &str, controls: &[&str]) -> Result<usize, String> {
+/// How many of these options of `encoder` none of the `controls` shows. An
+/// error for what the encoder would refuse: an option without its value,
+/// with one it does not take, given twice or given by the run itself, and a
+/// word that is no option's. One this version does not know is only counted.
+fn unshown(encoder: Encoder, options: &str, controls: &[&str]) -> Result<usize, String> {
     let words = split(options).map_err(|why| why.to_string())?;
     let mut words = words.iter().peekable();
     let mut seen = Vec::new();
     let mut others = 0;
     while let Some(word) = words.next() {
+        if !is_flag(word) {
+            return Err(format!("{word:?} is no option"));
+        }
         let (flag, glued) = match word.split_once('=') {
             Some((flag, value)) => (flag, Some(value)),
             None => (word.as_str(), None),
         };
+        // What follows a flag is its value, or a word too many.
+        let value = glued.or_else(|| words.next_if(|next| !is_flag(next)).map(String::as_str));
         others += usize::from(!controls.contains(&flag));
+        if supplied(encoder).contains(&flag) {
+            return Err(format!("{flag} is given by omnifrog already"));
+        }
         let (valued, switch) = (VALUED.contains(&flag), SWITCHES.contains(&flag));
-        // What follows a flag that takes a value, or may, is not an option
-        // more.
-        let value = if switch || !is_flag(word) || glued.is_some() {
-            glued
-        } else {
-            words.next_if(|next| !is_flag(next)).map(String::as_str)
-        };
         if !valued && !switch && flag != EITHER {
             continue;
         }
@@ -468,11 +470,12 @@ fn unshown(options: &str, controls: &[&str]) -> Result<usize, String> {
             return Err(format!("{flag} is given twice"));
         }
         seen.push(flag);
-        if valued && value.is_none_or(str::is_empty) {
-            return Err(format!("{flag} has no value"));
-        }
         if switch && value.is_some() {
             return Err(format!("{flag} takes no value"));
+        }
+        // Left out where it may be is one thing, and empty another.
+        if value == Some("") || (valued && value.is_none()) {
+            return Err(format!("{flag} has no value"));
         }
     }
     Ok(others)
@@ -1396,6 +1399,21 @@ mod tests {
                 "--overlay-fallback --overlay-fallback false",
                 "given twice",
             ),
+            (Encoder::Hz, "--overlay-fallback=", "has no value"),
+            (Encoder::Hz, "--overlay-fallback ''", "has no value"),
+            // A word that is no option's, after a switch or on its own.
+            (Encoder::Hz, "--fast true", "--fast takes no value"),
+            (Encoder::Dtsx, "--adpcm false", "--adpcm takes no value"),
+            (Encoder::Joc, "--bitrate 640 768", "\"768\" is no option"),
+            // What the run gives the encoder itself.
+            (Encoder::Hz, "--overlay 2", "given by omnifrog"),
+            (Encoder::Hz, "--mono-prefix=x", "given by omnifrog"),
+            (Encoder::Joc, "--joc", "given by omnifrog"),
+            (Encoder::Joc, "--eac3 --bitrate 640", "given by omnifrog"),
+            (Encoder::Dtsx, "--progress", "given by omnifrog"),
+            (Encoder::Dtsx, "--out x.mka", "given by omnifrog"),
+            (Encoder::Iamf, "--overlay 2", "given by omnifrog"),
+            (Encoder::Iamf, "--voices-to-bed 2", "given by omnifrog"),
             (Encoder::Dtsx, "--bits 16", "7.1.4 is 24 bits"),
             (Encoder::Iamf, "--codec --positions", "--codec has no value"),
             (Encoder::Iamf, "--codec wav", "flac, opus or lpcm"),
@@ -1410,7 +1428,6 @@ mod tests {
             ("--bitrate 640 --dialnorm -27", ""),
             ("--bitrate 640 --curves", " · + 1 option"),
             ("--fold-depth 3 --bitrate 640", " · + 1 option"),
-            ("--bitrate 640 768", " · + 1 option"),
             // One that may go without its value, and ones this version does
             // not know: only the encoder can tell.
             ("--bitrate 640 --overlay-fallback", " · + 1 option"),
