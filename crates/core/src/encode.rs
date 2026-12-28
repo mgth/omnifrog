@@ -1022,6 +1022,33 @@ fn declining(refusal: &str) -> Option<&'static str> {
     }
 }
 
+/// `text` as one argument to type in a terminal of this system: between
+/// double quotes, which any shell reads, unless it holds what would not come
+/// through them.
+fn typed(text: &str, windows: bool) -> String {
+    if !windows {
+        return match text.contains(['"', '$', '`', '\\', '!']) {
+            true => crate::remote::quote(text),
+            false => format!("\"{text}\""),
+        };
+    }
+    // A quote is escaped there by a backslash, and the backslashes just
+    // before one are doubled; the others are what they are.
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in text.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => out.push_str(&"\\".repeat(std::mem::take(&mut slashes) + 1)),
+            _ => slashes = 0,
+        }
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(slashes));
+    out.push('"');
+    out
+}
+
 /// What a refused overlay tells the user: the encoder's own lines, where
 /// the stream it wrote anyway is, and what would get past each refusal.
 /// The TrueHD overlay (`encoder: hz`) and the IAMF one (`encoder: iamf`)
@@ -1052,8 +1079,6 @@ fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log
             // In place of the bound the options set, if they do.
             set_option(&mut options, flag, Some("0"));
         }
-        // Between the quotes the options do not hold themselves.
-        let quote = if options.contains('"') { '\'' } else { '"' };
         let option = if encoder.is_iamf() {
             "--iamf-opts"
         } else {
@@ -1061,7 +1086,8 @@ fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log
         };
         text.push_str(&format!(
             "To accept it as it is, decline the bound that refused it — the separation is kept, \
-             only the encode runs again:\n  {option} {quote}{options}{quote}\n"
+             only the encode runs again:\n  {option} {}\n",
+            typed(&options, cfg!(windows))
         ));
     }
     if flags.len() < refusals.len() {
@@ -1316,6 +1342,16 @@ fn describe(command: &Command) -> String {
         .join(" ")
 }
 
+/// Whether two option strings hand the encoder the same words, however they
+/// are spaced and quoted.
+pub(crate) fn same_options(a: &str, b: &str) -> bool {
+    a == b
+        || match (split(a), split(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
 /// Split an option string as a shell would at its simplest: on whitespace,
 /// with single or double quotes around anything that holds some.
 pub fn split(text: &str) -> Result<Vec<String>> {
@@ -1501,10 +1537,9 @@ mod tests {
             Path::new("/job/vf.thd"),
             Path::new("/job/log"),
         );
-        assert!(
-            said.contains(r#"--hz-opts '--overlay-cost 0 --overlay-report "a file"'"#),
-            "{said}"
-        );
+        let options = r#"--overlay-cost 0 --overlay-report "a file""#;
+        let advice = format!("--hz-opts {}", typed(options, cfg!(windows)));
+        assert!(said.contains(&advice), "{said}");
         let stranded = "error: overlay: 40 source-blocks (6.0 %) were audible with no element to carry them at all".to_string();
         assert_eq!(declining(&stranded), None);
         let said = refused(
@@ -1519,6 +1554,29 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("--hz-opts"), "{said}");
+    }
+
+    /// The options to type again reach the command as they are.
+    #[test]
+    fn options_to_type_again_come_through_the_shell() {
+        assert_eq!(typed("--overlay-cost 0", false), "\"--overlay-cost 0\"");
+        assert_eq!(typed("--overlay-cost 0", true), "\"--overlay-cost 0\"");
+        assert_eq!(
+            typed(r#"--r "C:\a b\r.json" --s "d\" --t \"#, true),
+            r#""--r \"C:\a b\r.json\" --s \"d\\\" --t \\""#
+        );
+        #[cfg(unix)]
+        for options in [
+            "--overlay-cost 0",
+            r#"--overlay-report "today's report.json" --overlay-cost 0"#,
+            "--overlay-report 'a file'",
+            r"--overlay-report $HOME/`x`\\y!z",
+        ] {
+            let command = format!("printf %s {}", typed(options, false));
+            let said = Command::new("sh").arg("-c").arg(&command).output().unwrap();
+            assert!(said.status.success(), "{command}");
+            assert_eq!(String::from_utf8_lossy(&said.stdout), options);
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::config::{
     Coded, Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, IamfCodecs, Inference,
     Pairs, Track, names_codec, rate_part,
 };
+use crate::encode::same_options;
 use crate::models::Model;
 use crate::probe::{AudioTrack, Media};
 use crate::text;
@@ -631,7 +632,7 @@ impl Manifest {
                         .or_else(|| crate::encode::coded_depth(&state.summary)),
                     _ => None,
                 };
-                (made_with == options).then_some(EncodeState {
+                same_options(&made_with, &options).then_some(EncodeState {
                     options: Some(options),
                     depth: state
                         .depth
@@ -710,9 +711,12 @@ impl Manifest {
         // step then encodes what [`Manifest::carry_over`] did not keep.
         let tracks = self.tracks();
         if previous.tracks() != tracks
-            || tracks
-                .iter()
-                .any(|track| previous.encoder_options(*track) != self.encoder_options(*track))
+            || tracks.iter().any(|track| {
+                !same_options(
+                    &previous.encoder_options(*track),
+                    &self.encoder_options(*track),
+                )
+            })
         {
             return Some(Step::Encode);
         }
@@ -1441,6 +1445,45 @@ pub(crate) mod tests {
                 Some(expected),
                 "{encoder:?} {bits:?} {free} {summary}"
             );
+        }
+    }
+
+    /// The words of the options are what a stream was made with, not their
+    /// spacing or quotes, which taking an option out of them may change.
+    #[test]
+    fn options_written_another_way_encode_nothing_again() {
+        for free in [
+            "--positions   polar",
+            "--headphones 'binaural' --positions \"polar\"",
+        ] {
+            let mut previous = manifest();
+            previous.done = Step::Remux.number();
+            previous.encoders = Encoder::Iamf.into();
+            previous.iamf_codecs = "flac,opus".parse().unwrap();
+            previous.iamf_opts = free.into();
+            previous.encodes = previous
+                .tracks()
+                .into_iter()
+                .map(|track| EncodeState {
+                    codec: track.codec,
+                    options: Some(previous.encoder_options(track)),
+                    ..encoded(track.encoder, "3.master/vf")
+                })
+                .collect();
+            let kept = |added: &str| {
+                let mut current = previous.clone();
+                current.iamf_opts = format!("{free}{added}");
+                let from = current.resume_at(Some(&previous));
+                current.carry_over(&previous);
+                let codecs: Vec<_> = current.encodes.iter().filter_map(|e| e.codec).collect();
+                (from, codecs)
+            };
+            let both = vec![IamfCodec::Flac, IamfCodec::Opus];
+            assert_eq!(kept("  "), (None, both));
+            let encode = Some(Step::Encode);
+            assert_eq!(kept(" --opus-batch 4"), (encode, vec![IamfCodec::Flac]));
+            assert_eq!(kept(" --frame-size 4096"), (encode, vec![IamfCodec::Opus]));
+            assert_eq!(kept(" --other"), (encode, vec![]));
         }
     }
 
