@@ -996,10 +996,12 @@ impl Shared {
             {
                 return None;
             }
-            // Run one block outside the queue lock. Recheck all conditions
-            // even if no work was available: a remote may have returned a
-            // pass or signalled completion while the lock was released.
-            if can_advance && !others.is_empty() {
+            // Something is still outstanding elsewhere: a pass under way,
+            // or one claimed whose last stems are coming back. Run one block
+            // outside the queue lock. Recheck all conditions even if no work
+            // was available: a remote may have returned a pass or signalled
+            // completion while the lock was released.
+            if can_advance {
                 drop(queue);
                 can_advance = advance();
                 queue = self.queue();
@@ -2490,6 +2492,51 @@ mod tests {
             true
         });
         assert_eq!(took, next(0, 1));
+    }
+
+    /// A remote that claimed its last pass still has its stems to bring
+    /// back, on that pass or set aside: this machine advances the dub
+    /// meanwhile, and ends its step once the outputs are written, or makes
+    /// the pass if they could not be.
+    #[test]
+    fn the_dub_advances_while_a_remote_s_last_stems_come_back() {
+        for aside in [false, true] {
+            for written in [false, true] {
+                let shared = Shared::new([0].into(), 1, 2);
+                assert_eq!(shared.take(1, false), next(0, 1));
+                assert!(shared.claim(1));
+                if aside {
+                    shared.set_aside(1);
+                }
+                // Fails rather than waits for a block that never comes.
+                let mut blocks = 0;
+                let took = std::thread::scope(|scope| {
+                    let (told, over) = std::sync::mpsc::channel::<()>();
+                    let shared = &shared;
+                    scope.spawn(move || {
+                        if over.recv_timeout(Duration::from_secs(10)).is_err() {
+                            shared.fail(1, Error::msg("the dub did not advance"));
+                        }
+                    });
+                    let took = shared.take_or_advance(0, true, None, || {
+                        blocks += 1;
+                        if blocks == 3 {
+                            match (aside, written) {
+                                (false, true) => shared.done(1),
+                                (false, false) => shared.give_back(1),
+                                (true, true) => shared.written(1),
+                                (true, false) => shared.unwritten(1),
+                            }
+                        }
+                        true
+                    });
+                    let _ = told.send(());
+                    took
+                });
+                assert_eq!(blocks, 3, "aside {aside}, written {written}");
+                assert_eq!(took, if written { None } else { next(0, 1) });
+            }
+        }
     }
 
     /// **The pass a remote sent ahead** is the one it takes next while
