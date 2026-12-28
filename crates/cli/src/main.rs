@@ -350,6 +350,22 @@ impl Reporter {
         match event {
             Event::Step { .. } | Event::Took { .. } => unreachable!("worded as a message above"),
             Event::Trace { .. } => unreachable!("left out above"),
+            Event::Warning { .. } => {
+                if self.tty && state.open {
+                    let _ = writeln!(err);
+                    state.open = false;
+                    state.what.clear();
+                    state.text.clear();
+                }
+                let red = self.tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+                for line in event.warning_lines() {
+                    let _ = if red {
+                        writeln!(err, "\x1b[31m{line}\x1b[0m")
+                    } else {
+                        writeln!(err, "{line}")
+                    };
+                }
+            }
             Event::Message { text } => {
                 if self.tty && state.open {
                     let _ = writeln!(err);

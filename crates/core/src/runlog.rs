@@ -74,6 +74,7 @@ impl RunLog {
             } => format!("── {number}/{total} {label}"),
             Event::Message { text } | Event::Trace { text } => text.clone(),
             Event::Took { .. } => format!("   {}", event.took_line().unwrap_or_default()),
+            Event::Warning { .. } => event.warning_lines().join("\n"),
             Event::Fraction { .. } => return,
         };
         self.note(&text);
