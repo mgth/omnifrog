@@ -14,7 +14,11 @@
 //! the film; changing a track does, because everything downstream came out
 //! of that track.
 
-use crate::config::{Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, Inference, Pairs};
+use crate::config::{
+    Coded, Config, DEFAULT_IAMF_BITRATE, Encoder, Encoders, IamfCodec, IamfCodecs, Inference,
+    Pairs, Track, names_codec, rate_part,
+};
+use crate::encode::same_options;
 use crate::models::Model;
 use crate::probe::{AudioTrack, Media};
 use crate::text;
@@ -217,6 +221,10 @@ pub struct MasterState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncodeState {
     pub encoder: Encoder,
+    /// The codec of an IAMF stream; absent for the other encoders, and from
+    /// a manifest written when a run had one codec, whose options say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<IamfCodec>,
     /// Relative to the job's directory: a raw TrueHD stream, or an `.mka`
     /// of one IAMF track.
     pub stream: PathBuf,
@@ -351,6 +359,9 @@ pub struct Manifest {
     #[serde(rename = "encoder")]
     pub encoders: Encoders,
     pub hz_opts: String,
+    /// The elements Dee was asked for; absent, by the original's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dee_elements: Option<u32>,
     /// The options of `harlettizer ac3 --eac3 --joc`; absent from a
     /// manifest written before `joc` was an encoder, which never ran it.
     #[serde(default)]
@@ -362,10 +373,10 @@ pub struct Manifest {
     /// before IAMF could be asked for, which used none.
     #[serde(default)]
     pub iamf_opts: String,
-    /// The IAMF codec; absent from a manifest written before it could be
-    /// chosen, which left harlettizer's FLAC.
-    #[serde(default)]
-    pub iamf_codec: IamfCodec,
+    /// The IAMF codec, or both; absent from a manifest written before it
+    /// could be chosen, which left harlettizer's FLAC.
+    #[serde(rename = "iamf_codec", default)]
+    pub iamf_codecs: IamfCodecs,
     /// Opus only, kilobits a second for each channel.
     #[serde(default = "default_iamf_bitrate")]
     pub iamf_bitrate: u32,
@@ -423,6 +434,16 @@ pub struct Manifest {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl EncodeState {
+    /// The track whose stream this is.
+    pub fn track(&self) -> Track {
+        Track {
+            encoder: self.encoder,
+            codec: self.codec,
+        }
+    }
+}
+
 impl Manifest {
     /// The manifest of a fresh run.
     pub fn new(
@@ -447,10 +468,11 @@ impl Manifest {
             inference: config.inference,
             encoders: config.encoders.clone(),
             hz_opts: config.hz_opts.clone(),
+            dee_elements: config.dee_elements,
             joc_opts: config.joc_opts.clone(),
             dts_opts: config.dts_opts.clone(),
             iamf_opts: config.iamf_opts.clone(),
-            iamf_codec: config.iamf_codec,
+            iamf_codecs: config.iamf_codecs.clone(),
             iamf_bitrate: config.iamf_bitrate,
             iamf_bits: config.iamf_bits,
             gain_db: 0.0,
@@ -469,20 +491,41 @@ impl Manifest {
         }
     }
 
-    /// The options `encoder` is handed in this run: `hz_opts` for
+    /// The tracks this run writes, in the encoders' order.
+    pub fn tracks(&self) -> Vec<Track> {
+        Track::of(&self.encoders, &self.iamf_codecs, &self.iamf_opts)
+    }
+
+    /// The free options `track` is encoded with, of an IAMF: `iamf_opts`,
+    /// and in a run of both codecs only what the track's takes of them.
+    pub fn iamf_opts_of(&self, track: Track) -> String {
+        match track.codec {
+            Some(codec) if self.iamf_codecs.only().is_none() && !names_codec(&self.iamf_opts) => {
+                codec.taken(&self.iamf_opts)
+            }
+            _ => self.iamf_opts.clone(),
+        }
+    }
+
+    /// The options `track` is encoded with in this run: `hz_opts` for
     /// harlettizer's TrueHD, `joc_opts` for its E-AC-3, `dts_opts` for its
-    /// DTS:X, the codec then `iamf_opts` for its IAMF in either mode, none
-    /// for Dee.
-    pub fn encoder_options(&self, encoder: Encoder) -> String {
-        match encoder {
+    /// DTS:X, the codec then `iamf_opts` for its IAMF in either mode. Dee
+    /// takes none: the elements it was asked for stand in for them, so that
+    /// changing them encodes again.
+    pub fn encoder_options(&self, track: impl Into<Track>) -> String {
+        let track = track.into();
+        match track.encoder {
             Encoder::Hz => self.hz_opts.clone(),
             Encoder::Joc => self.joc_opts.clone(),
             Encoder::Dtsx => self.dts_opts.clone(),
-            Encoder::Iamf | Encoder::IamfBed => {
-                self.iamf_codec
-                    .options(self.iamf_bitrate, self.iamf_bits, &self.iamf_opts)
-            }
-            Encoder::Dee => String::new(),
+            Encoder::Iamf | Encoder::IamfBed => track
+                .codec
+                .unwrap_or(self.iamf_codecs.first())
+                .options(self.iamf_bitrate, self.iamf_bits, &self.iamf_opts_of(track)),
+            Encoder::Dee => self
+                .dee_elements
+                .map(|elements| elements.to_string())
+                .unwrap_or_default(),
         }
     }
 
@@ -554,26 +597,53 @@ impl Manifest {
         // the run's new parameters beside the old state before it did: it
         // stands for its stream only if that job got past its encode.
         let encoded = previous.done >= Step::Encode.number();
+        let tracks = self.tracks();
         self.encodes = previous
             .encodes
             .iter()
-            .filter(|state| self.encoders.contains(state.encoder))
+            .cloned()
+            .map(|mut state| {
+                // Recorded when a run had one codec: the one its options say.
+                if state.encoder.is_iamf() && state.codec.is_none() {
+                    let options = match &state.options {
+                        Some(options) => options.clone(),
+                        None => previous.encoder_options(state.encoder),
+                    };
+                    state.codec = Coded::of(&options).codec();
+                }
+                state
+            })
+            .filter(|state| tracks.contains(&state.track()))
             .filter_map(|state| {
-                let options = self.encoder_options(state.encoder);
+                let options = self.encoder_options(state.track());
                 let made_with = match &state.options {
                     Some(made_with) => made_with.clone(),
-                    None if encoded => previous.encoder_options(state.encoder),
+                    None if encoded => previous.encoder_options(state.track()),
                     None => return None,
                 };
-                (made_with == options).then(|| EncodeState {
+                // An earlier version recorded an overlay as rounded to the
+                // original's depth where the stream is coded at a coarser one.
+                let coded = match state.track() {
+                    Track {
+                        encoder: Encoder::Iamf,
+                        codec: Some(IamfCodec::Flac | IamfCodec::Lpcm),
+                    } => Coded::of(&options)
+                        .bits
+                        .or_else(|| crate::encode::coded_depth(&state.summary)),
+                    _ => None,
+                };
+                same_options(&made_with, &options).then_some(EncodeState {
                     options: Some(options),
-                    ..state.clone()
+                    depth: state
+                        .depth
+                        .map(|depth| coded.map_or(depth, |coded| depth.min(coded))),
+                    ..state
                 })
             })
             .collect();
         // Other encoders, other tracks: what was written for them is not
         // what this run is to write, and nothing to compare it against.
-        self.outputs = if previous.encoders == self.encoders {
+        self.outputs = if previous.tracks() == tracks {
             previous.outputs.clone()
         } else {
             Vec::new()
@@ -639,11 +709,14 @@ impl Manifest {
         // Only the options of the encoders in use: another encoder's are
         // not passed to anything, and changing them redoes nothing. The
         // step then encodes what [`Manifest::carry_over`] did not keep.
-        if previous.encoders != self.encoders
-            || self
-                .encoders
-                .iter()
-                .any(|encoder| previous.encoder_options(encoder) != self.encoder_options(encoder))
+        let tracks = self.tracks();
+        if previous.tracks() != tracks
+            || tracks.iter().any(|track| {
+                !same_options(
+                    &previous.encoder_options(*track),
+                    &self.encoder_options(*track),
+                )
+            })
         {
             return Some(Step::Encode);
         }
@@ -763,21 +836,23 @@ impl Job {
             .unwrap_or_else(|| "film".to_string())
     }
 
-    /// What `encoder` puts in a name: its code, and for a lossy IAMF stream
-    /// its bitrate, so it lands beside the lossless one of the same models
-    /// rather than over it — by the codec it is really coded with, free
-    /// options included. A DTS stream whose layout the options change has
+    /// What `track` puts in a name: its encoder's code, and for a lossy IAMF
+    /// stream its bitrate, so it lands beside the lossless one of the same
+    /// models rather than over it — by the codec it is really coded with,
+    /// free options included. E-AC-3 says its own when it is not the usual
+    /// one ([`rate_part`]). A DTS stream whose layout the options change has
     /// no DTS:X in it, and is `dts`: it lands beside the DTS:X one too.
-    fn encoder_part(&self, encoder: Encoder) -> String {
+    fn encoder_part(&self, track: Track) -> String {
+        let encoder = track.encoder;
         if encoder == Encoder::Dtsx && !crate::encode::dts_is_x(&self.manifest.dts_opts) {
             return "dts".into();
         }
-        let codec = if encoder.is_iamf() {
-            self.manifest
-                .iamf_codec
-                .name_part(self.manifest.iamf_bitrate, &self.manifest.iamf_opts)
-        } else {
-            String::new()
+        let codec = match encoder {
+            Encoder::Iamf | Encoder::IamfBed => {
+                Coded::of(&self.manifest.encoder_options(track)).name_part()
+            }
+            Encoder::Joc => rate_part(&self.manifest.encoder_options(track)),
+            _ => String::new(),
         };
         [encoder.code(), &codec]
             .into_iter()
@@ -804,16 +879,16 @@ impl Job {
     }
 
     /// The files a run writes, by name. An `.mka` holds one track, so
-    /// there is one for each encoder, in their order:
+    /// there is one for each track, in their order:
     /// `<film>.Omnifrog-<codes>-hz.mka`, `<film>.Omnifrog-<codes>-iamf.mka`.
     /// The `.mkv` is the whole film, written once with every track in it
     /// and named for them all: `<film>.Omnifrog-<codes>-hz+iamf.mkv`.
     pub fn output_names(&self) -> Vec<String> {
         let parts: Vec<String> = self
             .manifest
-            .encoders
-            .iter()
-            .map(|encoder| self.encoder_part(encoder))
+            .tracks()
+            .into_iter()
+            .map(|track| self.encoder_part(track))
             .collect();
         if self.manifest.mkv {
             vec![self.named(&parts.join("+"))]
@@ -971,10 +1046,11 @@ pub(crate) mod tests {
             inference: Inference::default(),
             encoders: Encoder::Hz.into(),
             hz_opts: "--presentations".into(),
+            dee_elements: None,
             joc_opts: "--bitrate 768".into(),
             dts_opts: String::new(),
             iamf_opts: String::new(),
-            iamf_codec: IamfCodec::Flac,
+            iamf_codecs: IamfCodec::Flac.into(),
             iamf_bitrate: DEFAULT_IAMF_BITRATE,
             iamf_bits: None,
             gain_db: 0.0,
@@ -1274,7 +1350,7 @@ pub(crate) mod tests {
         previous.encoders = Encoder::Iamf.into();
         assert_eq!(previous.encoder_options(Encoder::Iamf), "");
         let mut current = previous.clone();
-        current.iamf_codec = IamfCodec::Opus;
+        current.iamf_codecs = IamfCodec::Opus.into();
         assert_eq!(
             current.encoder_options(Encoder::Iamf),
             "--codec opus --bitrate 64"
@@ -1288,8 +1364,155 @@ pub(crate) mod tests {
         flac.iamf_bitrate = 32;
         assert_eq!(flac.resume_at(Some(&previous)), None);
         let mut truehd = manifest();
-        truehd.iamf_codec = IamfCodec::Opus;
+        truehd.iamf_codecs = IamfCodec::Opus.into();
         assert_eq!(truehd.resume_at(Some(&manifest())), None);
+    }
+
+    #[test]
+    fn a_second_iamf_codec_keeps_the_stream_of_the_first() {
+        let mut previous = manifest();
+        previous.encoders = "hz,iamf".parse().unwrap();
+        previous.encodes = vec![
+            encoded(Encoder::Hz, "3.master/vf.thd"),
+            EncodeState {
+                // As a run recorded it when it had one codec.
+                codec: None,
+                ..encoded(Encoder::Iamf, "3.master/vf.mka")
+            },
+        ];
+        let mut both = previous.clone();
+        both.iamf_codecs = "flac,opus".parse().unwrap();
+        assert_eq!(both.resume_at(Some(&previous)), Some(Step::Encode));
+        both.carry_over(&previous);
+        assert_eq!(
+            both.encodes,
+            [
+                encoded(Encoder::Hz, "3.master/vf.thd"),
+                encoded(Encoder::Iamf, "3.master/vf.mka")
+            ]
+        );
+        assert_eq!(
+            Job::new(&Config::default(), both.clone()).output_names(),
+            [
+                "Some.Film.Omnifrog-uhav-ubb7-hz.mka",
+                "Some.Film.Omnifrog-uhav-ubb7-iamf.mka",
+                "Some.Film.Omnifrog-uhav-ubb7-iamf-opus64.mka"
+            ]
+        );
+        // Another Opus rate leaves the FLAC as it is.
+        let opus = EncodeState {
+            codec: Some(IamfCodec::Opus),
+            ..encoded(Encoder::Iamf, "3.master/vf-opus.mka")
+        };
+        both.encodes.push(opus);
+        let mut lower = both.clone();
+        lower.iamf_bitrate = 32;
+        assert_eq!(lower.resume_at(Some(&both)), Some(Step::Encode));
+        lower.carry_over(&both);
+        assert_eq!(lower.encodes, both.encodes[..2]);
+    }
+
+    /// A stream kept from a version that recorded the original's depth says
+    /// the one it is coded at, when that is coarser and known.
+    #[test]
+    fn a_kept_iamf_records_no_finer_depth_than_it_is_coded_at() {
+        let flac = "11 objects; FLAC 16-bit; -27.4 LKFS";
+        for (encoder, bits, free, summary, expected) in [
+            (Encoder::Iamf, Some(16), "", "", 16),
+            (Encoder::Iamf, None, "", flac, 16),
+            (Encoder::Iamf, None, "--codec lpcm --bits 16", "", 16),
+            (Encoder::Iamf, Some(24), "", "", 20),
+            // Nothing says what it was coded at.
+            (Encoder::Iamf, None, "", "", 20),
+            (Encoder::Iamf, None, "--codec opus", "", 20),
+            (Encoder::Hz, Some(16), "", "", 20),
+        ] {
+            let mut previous = manifest();
+            previous.encoders = encoder.into();
+            previous.iamf_bits = bits;
+            previous.iamf_opts = free.into();
+            previous.encodes = vec![EncodeState {
+                codec: None,
+                summary: summary.into(),
+                depth: Some(20),
+                options: Some(previous.encoder_options(previous.tracks()[0])),
+                ..encoded(encoder, "3.master/vf")
+            }];
+            let mut current = previous.clone();
+            current.carry_over(&previous);
+            assert_eq!(
+                current.encodes[0].depth,
+                Some(expected),
+                "{encoder:?} {bits:?} {free} {summary}"
+            );
+        }
+    }
+
+    /// The words of the options are what a stream was made with, not their
+    /// spacing or quotes, which taking an option out of them may change.
+    #[test]
+    fn options_written_another_way_encode_nothing_again() {
+        for free in [
+            "--positions   polar",
+            "--headphones 'binaural' --positions \"polar\"",
+        ] {
+            let mut previous = manifest();
+            previous.done = Step::Remux.number();
+            previous.encoders = Encoder::Iamf.into();
+            previous.iamf_codecs = "flac,opus".parse().unwrap();
+            previous.iamf_opts = free.into();
+            previous.encodes = previous
+                .tracks()
+                .into_iter()
+                .map(|track| EncodeState {
+                    codec: track.codec,
+                    options: Some(previous.encoder_options(track)),
+                    ..encoded(track.encoder, "3.master/vf")
+                })
+                .collect();
+            let kept = |added: &str| {
+                let mut current = previous.clone();
+                current.iamf_opts = format!("{free}{added}");
+                let from = current.resume_at(Some(&previous));
+                current.carry_over(&previous);
+                let codecs: Vec<_> = current.encodes.iter().filter_map(|e| e.codec).collect();
+                (from, codecs)
+            };
+            let both = vec![IamfCodec::Flac, IamfCodec::Opus];
+            assert_eq!(kept("  "), (None, both));
+            let encode = Some(Step::Encode);
+            assert_eq!(kept(" --opus-batch 4"), (encode, vec![IamfCodec::Flac]));
+            assert_eq!(kept(" --frame-size 4096"), (encode, vec![IamfCodec::Opus]));
+            assert_eq!(kept(" --other"), (encode, vec![]));
+        }
+    }
+
+    #[test]
+    fn a_lossy_track_at_another_rate_has_a_name_of_its_own() {
+        let mut m = manifest();
+        m.encoders = "joc".parse().unwrap();
+        let names = |m: &Manifest| Job::new(&Config::default(), m.clone()).output_names();
+        assert_eq!(names(&m), ["Some.Film.Omnifrog-uhav-ubb7-joc.mka"]);
+        m.joc_opts = "--bitrate 640".into();
+        assert_eq!(names(&m), ["Some.Film.Omnifrog-uhav-ubb7-joc-640.mka"]);
+        // The encoder's own rate is 448, and its track not the 768 one.
+        for options in ["", "--dialnorm -27"] {
+            m.joc_opts = options.into();
+            assert_eq!(names(&m), ["Some.Film.Omnifrog-uhav-ubb7-joc-448.mka"]);
+        }
+    }
+
+    #[test]
+    fn other_elements_for_dee_encode_again() {
+        let mut previous = manifest();
+        previous.encoders = Encoder::Dee.into();
+        let mut current = previous.clone();
+        current.dee_elements = Some(14);
+        assert_eq!(current.resume_at(Some(&previous)), Some(Step::Encode));
+        // Not when Dee is not asked for.
+        previous.encoders = Encoder::Hz.into();
+        current.encoders = Encoder::Hz.into();
+        assert_eq!(current.resume_at(Some(&previous)), None);
     }
 
     #[test]
@@ -1299,7 +1522,7 @@ pub(crate) mod tests {
         object.remove("iamf_codec");
         object.remove("iamf_bitrate");
         let read: Manifest = serde_json::from_value(value).unwrap();
-        assert_eq!(read.iamf_codec, IamfCodec::Flac);
+        assert_eq!(read.iamf_codecs, IamfCodec::Flac.into());
         assert_eq!(read.iamf_bitrate, DEFAULT_IAMF_BITRATE);
         assert_eq!(read.resume_at(Some(&manifest())), None);
     }
@@ -1352,7 +1575,7 @@ pub(crate) mod tests {
         assert_eq!(current.resume_at(Some(&previous)), Some(Step::Encode));
         // Opus has no depth: a depth chosen for FLAC is nothing to it.
         let mut opus = previous.clone();
-        opus.iamf_codec = IamfCodec::Opus;
+        opus.iamf_codecs = IamfCodec::Opus.into();
         let mut opus16 = opus.clone();
         opus16.iamf_bits = Some(16);
         assert_eq!(opus16.resume_at(Some(&opus)), None);
@@ -1410,6 +1633,7 @@ pub(crate) mod tests {
     fn encoded(encoder: Encoder, stream: &str) -> EncodeState {
         EncodeState {
             encoder,
+            codec: encoder.is_iamf().then_some(IamfCodec::Flac),
             stream: stream.into(),
             summary: String::new(),
             depth: None,
@@ -1507,7 +1731,7 @@ pub(crate) mod tests {
         assert_eq!(again.encodes.len(), 2);
         // An option of one of them redoes that one's stream, not the other's.
         let mut opus = both.clone();
-        opus.iamf_codec = IamfCodec::Opus;
+        opus.iamf_codecs = IamfCodec::Opus.into();
         opus.carry_over(&both);
         assert_eq!(opus.resume_at(Some(&both)), Some(Step::Encode));
         assert_eq!(opus.encodes, [encoded(Encoder::Hz, "3.master/vf.thd")]);
@@ -1631,7 +1855,7 @@ pub(crate) mod tests {
         };
         let mut m = manifest();
         m.encoders = "hz,iamf".parse().unwrap();
-        m.iamf_codec = IamfCodec::Opus;
+        m.iamf_codecs = IamfCodec::Opus.into();
         m.iamf_bitrate = 48;
         let mut job = Job::new(&config, m);
         // The names a run with one of them would give: the tracks of a run
@@ -1713,7 +1937,7 @@ pub(crate) mod tests {
         // track ignores an IAMF codec it was never handed.
         let mut m = manifest();
         m.encoders = Encoder::Iamf.into();
-        m.iamf_codec = IamfCodec::Opus;
+        m.iamf_codecs = IamfCodec::Opus.into();
         m.iamf_bitrate = 48;
         let job = Job::new(&config, m);
         assert_eq!(
@@ -1721,7 +1945,7 @@ pub(crate) mod tests {
             "Some.Film.Omnifrog-uhav-ubb7-iamf-opus48.mka"
         );
         let mut m = manifest();
-        m.iamf_codec = IamfCodec::Opus;
+        m.iamf_codecs = IamfCodec::Opus.into();
         let job = Job::new(&config, m);
         assert_eq!(job.output_names()[0], "Some.Film.Omnifrog-uhav-ubb7-hz.mka");
     }
@@ -1735,7 +1959,7 @@ pub(crate) mod tests {
         let name = |codec: IamfCodec, bitrate: u32, free: &str| {
             let mut m = manifest();
             m.encoders = Encoder::Iamf.into();
-            m.iamf_codec = codec;
+            m.iamf_codecs = codec.into();
             m.iamf_bitrate = bitrate;
             m.iamf_opts = free.into();
             let name = Job::new(&config, m).output_names().remove(0);

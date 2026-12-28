@@ -61,7 +61,9 @@
 mod batch;
 pub(crate) use batch::Batch;
 
-use crate::config::{Config, Encoder, IamfCodec, iamf_bits_for, names_codec};
+use crate::config::{
+    Coded, Config, Encoder, IamfCodec, Track, iamf_bits_for, names_codec, option_value, set_option,
+};
 use crate::job::Job;
 use crate::master::{REVOICED, Revoiced};
 use crate::progress::{Event, Progress};
@@ -112,24 +114,33 @@ pub fn overlay_fits(elements: usize) -> Result<()> {
 /// The stream's path inside `3.master/`: a raw TrueHD stream, or the `.mka`
 /// harlettizer writes IAMF into. Each encoder has a name of its own —
 /// `vf-dee.thd` for Dee, `vf-bed.mka` with the voices on the bed — so the
-/// streams of a run that names several sit beside one another.
-pub fn stream(job: &Job, encoder: Encoder) -> PathBuf {
-    let name = match encoder {
+/// streams of a run that names several sit beside one another; so has the
+/// Opus IAMF, `vf-opus.mka`, beside the FLAC one.
+pub fn stream(job: &Job, track: impl Into<Track>) -> PathBuf {
+    let track = track.into();
+    let codec = track.codec_part();
+    let name = match track.encoder {
         Encoder::Hz => format!("{REVOICED}.thd"),
         Encoder::Dee => format!("{REVOICED}-dee.thd"),
         Encoder::Joc => format!("{REVOICED}.ec3"),
         Encoder::Dtsx => format!("{REVOICED}-dts.mka"),
-        Encoder::Iamf => format!("{REVOICED}.mka"),
-        Encoder::IamfBed => format!("{REVOICED}-bed.mka"),
+        Encoder::Iamf => format!("{REVOICED}{codec}.mka"),
+        Encoder::IamfBed => format!("{REVOICED}-bed{codec}.mka"),
     };
     job.master_dir().join(name)
 }
 
-/// Where 0.1.0, which knew one encoder a run, wrote the stream of `encoder`
-/// when it is not where [`stream`] says: Dee's was at `vf.thd`, now
-/// harlettizer's alone. A job it finished still records it there.
-pub(crate) fn former_stream(job: &Job, encoder: Encoder) -> Option<PathBuf> {
-    (encoder == Encoder::Dee).then(|| stream(job, Encoder::Hz))
+/// Where an earlier version wrote the stream of `track` when it is not where
+/// [`stream`] says: 0.1.0, which knew one encoder a run, had Dee's at
+/// `vf.thd`, now harlettizer's alone; and an IAMF of another codec was where
+/// the FLAC one is while a run had one codec. A job it finished still
+/// records it there.
+pub(crate) fn former_stream(job: &Job, track: Track) -> Option<PathBuf> {
+    match (track.encoder, track.codec) {
+        (Encoder::Dee, _) => Some(stream(job, Encoder::Hz)),
+        (encoder, Some(IamfCodec::Opus | IamfCodec::Lpcm)) => Some(stream(job, encoder)),
+        _ => None,
+    }
 }
 
 /// The option of `harlettizer iamf` that says what becomes of the voices:
@@ -167,30 +178,19 @@ pub fn dts_is_x(options: &str) -> bool {
 /// The layout `harlettizer dts` handed these options renders to in place of
 /// the DTS:X profile's 7.1.4; `None` when it writes that profile.
 fn dts_layout(options: &str) -> Option<String> {
-    let options = split(options).unwrap_or_default();
-    let mut layout = None;
-    let mut words = options.iter();
-    while let Some(word) = words.next() {
-        if word == "--layout" {
-            layout = words.next().map(String::as_str);
-        } else if let Some(value) = word.strip_prefix("--layout=") {
-            layout = Some(value);
-        }
-    }
-    layout
-        .filter(|layout| *layout != "7.1.4")
-        .map(str::to_string)
+    option_value(options, "--layout").filter(|layout| layout != "7.1.4")
 }
 
 /// What `encoder` writes in a run with these `dts_opts`, as a person names
 /// it: [`Encoder::describe`], unless the options ask `dtsx` for a layout
 /// without the extension.
-pub fn described(encoder: Encoder, dts_opts: &str) -> String {
+pub fn described(track: impl Into<Track>, dts_opts: &str) -> String {
+    let track = track.into();
     match dts_layout(dts_opts) {
-        Some(layout) if encoder == Encoder::Dtsx => {
+        Some(layout) if track.encoder == Encoder::Dtsx => {
             format!("DTS-HD Master Audio {layout} by harlettizer")
         }
-        _ => encoder.describe().to_string(),
+        _ => track.describe(),
     }
 }
 
@@ -354,7 +354,7 @@ pub(crate) fn harlettizer_in(
     let out = stream(job, Encoder::Hz);
     let log = job.master_dir().join(format!("harlettizer_{REVOICED}.log"));
 
-    let depth = fold_depth(job, &options, progress);
+    let depth = fold_depth(job, &options, None, progress);
 
     // The waveforms where they are, when this harlettizer reads them that
     // way; otherwise the CAF its header names.
@@ -420,11 +420,24 @@ pub(crate) fn harlettizer_in(
 /// The depth the elements an overlay mixes a voice into are rounded to:
 /// the original's, measured, unless the options already say it — they are
 /// the user's, and a flag given twice is an error rather than a preference.
-fn fold_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> {
+/// Never finer than `coded`, the depth of a lossless stream when it is known:
+/// harlettizer rounds no finer than it codes, and the record says what it did.
+fn fold_depth(
+    job: &Job,
+    options: &[String],
+    coded: Option<u32>,
+    progress: Progress,
+) -> Option<u32> {
     if options.iter().any(|o| o.starts_with("--fold-depth")) {
         return None;
     }
     let (bits, why) = depth::of_original(&job.extract_dir());
+    if let Some(coded) = coded.filter(|coded| *coded < bits) {
+        progress(Event::message(format!(
+            "mixed elements are rounded to the {coded} bits the stream is coded at"
+        )));
+        return Some(coded);
+    }
     progress(Event::message(match why {
         None => {
             format!("the original is mastered at {bits} bits; mixed elements are rounded to it")
@@ -435,15 +448,12 @@ fn fold_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> 
 }
 
 /// The depth a FLAC stream is coded at when nothing chose it: from the
-/// original's, as measured on its waveforms. `None` when the codec is not
-/// FLAC, when a depth was chosen (it is among `options` then), or when the
-/// original cannot tell — harlettizer then codes 24.
-fn flac_depth(job: &Job, options: &[String], progress: Progress) -> Option<u32> {
-    let manifest = &job.manifest;
-    if manifest.iamf_codec != IamfCodec::Flac
-        || manifest.iamf_bits.is_some()
-        || names_codec(&options.join(" "))
-    {
+/// original's, as measured on its waveforms. `None` when the track's codec
+/// is not FLAC, when a depth was chosen or the free options say what to code
+/// with (it is among `options` then), or when the original cannot tell —
+/// harlettizer then codes 24.
+fn flac_depth(job: &Job, track: Track, options: &[String], progress: Progress) -> Option<u32> {
+    if track.codec != Some(IamfCodec::Flac) || names_codec(&options.join(" ")) {
         return None;
     }
     match depth::measured(&job.extract_dir()) {
@@ -472,23 +482,34 @@ pub fn iamf(
     config: &Config,
     job: &Job,
     revoiced: &Revoiced,
-    encoder: Encoder,
+    track: Track,
     iamf_opts: &str,
     progress: Progress,
 ) -> Result<Encoded> {
+    let encoder = track.encoder;
     let program = tools::require(config, Tool::Harlettizer)?;
     let help = iamf_help(&program)?;
     iamf_mode(&program, &help, encoder)?;
     let options = split(iamf_opts)?;
-    let out = stream(job, encoder);
+    let taken = job.manifest.iamf_opts_of(track);
+    if taken != job.manifest.iamf_opts {
+        progress(Event::message(format!(
+            "of iamf_opts, {} takes `{taken}`: the rest is the other codec's",
+            track.describe()
+        )));
+    }
+    let out = stream(job, track);
     let log = job
         .master_dir()
-        .join(format!("harlettizer_{}_{REVOICED}.log", encoder.code()));
+        .join(format!("harlettizer_{}_{REVOICED}.log", track.code()));
+    let flac_bits = flac_depth(job, track, &options, progress);
     let depth = match encoder {
-        Encoder::Iamf => fold_depth(job, &options, progress),
+        Encoder::Iamf => {
+            let coded = flac_bits.or(Coded::of(iamf_opts).bits);
+            fold_depth(job, &options, coded, progress)
+        }
         _ => None,
     };
-    let flac_bits = flac_depth(job, &options, progress);
     let options: Vec<String> = depth
         .map(|bits| vec!["--fold-depth".to_string(), bits.to_string()])
         .unwrap_or_default()
@@ -530,11 +551,16 @@ pub fn iamf(
     let (said, result) = run_harlettizer(command, &log, progress, None)?;
     if let Err(e) = result {
         // The overlay's guards are the TrueHD overlay's, and say so the
-        // same way.
+        // same way. What to pass instead starts from the free options: the
+        // codec's own among them would leave a run of both codecs with one.
         let refusals = said.refusals();
         if encoder == Encoder::Iamf && !refusals.is_empty() {
             return Err(Error::msg(refused(
-                &refusals, encoder, iamf_opts, &out, &log,
+                &refusals,
+                encoder,
+                &job.manifest.iamf_opts,
+                &out,
+                &log,
             )));
         }
         return Err(said.failure(e, &log));
@@ -837,8 +863,8 @@ fn wrote(out: &Path) -> Result<()> {
 }
 
 /// Encode with Dee: the whole scene re-clustered into `clusters` elements
-/// — twelve, fourteen or sixteen, the nearest at or above what the
-/// original carried.
+/// — twelve, fourteen or sixteen, the nearest at or above the count given:
+/// the one chosen, or what the original carried.
 pub fn dee(
     config: &Config,
     job: &Job,
@@ -996,6 +1022,36 @@ fn declining(refusal: &str) -> Option<&'static str> {
     }
 }
 
+/// `options` as one argument to type in a terminal of this system, between
+/// double quotes where they do; their own quotes are then single ones, which
+/// [`split`] reads as well and every shell leaves alone there. `None` where
+/// no form is read alike by the two shells of Windows.
+fn typed(options: &str, windows: bool) -> Option<String> {
+    let word = |word: &String| match word.contains('\'') {
+        false if word.is_empty() || word.contains(|c: char| c.is_whitespace() || c == '"') => {
+            format!("'{word}'")
+        }
+        false => word.clone(),
+        true => join(std::slice::from_ref(word)),
+    };
+    let text = split(options).map_or(options.to_string(), |words| {
+        words.iter().map(word).collect::<Vec<_>>().join(" ")
+    });
+    let plain = match windows {
+        // PowerShell takes the typographic ones for quotes too; a backslash
+        // at the end would escape the closing one.
+        true => {
+            !text.contains(['"', '\u{201c}', '\u{201d}', '\u{201e}', '$', '`', '%'])
+                && !text.ends_with('\\')
+        }
+        false => !text.contains(['"', '$', '`', '\\', '!']),
+    };
+    if plain {
+        return Some(format!("\"{text}\""));
+    }
+    (!windows).then(|| crate::remote::quote(&text))
+}
+
 /// What a refused overlay tells the user: the encoder's own lines, where
 /// the stream it wrote anyway is, and what would get past each refusal.
 /// The TrueHD overlay (`encoder: hz`) and the IAMF one (`encoder: iamf`)
@@ -1023,21 +1079,18 @@ fn refused(refusals: &[&String], encoder: Encoder, in_use: &str, out: &Path, log
     if !flags.is_empty() {
         let mut options = in_use.trim().to_string();
         for flag in &flags {
-            if !options.contains(flag) {
-                if !options.is_empty() {
-                    options.push(' ');
-                }
-                options.push_str(&format!("{flag} 0"));
-            }
+            // In place of the bound the options set, if they do.
+            set_option(&mut options, flag, Some("0"));
         }
-        let option = if encoder.is_iamf() {
-            "--iamf-opts"
-        } else {
-            "--hz-opts"
+        let option = if encoder.is_iamf() { "iamf" } else { "hz" };
+        let how = match typed(&options, cfg!(windows)) {
+            Some(argument) => format!("--{option}-opts {argument}"),
+            // In the settings no shell reads them.
+            None => format!("{option}_opts, in the settings: {options}"),
         };
         text.push_str(&format!(
             "To accept it as it is, decline the bound that refused it — the separation is kept, \
-             only the encode runs again:\n  {option} \"{options}\"\n"
+             only the encode runs again:\n  {how}\n"
         ));
     }
     if flags.len() < refusals.len() {
@@ -1210,6 +1263,16 @@ fn iamf_summary(said: &[String]) -> String {
     parts.join("; ")
 }
 
+/// The depth a lossless IAMF stream was coded at, from its summary, where
+/// harlettizer says it: `FLAC 16-bit`.
+pub(crate) fn coded_depth(summary: &str) -> Option<u32> {
+    summary
+        .split("; ")
+        .filter_map(|part| part.strip_suffix("-bit")?.rsplit_once(' '))
+        .find(|(codec, _)| ["FLAC", "LPCM"].contains(codec))
+        .and_then(|(_, bits)| bits.parse().ok())
+}
+
 /// What a rendered encode says of itself, in one line: how it was coded —
 /// the rate, or the layers — and for joint object coding how many objects
 /// carry the scene and what was folded into them; then the loudness, and
@@ -1280,6 +1343,16 @@ fn describe(command: &Command) -> String {
         .map(|part| quote(&part.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether two option strings hand the encoder the same words, however they
+/// are spaced and quoted.
+pub(crate) fn same_options(a: &str, b: &str) -> bool {
+    a == b
+        || match (split(a), split(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
 }
 
 /// Split an option string as a shell would at its simplest: on whitespace,
@@ -1459,6 +1532,18 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("no option declines"), "{said}");
+        // A bound the options set themselves is the one declined.
+        let said = refused(
+            &[&cost],
+            Encoder::Hz,
+            "--overlay-cost 0.6 --overlay-report 'a file'",
+            Path::new("/job/vf.thd"),
+            Path::new("/job/log"),
+        );
+        assert!(
+            said.contains(r#"--hz-opts "--overlay-cost 0 --overlay-report 'a file'""#),
+            "{said}"
+        );
         let stranded = "error: overlay: 40 source-blocks (6.0 %) were audible with no element to carry them at all".to_string();
         assert_eq!(declining(&stranded), None);
         let said = refused(
@@ -1473,6 +1558,49 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("--hz-opts"), "{said}");
+    }
+
+    /// The options to type again reach the command as they are.
+    #[test]
+    fn options_to_type_again_come_through_the_shell() {
+        // Read alike by sh, cmd and PowerShell.
+        for (options, expected) in [
+            ("--overlay-cost 0", r#""--overlay-cost 0""#),
+            (
+                r#"--r "a file.json" --s ''"#,
+                r#""--r 'a file.json' --s ''""#,
+            ),
+        ] {
+            for windows in [false, true] {
+                assert_eq!(typed(options, windows).as_deref(), Some(expected));
+            }
+        }
+        assert_eq!(
+            typed(r#"--r "C:\a b\r.json""#, true).as_deref(),
+            Some(r#""--r 'C:\a b\r.json'""#)
+        );
+        // What one of the two Windows has would not hand over as it is.
+        for options in [
+            r#"--r "today's report.json""#,
+            r"--r $HOME\r.json",
+            r"--r %TEMP%\r.json",
+            r"--r C:\dir\",
+        ] {
+            assert_eq!(typed(options, true), None, "{options}");
+        }
+        #[cfg(unix)]
+        for options in [
+            "--overlay-cost 0",
+            r#"--overlay-report "today's report.json" --overlay-cost 0"#,
+            r#"--overlay-report 'a "file"'"#,
+            r"--overlay-report $HOME/`x`\\y!z",
+        ] {
+            let command = format!("printf %s {}", typed(options, false).unwrap());
+            let said = Command::new("sh").arg("-c").arg(&command).output().unwrap();
+            assert!(said.status.success(), "{command}");
+            let read = String::from_utf8_lossy(&said.stdout).into_owned();
+            assert_eq!(split(&read).unwrap(), split(options).unwrap());
+        }
     }
 
     #[test]
@@ -1895,6 +2023,8 @@ mod tests {
             "12 bed channels, 11 objects, rendered to 7.1.4 on the room's cube; FLAC 24-bit; \
              -27.4 LKFS on 7.1.4, -25.9 LKFS on stereo"
         );
+        assert_eq!(coded_depth(&iamf_summary(&said)), Some(24));
+        assert_eq!(coded_depth("5 objects; Opus 64 kbit/s; -27.4 LKFS"), None);
         let mut clipped = said.clone();
         clipped.push("warning: the render clipped 3 samples".into());
         assert!(iamf_summary(&clipped).ends_with("; the render clipped 3 samples"));

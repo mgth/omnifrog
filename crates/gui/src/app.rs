@@ -1,5 +1,6 @@
 //! The window's state, and what loads in the background.
 
+use crate::edit::Edit;
 use crate::run::{Kind, Run};
 use crate::task::{self, Request};
 use egui::Ui;
@@ -10,7 +11,6 @@ use omnifrog_core::probe::{self, Media};
 use omnifrog_core::remote::{self, Agent, Verdict};
 use omnifrog_core::setup::{self, Device, Recommendation};
 use omnifrog_core::{pipeline, progress};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -63,11 +63,8 @@ pub struct App {
     pub config_detached: bool,
     /// The file as the window last read or wrote it.
     on_disk: Option<Config>,
-    /// The batch sizes being typed or dragged on the Setup tab, by device
-    /// ([`batch_size`]), and what each was before. The configuration follows
-    /// what is typed, so that whatever is clicked next has it; the file gets
-    /// only what is entered.
-    pub batch_edits: BTreeMap<usize, u32>,
+    /// The setting being typed or dragged, if one is.
+    pub edit: Option<Edit>,
     /// Whether `background` runs its work; off in the tests.
     background_work: bool,
     pub catalogue: Option<Catalogue>,
@@ -102,15 +99,6 @@ pub struct App {
     loaded_tx: Sender<Loaded>,
     loaded_rx: Receiver<Loaded>,
     ctx: egui::Context,
-}
-
-/// The batch size of a device: this machine is 0, then the remotes in their
-/// order.
-pub fn batch_size(config: &mut Config, device: usize) -> Option<&mut u32> {
-    match device.checked_sub(1) {
-        None => Some(&mut config.inference.batch_size),
-        Some(n) => config.remotes.get_mut(n).map(|r| &mut r.batch_size),
-    }
 }
 
 impl App {
@@ -157,7 +145,7 @@ impl App {
             config_error,
             config_detached,
             on_disk,
-            batch_edits: BTreeMap::new(),
+            edit: None,
             catalogue,
             device: None,
             checks: None,
@@ -299,18 +287,18 @@ impl App {
         });
     }
 
-    /// The Setup tab was left with batch sizes typed and not yet entered:
-    /// they are in the configuration as typed, and `true` if that is to be
-    /// written.
-    pub fn batch_edits_left(&mut self) -> bool {
-        if self.tab == Tab::Setup {
+    /// The tab `drawn` was left with a setting typed and not yet entered,
+    /// or the field went away with the tab still there, or the window is
+    /// closing: it is in the configuration as typed, and `true` if that is
+    /// to be written.
+    pub fn edit_left(&mut self, drawn: Tab, ctx: &egui::Context) -> bool {
+        let there = self.tab == drawn && self.edit.as_ref().is_none_or(|edit| edit.is_drawn(ctx));
+        if there && !ctx.input(|i| i.viewport().close_requested()) {
             return false;
         }
-        std::mem::take(&mut self.batch_edits)
-            .into_iter()
-            .any(|(device, before)| {
-                batch_size(&mut self.config, device).is_some_and(|value| *value != before)
-            })
+        self.edit
+            .take()
+            .is_some_and(|edit| edit.changed(&self.config))
     }
 
     /// Write the configuration, and check again what depends on it. Not
@@ -366,6 +354,7 @@ impl App {
     /// tracks as they were chosen.
     fn adopt_config(&mut self, config: Config) {
         let old = std::mem::replace(&mut self.config, config);
+        self.edit = None;
         self.on_disk = Some(self.config.clone());
         self.config_error = None;
         self.config_detached = false;
@@ -614,6 +603,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.drain();
+        let tab = self.tab;
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw
                 .dropped_files
@@ -657,7 +647,7 @@ impl eframe::App for App {
                     Tab::Setup => crate::view_setup::ui(self, ui),
                 });
         });
-        if self.batch_edits_left() {
+        if self.edit_left(tab, ui.ctx()) {
             self.save_config();
         }
     }

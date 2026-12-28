@@ -81,12 +81,14 @@ would rather not type it:
   only a run that has a stream to make with it is refused, before anything of it starts.
 - **Film.** Choose or drop a file: its audio tracks, the original and the dub preselected as
   `dub` would take them (a scene only as the original, a channel track only as the dub); `.mka`
-  or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, E-AC-3 with
-  joint object coding, DTS:X, IAMF
-  — the voices panned onto the objects, on the bed, or a track of each — with its options: a switch each, and the
-  run writes a track for every one that is on; kept in the configuration, as `encoder` and
-  `iamf_opts`), the voices' offset,
-  the duplicates, where the track goes, start over. `omnifrog-gui FILM.mkv` opens with it.
+  or `.mkv`, a trial of the first N seconds, the formats (TrueHD by harlettizer or by Dee, E-AC-3
+  with joint object coding, DTS:X, IAMF — the voices panned onto the objects or on the bed, or a
+  track of each): a switch each, and the run writes a track for every one that is on; kept in the
+  configuration, as `encoder`. Each format that is on has a block of settings: the bitrate of
+  E-AC-3, IAMF's codecs, what TrueHD, DTS:X and the rest may be asked for. A control there writes
+  its option into the format's own `…_opts`, shown at the end of the block, where any other option
+  can be typed. Then the voices' offset, the duplicates, where the track goes, start over.
+  `omnifrog-gui FILM.mkv` opens with it.
 - **Progress.** The six steps, each with the time it took once it is done (those an earlier run
   did are marked as such, with the time that run recorded), the current step's bar with an estimate
   of the time left, a bar of its own for a step already under way beside it (the separation of the
@@ -154,9 +156,19 @@ voices the master step appended:
   harlettizer iamf <job>/3.master/vf.atmos --objects --voices-to-bed K --out <job>/3.master/vf-bed.mka --progress [--mono-prefix <job>/3.master/wave] <iamf_opts>
   ```
 
+`iamf_codec` (or `--iamf-codec`) says what either is coded with: `flac`, lossless, at `iamf_bits` or
+the original's depth; `opus`, lossy, at `iamf_bitrate` kbit/s a channel; or both, `[flac, opus]`
+(`--iamf-codec flac,opus`), a track of each from the one run. The Opus stream is
+`3.master/vf-opus.mka` (`vf-bed-opus.mka`), its output `…-iamf-opus64.mka`, and with both in one film
+the tracks are named `IAMF Français (FLAC)` and `IAMF Français (Opus)`.
+
 Both take `iamf_opts` (or `--iamf-opts "…"` on `dub`) as it is, after their own flags: `--codec
 flac|lpcm|opus` (FLAC by default, lossless), `--bitrate <kbit/s a channel>` for Opus, `--bits 16|24`,
-and for `iamf` the overlay's guards. Few decoders read IAMF v2.0 objects yet. Each needs a harlettizer
+and for `iamf` the overlay's guards. A codec, a bitrate or a depth given there takes the place of the
+settings above, and there is then one track, whose files and tags say what it is
+really coded with; a bitrate alone is Opus's. With both codecs, each is handed what it takes: `--opus-batch`
+goes to the Opus alone, and a `--frame-size` Opus has not (it has 480, 960, 1920 and 2880) to the
+FLAC alone. Few decoders read IAMF v2.0 objects yet. Each needs a harlettizer
 whose `iamf` writes Matroska and has its flag (`--overlay`, `--voices-to-bed`); one that has not is
 refused before the run starts, and `doctor` says which modes the configured one has. The track's
 `OMNIFROG_MANIFEST` records the mode as its `encoder`. Changing the encoder — from one IAMF mode to
@@ -194,6 +206,10 @@ original to fit sixteen elements, and neither keeps the original's stream untouc
   ```
   harlettizer dts <job>/3.master/vf.atmos --out <job>/3.master/vf-dts.mka --progress [--mono-prefix <job>/3.master/wave] <dts_opts>
   ```
+
+At a rate other than 768, the output of `joc` says it, `…-joc-640.mka`: a track at another rate is
+written beside the first, not over it. Without a `--bitrate` harlettizer codes 448, and the output is
+`…-joc-448.mka`.
 
 Each needs a harlettizer that has the command (`ac3` with `--joc`, `dts`); one that has not is
 refused before the run starts, and `doctor` says which it found. Auro-3D is not among them:
@@ -243,6 +259,7 @@ omnifrog bench-vram ELEMENT.wav       device memory and time of the separation u
 omnifrog remotes                      whether each machine of `remotes` can take separation passes
 omnifrog dub FILE [--vo N] [--vf N] [--mkv] [--encoder hz|dee|joc|dtsx|iamf|iamf-bed[,…]] [--seconds N]
                      [--gain-db X] [--hz-opts "…"] [--joc-opts "…"] [--dts-opts "…"] [--iamf-opts "…"]
+                     [--iamf-codec flac|opus|flac,opus] [--iamf-bitrate N] [--iamf-bits source|16|24] [--dee-elements 12|14|16]
                      [--pairs LIST] [--no-cancel-duplicates]
                      [--out DIR] [--work DIR] [--restart] [--json]
                                          re-voice a film
@@ -454,7 +471,11 @@ encoder: hz                      # hz | dee | joc (E-AC-3 with joint object codi
 hz_opts: "--presentations"
 joc_opts: "--bitrate 768"        # `harlettizer ac3 --eac3 --joc`'s options
 dts_opts: ""                     # `harlettizer dts`'s options; empty = the DTS:X standard profile
-iamf_opts: ""                    # `harlettizer iamf`'s options, either mode; empty = FLAC, lossless
+iamf_opts: ""                    # `harlettizer iamf`'s options, either mode
+iamf_codec: flac                 # flac (lossless) | opus (lossy); or both, a track each: [flac, opus]
+iamf_bitrate: 64                 # Opus only: kbit/s a channel
+iamf_bits: 24                    # FLAC only: 16 | 24; left out, by the original's depth
+dee_elements: 16                 # Dee only: 12 | 14 | 16; left out, as many as the original has
 pairs: { original: false, dub: false, centre_twice: false }
 cancel_duplicates: true          # the dub's voices on the original's clock, the original's M&E taken out of them
 inference: { engine: pymss, overlap: 25, block_seconds: 300, batch_size: 1 }   # see below

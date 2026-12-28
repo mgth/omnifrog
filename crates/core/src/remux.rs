@@ -36,7 +36,7 @@
 //! and renamed when mkvmerge is done, so a file under its real name is whole:
 //! a stopped remux does not leave half a track for a library to find.
 
-use crate::config::{Config, Encoder, Encoders};
+use crate::config::{Config, Encoder, Track};
 use crate::job::TrackRef;
 use crate::progress::{Event, Progress};
 use crate::run::{self, Stream};
@@ -60,16 +60,24 @@ pub fn track_name(encoder: Encoder) -> &'static str {
     }
 }
 
-/// The names of a run's tracks, in its encoders' order: [`track_name`], and
-/// who encoded it when the two TrueHD encoders both did — two tracks of one
-/// film are not told apart by the same name.
-pub fn track_names(encoders: &Encoders, dts_opts: &str) -> Vec<String> {
-    let both = encoders.contains(Encoder::Hz) && encoders.contains(Encoder::Dee);
-    encoders
+/// The names of a run's tracks, in their order: [`track_name`], and who
+/// encoded it when the two TrueHD encoders both did, or the codec when an
+/// IAMF is written in both — two tracks of one film are not told apart by
+/// the same name.
+pub fn track_names(tracks: &[Track], dts_opts: &str) -> Vec<String> {
+    let has = |encoder| tracks.iter().any(|track| track.encoder == encoder);
+    let both = has(Encoder::Hz) && has(Encoder::Dee);
+    let codecs = tracks
         .iter()
-        .map(|encoder| match encoder {
-            Encoder::Hz if both => format!("{} (harlettizer)", track_name(encoder)),
-            Encoder::Dee if both => format!("{} (Dee)", track_name(encoder)),
+        .any(|a| tracks.iter().any(|b| a.encoder == b.encoder && a != b));
+    tracks
+        .iter()
+        .map(|track| match track.encoder {
+            Encoder::Iamf | Encoder::IamfBed if codecs && let Some(codec) = track.codec => {
+                format!("{} ({})", track_name(track.encoder), codec.label())
+            }
+            Encoder::Hz if both => format!("{} (harlettizer)", track_name(track.encoder)),
+            Encoder::Dee if both => format!("{} (Dee)", track_name(track.encoder)),
             // A layout of the user's own is DTS-HD Master Audio without
             // the extension, and the track does not claim it.
             Encoder::Dtsx if !crate::encode::dts_is_x(dts_opts) => "DTS-HD MA Français".into(),
@@ -439,7 +447,7 @@ mod tests {
         original.start = 2.0;
         let mut dub = track("DTS", 6, None);
         dub.index = 3;
-        let names = track_names(&"hz,iamf".parse().unwrap(), "");
+        let names = track_names(&tracks("hz,iamf", "flac"), "");
         assert_eq!(names, ["Atmos Français", "IAMF Français"]);
         let tracks = [
             NewTrack {
@@ -487,25 +495,42 @@ mod tests {
         assert_eq!(args[at("--audio-tracks") + 1], "1,3");
     }
 
+    fn tracks(encoders: &str, codecs: &str) -> Vec<Track> {
+        Track::of(&encoders.parse().unwrap(), &codecs.parse().unwrap(), "")
+    }
+
+    #[test]
+    fn an_iamf_in_both_codecs_says_which_is_which() {
+        assert_eq!(
+            track_names(&tracks("hz,iamf", "flac,opus"), ""),
+            [
+                "Atmos Français",
+                "IAMF Français (FLAC)",
+                "IAMF Français (Opus)"
+            ]
+        );
+        assert_eq!(track_names(&tracks("iamf", "opus"), ""), ["IAMF Français"]);
+    }
+
     #[test]
     fn two_truehd_tracks_say_who_encoded_them() {
         assert_eq!(
-            track_names(&"hz,dee,iamf-bed".parse().unwrap(), ""),
+            track_names(&tracks("hz,dee,iamf-bed", "flac"), ""),
             [
                 "Atmos Français (harlettizer)",
                 "Atmos Français (Dee)",
                 "IAMF Français (voices on the bed)"
             ]
         );
-        assert_eq!(track_names(&Encoder::Dee.into(), ""), ["Atmos Français"]);
+        assert_eq!(track_names(&tracks("dee", "flac"), ""), ["Atmos Français"]);
         // Without the 7.1.4 there is no DTS:X to name.
         assert_eq!(
-            track_names(&"hz,dtsx".parse().unwrap(), "--layout 7.1"),
+            track_names(&tracks("hz,dtsx", "flac"), "--layout 7.1"),
             ["Atmos Français", "DTS-HD MA Français"]
         );
         // The lossy Atmos never shares the TrueHD one's name.
         assert_eq!(
-            track_names(&"hz,joc,dtsx".parse().unwrap(), ""),
+            track_names(&tracks("hz,joc,dtsx", "flac"), ""),
             [
                 "Atmos Français",
                 "Atmos Français (E-AC-3)",

@@ -10,9 +10,11 @@
 
 mod app;
 mod child;
+mod edit;
 mod run;
 mod task;
 mod view_film;
+mod view_formats;
 mod view_setup;
 
 fn main() -> std::process::ExitCode {
