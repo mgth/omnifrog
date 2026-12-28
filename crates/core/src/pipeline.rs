@@ -167,6 +167,21 @@ fn run_one(
     result
 }
 
+/// An encode that failed for `why`, and what the next run has to do to use
+/// what was separated in `dir`: one that starts over, as this one was asked
+/// to (`restarted`), would begin at the extraction.
+fn encode_failed(why: &Error, dir: &Path, restarted: bool) -> Error {
+    let over = match restarted {
+        true => " without starting over (--restart)",
+        false => "",
+    };
+    Error::msg(format!(
+        "{why}\nWhat was separated is kept in {}. Run the film again{over}, with other options if \
+         those were refused, and it starts at the encode.",
+        dir.display()
+    ))
+}
+
 fn run_logged(
     config: &Config,
     options: &Options,
@@ -597,13 +612,7 @@ fn run_logged(
                 {
                     series.batch.release();
                 }
-                encoded.map_err(|why| {
-                    Error::msg(format!(
-                        "{why}\nWhat was separated is kept in {}. Run the film again, with other \
-                         options if those were refused, and it starts at the encode.",
-                        job.dir.display()
-                    ))
-                })?;
+                encoded.map_err(|why| encode_failed(&why, &job.dir, options.restart))?;
             }
             Step::Remux => {
                 announce(step, progress);
@@ -3313,6 +3322,10 @@ echo stream > "$2""#,
         let why = run(&fakes.config, &film, &|_| {}).unwrap_err().to_string();
         assert!(why.contains("What was separated is kept in"), "{why}");
         assert!(why.contains(&job.dir.display().to_string()), "{why}");
+        assert!(!why.contains("--restart"), "{why}");
+        // Asked to start over once more, the next run would not start there.
+        let over = encode_failed(&Error::msg("no"), &job.dir, true).to_string();
+        assert!(over.contains("without starting over (--restart)"), "{over}");
         fakes.config.iamf_opts = "--dialnorm -9".into();
         let done = run(&fakes.config, &film, &|_| {}).unwrap();
         assert_eq!(done.resumed_at, Some(Step::Encode));

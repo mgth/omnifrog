@@ -359,7 +359,8 @@ answer within five seconds, or whose answer is neither, is said in a warning, an
 
 What harlettizer checks once it has read the master is only found out at the encode: a `--drc` out of
 the stream's range, a `--bitrate` too low for an E-AC-3. The run then fails, and says where what it
-separated is kept: run the film again with other options, and it starts at the encode.
+separated is kept: run the film again with other options, and without starting over (`--restart`),
+and it starts at the encode.
 
 The models are stereo and the elements mono: by default each element is separated alone, written on
 both sides. `--pairs` (or `pairs:` in the configuration) hands the model two at once, which halves

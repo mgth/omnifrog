@@ -130,10 +130,55 @@ pub struct Answer {
     pub stderr: String,
 }
 
+/// The leader of the process group a question is asked in, which stops that
+/// group once nobody holds its input any more: told to, or because this
+/// process is gone, however it went. A worker the window stops takes its own
+/// group with it, and what it asked is not in that one.
+#[cfg(unix)]
+struct Keeper(Child);
+
+#[cfg(unix)]
+impl Keeper {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        Command::new("/bin/sh")
+            .args(["-c", "read -r _; kill -s KILL 0"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+    }
+
+    /// Its group's number, nobody else's for as long as it is there.
+    fn group(&self) -> i32 {
+        self.0.id() as i32
+    }
+
+    /// Stop its group, itself included.
+    fn stop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Keeper {
+    /// Nothing left to keep: it goes alone.
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A program that was asked something, and whatever it started in turn, to
-/// be stopped together: a process group of its own, or a job on Windows.
+/// be stopped together, by this process or by its end: a process group of
+/// its own, or a job on Windows.
 struct Asked {
     child: Child,
+    #[cfg(unix)]
+    keeper: Keeper,
     /// `None`: Windows made none, and only the program is stopped.
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
@@ -142,9 +187,11 @@ struct Asked {
 impl Asked {
     fn spawn(command: &mut Command) -> std::io::Result<Self> {
         #[cfg(unix)]
+        let keeper = Keeper::new()?;
+        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            command.process_group(0);
+            command.process_group(keeper.group());
         }
         // Begun only once it is in its job: what it starts is in it too,
         // however soon.
@@ -168,6 +215,8 @@ impl Asked {
         }
         Ok(Self {
             child,
+            #[cfg(unix)]
+            keeper,
             #[cfg(windows)]
             job,
         })
@@ -218,6 +267,31 @@ impl Asked {
         Err(Error::other("its first thread was not found"))
     }
 
+    /// Whether what is in `job` is stopped once its last handle closes:
+    /// this one, dropped or gone with this process.
+    #[cfg(windows)]
+    fn ends_with_us(job: &std::os::windows::io::OwnedHandle, it_does: bool) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY: a plain Win32 call on a job the caller owns, with a zeroed
+        // structure of the size it is said to have.
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            if it_does {
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+    }
+
     /// A job with `child` in it. What a program starts is in its job too.
     #[cfg(windows)]
     fn job_of(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
@@ -231,15 +305,21 @@ impl Asked {
                 return None;
             }
             let job = OwnedHandle::from_raw_handle(job);
+            Self::ends_with_us(&job, true);
             (AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0)
                 .then_some(job)
         }
     }
 
-    /// Its status, if it ends before `until`.
+    /// Its status, if it ends before `until`. What it left running without
+    /// its outputs is then nobody's business here.
     fn ended(&mut self, until: Instant) -> std::io::Result<Option<ExitStatus>> {
         loop {
             if let Some(status) = self.child.try_wait()? {
+                #[cfg(windows)]
+                if let Some(job) = &self.job {
+                    Self::ends_with_us(job, false);
+                }
                 return Ok(Some(status));
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -250,14 +330,10 @@ impl Asked {
         }
     }
 
-    /// Stop it and what it started. It must not have been waited for: until
-    /// then its number, which is its group's, is nobody else's.
+    /// Stop it and what it started.
     fn stop(mut self) {
         #[cfg(unix)]
-        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
-            // SAFETY: a plain system call, on the group made for the child.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-        }
+        self.keeper.stop();
         #[cfg(windows)]
         if let Some(job) = &self.job {
             use std::os::windows::io::AsRawHandle;
@@ -666,9 +742,16 @@ mod tests {
         };
         if let Ok(role) = std::env::var(ROLE) {
             let beats = std::path::PathBuf::from(std::env::var_os(BEATS).unwrap());
-            if role == "asked" {
-                again("left", &beats).spawn().unwrap();
-                std::process::exit(0);
+            match &*role {
+                "asked" => {
+                    again("left", &beats).spawn().unwrap();
+                    std::process::exit(0);
+                }
+                "asks" => {
+                    let _ = answer(again("asked", &beats), Duration::from_secs(60));
+                    std::process::exit(0);
+                }
+                _ => {}
             }
             for beat in 0..600 {
                 std::fs::write(&beats, beat.to_string()).unwrap();
@@ -676,7 +759,10 @@ mod tests {
             }
             std::process::exit(0);
         }
-        let dir = std::env::temp_dir().join(format!("omnifrog-asked-{}", std::process::id()));
+        // Of this run alone: Wine gives the next one the same number, and
+        // what a failed run left would pass for its own.
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("omnifrog-asked-{now}"));
         std::fs::create_dir_all(&dir).unwrap();
         let (left, apart) = (dir.join("left"), dir.join("apart"));
         let mut other = again("left", &apart)
@@ -692,6 +778,24 @@ mod tests {
         let last = std::fs::read_to_string(&left).expect("it was started");
         thread::sleep(Duration::from_millis(500));
         assert_eq!(std::fs::read_to_string(&left).unwrap(), last);
+        assert!(other.try_wait().unwrap().is_none());
+        // Nor does it outlive the program that asked, killed meanwhile.
+        let orphan = dir.join("orphan");
+        let mut asks = again("asks", &orphan)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !orphan.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        asks.kill().unwrap();
+        asks.wait().unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let last = std::fs::read_to_string(&orphan).expect("it was started");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(std::fs::read_to_string(&orphan).unwrap(), last);
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
         other.wait().unwrap();
