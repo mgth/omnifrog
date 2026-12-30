@@ -15,8 +15,7 @@ use crate::pipeline::{signature_dub, signature_original};
 use crate::{Error, Result, encode, tags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -334,7 +333,8 @@ fn separated_with(state: &Option<SeparateState>, run: Inference) -> String {
 /// that was looked at, and was agreed to or made as this one was in the end
 /// (`manifest`): stems that were kept, or had to be made again, are known
 /// only then. Any other is left, and the next version that is free is taken.
-/// That name is taken before it is written to, so that no other run can.
+/// The whole file gets that name at once, as a link does only where there is
+/// none: no other run's is written over, and nobody sees an empty one.
 pub(crate) fn put(
     config: &Config,
     finished: &Path,
@@ -357,19 +357,15 @@ pub(crate) fn put(
     let mut version = place.version;
     loop {
         let output = path(version);
-        let free = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output);
-        match free.map(drop) {
-            Ok(()) => {
-                return moved(&output).map(|()| version).inspect_err(|_| {
-                    let _ = fs::remove_file(&output);
-                });
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => version += 1,
-            Err(e) => return Err(Error::io(&output, e)),
+        if fs::hard_link(finished, &output).is_ok() {
+            let _ = fs::remove_file(finished);
+            return Ok(version);
         }
+        // Free all the same: not every file system has links.
+        if !output.exists() {
+            return moved(&output).map(|()| version);
+        }
+        version += 1;
     }
 }
 
@@ -377,6 +373,44 @@ pub(crate) fn put(
 mod tests {
     use super::*;
     use crate::job::tests::manifest;
+
+    /// Whoever looks at a new track sees all of it, and one that is there
+    /// already is left.
+    #[test]
+    fn a_new_track_has_its_name_only_once_it_is_whole() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-put-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let give = |n: u32, version: u32| {
+            let finished = dir.join(format!("finished {n}"));
+            let place = Place {
+                usual: dir.join(format!("film {n}.mka")),
+                version: 1,
+                over: None,
+                agreed: false,
+                other: None,
+            };
+            fs::write(&finished, "whole").unwrap();
+            let given = put(&Config::default(), &finished, &place, &manifest(), 0).unwrap();
+            assert_eq!(given, version);
+        };
+        std::thread::scope(|scope| {
+            let writing = scope.spawn(|| (0..500).for_each(|n| give(n, 1)));
+            let mut n = 0;
+            while !writing.is_finished() {
+                match fs::metadata(dir.join(format!("film {n}.mka"))) {
+                    Ok(file) => {
+                        assert_ne!(file.len(), 0, "film {n}");
+                        n += 1;
+                    }
+                    Err(_) => std::hint::spin_loop(),
+                }
+            }
+        });
+        give(0, 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 501);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// The same two overlaps on other elements are another track; the size
     /// of a batch is not.
