@@ -4350,7 +4350,10 @@ mod tests {
             shared.hand_on(1, &dub.machines[0]);
             shared
         };
-        step(&dub).fail(0, Error::msg("the disk is full"));
+        let failed = step(&dub);
+        failed.fail(0, Error::msg("the disk is full"));
+        // Nor does the remote go on with the next channel it began.
+        failed.begin(1, 0);
         assert!(stop.raised());
         assert!(!step(&dub).stop(1).raised());
     }

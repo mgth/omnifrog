@@ -1062,7 +1062,10 @@ impl Shared {
             patience: self.stall,
         });
         queue.stop_once_written[device] = false;
-        self.stops[device].lower();
+        // A step that failed stops what a remote goes on to finish too.
+        if queue.failed.is_none() {
+            self.stops[device].lower();
+        }
         Took {
             pass,
             number: queue.numbers[pass],
