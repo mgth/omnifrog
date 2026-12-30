@@ -361,7 +361,8 @@ fn formats(app: &mut App, ui: &mut Ui) {
             },
         );
         let judged = app.judged();
-        view_formats::ui(ui, &mut app.config, &judged, app.gpus.as_ref());
+        let gpus = app.gpus();
+        view_formats::ui(ui, &mut app.config, &judged, gpus.as_ref());
     });
     if settle(ui, &mut app.edit, drawn, &mut app.config) {
         app.save_config();
@@ -883,10 +884,13 @@ pub(crate) mod tests {
         app.config.encoders = "hz".parse().unwrap();
         app.config.hz_opts = "--gpu cuda".into();
         let mut bar = |cards| {
-            app.gpus = Some(Gpus {
-                built: Some(vec![Mode::Cuda]),
-                cards,
-            });
+            app.gpus = Some((
+                None,
+                Gpus {
+                    built: Some(vec![Mode::Cuda]),
+                    cards,
+                },
+            ));
             assert_eq!(why_not(&app), None);
             texts(1040.0, |ui| start_bar(&mut app, ui)).join("\n")
         };
@@ -909,10 +913,13 @@ pub(crate) mod tests {
             app.config.iamf_codecs = "flac,opus".parse().unwrap();
             app.config.iamf_bitrate = 256;
             // The GPU of the options is not to be had, which the row says.
-            app.gpus = Some(omnifrog_core::gpu::Gpus {
-                built: Some(vec![omnifrog_core::gpu::Mode::Hip]),
-                cards: vec![omnifrog_core::gpu::Mode::Hip],
-            });
+            app.gpus = Some((
+                None,
+                omnifrog_core::gpu::Gpus {
+                    built: Some(vec![omnifrog_core::gpu::Mode::Hip]),
+                    cards: vec![omnifrog_core::gpu::Mode::Hip],
+                },
+            ));
             let before = app.config.clone();
             let texts = texts(380.0, |ui| {
                 crate::view_formats::tests::unfold(ui.ctx());
@@ -1003,10 +1010,13 @@ pub(crate) mod tests {
             // Before the GPUs are known, with none, and with one.
             app.gpus = (n > 0).then(|| {
                 let modes = vec![omnifrog_core::gpu::Mode::Hip; n - 1];
-                omnifrog_core::gpu::Gpus {
-                    built: Some(modes.clone()),
-                    cards: modes,
-                }
+                (
+                    None,
+                    omnifrog_core::gpu::Gpus {
+                        built: Some(modes.clone()),
+                        cards: modes,
+                    },
+                )
             });
             (app.form.seconds, app.form.start) = (seconds, start);
             app.config.iamf_opts = match n {

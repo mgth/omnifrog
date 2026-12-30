@@ -35,9 +35,9 @@ pub fn reload_label() -> String {
 pub enum Loaded {
     Device(Device, Recommendation),
     Checks(Vec<Check>),
-    /// What harlettizer can compute on, here.
-    /// The answer to the question of that number.
-    Gpus(u64, Gpus),
+    /// What harlettizer can compute on, here: the answer to the question of
+    /// that number, on the one the configuration named.
+    Gpus(u64, Option<PathBuf>, Gpus),
     /// Each remote of the configuration, by host, as it answered, and
     /// where ssh found the agent for them.
     Remotes(Vec<(String, Verdict)>, Agent),
@@ -96,9 +96,9 @@ pub struct App {
     judging_past: bool,
     pub checks: Option<Vec<Check>>,
     pub checking: bool,
-    /// What the harlettizer of the configuration can compute on; `None`
-    /// until it is known, a moment after the window is there.
-    pub gpus: Option<Gpus>,
+    /// What a harlettizer can compute on, and which one the configuration
+    /// named then ([`Self::gpus`]).
+    pub gpus: Option<(Option<PathBuf>, Gpus)>,
     /// The latest question's number.
     gpus_id: u64,
     /// Checks asked for while others ran, on a configuration since
@@ -248,7 +248,10 @@ impl App {
         self.gpus_id += 1;
         let id = self.gpus_id;
         let config = self.config.clone();
-        self.background(move || Loaded::Gpus(id, Gpus::here(&config)));
+        self.background(move || {
+            let gpus = Gpus::here(&config);
+            Loaded::Gpus(id, config.tools.harlettizer, gpus)
+        });
         let config = self.config.clone();
         self.background(move || Loaded::Checks(doctor::run(&config)));
     }
@@ -492,11 +495,19 @@ impl App {
             .filter(|c| c.status == Status::Missing && !c.is_setting())
     }
 
+    /// What the harlettizer of the configuration can compute on; `None`
+    /// until it is known, a moment after the window is there or another one
+    /// is chosen.
+    pub fn gpus(&self) -> Option<Gpus> {
+        let (of, gpus) = self.gpus.as_ref()?;
+        (*of == self.config.tools.harlettizer).then(|| gpus.clone())
+    }
+
     /// Why a format that is on cannot compute on the GPU it is told to. A
     /// run that has a stream of it to make is refused, which the pipeline
     /// knows: like a missing encoder, it does not hold a run back here.
     pub fn gpu_refused(&self) -> Option<String> {
-        let gpus = self.gpus.as_ref()?;
+        let gpus = self.gpus()?;
         self.config
             .encoders
             .iter()
@@ -629,9 +640,9 @@ impl App {
         while let Ok(loaded) = self.loaded_rx.try_recv() {
             match loaded {
                 Loaded::Device(device, advice) => self.device = Some((device, advice)),
-                Loaded::Gpus(id, gpus) => {
+                Loaded::Gpus(id, of, gpus) => {
                     if id == self.gpus_id {
-                        self.gpus = Some(gpus);
+                        self.gpus = Some((of, gpus));
                     }
                 }
                 Loaded::Remotes(remotes, agent) => {
@@ -1118,7 +1129,9 @@ mod tests {
             built: Some(vec![Mode::Hip]),
             cards: vec![Mode::Hip],
         };
-        app.loaded_tx.send(Loaded::Gpus(app.gpus_id, gpus)).unwrap();
+        app.loaded_tx
+            .send(Loaded::Gpus(app.gpus_id, None, gpus))
+            .unwrap();
         let check = Check {
             name: "joc gpu".into(),
             status: Status::Missing,
@@ -1153,10 +1166,24 @@ mod tests {
         app.drain();
         app.recheck();
         for (id, mode) in [(app.gpus_id, Mode::Hip), (first, Mode::Cuda)] {
-            app.loaded_tx.send(Loaded::Gpus(id, of(mode))).unwrap();
+            app.loaded_tx
+                .send(Loaded::Gpus(id, None, of(mode)))
+                .unwrap();
         }
         app.drain();
-        assert_eq!(app.gpus, Some(of(Mode::Hip)));
+        assert_eq!(app.gpus(), Some(of(Mode::Hip)));
+
+        // Another one is chosen, while checks run: what is known, and what
+        // they will answer, is of the one before.
+        app.recheck();
+        app.config.tools.harlettizer = Some("another".into());
+        assert_eq!(app.gpus(), None);
+        app.recheck();
+        assert!(app.recheck_pending);
+        let late = Loaded::Gpus(app.gpus_id, None, of(Mode::Cuda));
+        app.loaded_tx.send(late).unwrap();
+        app.drain();
+        assert_eq!(app.gpus(), None);
     }
 
     #[test]
