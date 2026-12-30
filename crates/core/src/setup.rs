@@ -11,6 +11,7 @@ use crate::tls::Tls;
 use crate::{Error, Result, download, run, tools};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The torch the working environments were built with.
 pub const TORCH_VERSION: &str = "2.10.0";
@@ -94,19 +95,52 @@ pub fn detect() -> Gpu {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Gpu::Mps;
     }
-    if nvidia_smi_lists_one() {
+    if !nvidia_smi().is_empty() {
         return Gpu::Cuda;
     }
     Gpu::Cpu
 }
 
-fn nvidia_smi_lists_one() -> bool {
-    let Some(smi) = tools::on_path("nvidia-smi") else {
-        return false;
+/// The id of each card `nvidia-smi` lists.
+fn nvidia_smi() -> Vec<String> {
+    tools::on_path("nvidia-smi")
+        .map(|smi| nvidia_smi_lists(&smi, Duration::from_secs(30)))
+        .unwrap_or_default()
+}
+
+/// None when it is not done `within` this time: it waits on the driver,
+/// which may no longer answer.
+fn nvidia_smi_lists(smi: &Path, within: Duration) -> Vec<String> {
+    let mut asked = run::command(smi);
+    asked.arg("-L");
+    let Ok(said) = run::answer(asked, within) else {
+        return Vec::new();
     };
-    let mut c = run::command(smi);
-    c.arg("-L");
-    run::output(c).is_ok_and(|s| s.contains("GPU"))
+    // `GPU 0: <name> (UUID: GPU-…)`; under it, those of a card cut in parts.
+    let id = |line: &str| {
+        let id = line.rsplit_once("UUID: ").map_or("", |(_, id)| id);
+        id.trim_end_matches([')', ' ']).to_string()
+    };
+    match said.status.success() {
+        true => said
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("GPU "))
+            .map(id)
+            .collect(),
+        false => Vec::new(),
+    }
+}
+
+/// The id of each card the driver lists itself, on Linux.
+fn nvidia_driver_lists() -> Vec<String> {
+    let of = |card: fs::DirEntry| {
+        let about = fs::read_to_string(card.path().join("information")).unwrap_or_default();
+        let id = about.lines().find_map(|l| l.strip_prefix("GPU UUID:"));
+        id.unwrap_or_default().trim().to_string()
+    };
+    let cards = fs::read_dir("/proc/driver/nvidia/gpus");
+    cards.into_iter().flatten().flatten().map(of).collect()
 }
 
 /// Whether this machine has an NVIDIA card a program started from here can
@@ -114,20 +148,36 @@ fn nvidia_smi_lists_one() -> bool {
 /// driver lists its cards itself on Linux, where `nvidia-smi` is a package
 /// of its own.
 pub fn has_nvidia() -> bool {
-    if hides_every_card(std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref()) {
-        return false;
+    let mut cards = nvidia_driver_lists();
+    if cards.is_empty() {
+        cards = nvidia_smi();
     }
-    fs::read_dir("/proc/driver/nvidia/gpus").is_ok_and(|mut cards| cards.next().is_some())
-        || nvidia_smi_lists_one()
+    shows_one(
+        &cards,
+        std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref(),
+    )
 }
 
-/// Whether `CUDA_VISIBLE_DEVICES` leaves nothing: the list ends at the first
-/// entry that names no card, `-1` by custom.
-fn hides_every_card(list: Option<&str>) -> bool {
-    list.is_some_and(|list| {
-        let first = list.split(',').next().unwrap_or_default().trim();
-        first.is_empty() || first.starts_with('-')
-    })
+/// Whether `list`, `CUDA_VISIBLE_DEVICES`, leaves one of `cards`, given by
+/// their ids. It ends at the first entry that names no card, `-1` by custom:
+/// the first one tells. An entry is an index or the start of an id, and the
+/// driver may write a card's id with `?` before it is first used.
+fn shows_one(cards: &[String], list: Option<&str>) -> bool {
+    let Some(list) = list else {
+        return !cards.is_empty();
+    };
+    let first = list.split(',').next().unwrap_or_default().trim();
+    if let Ok(index) = first.parse::<usize>() {
+        return index < cards.len();
+    }
+    match first.get(..4) {
+        // A part of a card, which is not listed among them.
+        Some("MIG-") => !cards.is_empty(),
+        Some("GPU-") => cards
+            .iter()
+            .any(|id| id.starts_with(first) || id.is_empty() || id.contains('?')),
+        _ => false,
+    }
 }
 
 /// The device the models will run on, as far as the machine says.
@@ -576,12 +626,33 @@ mod tests {
 
     #[test]
     fn a_list_that_names_no_card_hides_them_all() {
-        for list in ["", "-1", " -1,0"] {
-            assert!(hides_every_card(Some(list)), "{list}");
+        let cards = ["GPU-1234-5678".to_string()];
+        // The second and the last are cards that are no longer there.
+        for list in ["", "1", "-1", " -1,0", "none", "GPU-99"] {
+            assert!(!shows_one(&cards, Some(list)), "{list}");
         }
-        for list in [None, Some("0"), Some("1,-1"), Some("GPU-1234")] {
-            assert!(!hides_every_card(list), "{list:?}");
+        for list in [None, Some("0"), Some("0,7"), Some("GPU-12"), Some("MIG-1")] {
+            assert!(shows_one(&cards, list), "{list:?}");
+            assert!(!shows_one(&[], list), "{list:?}");
         }
+        let two = [cards[0].clone(), "GPU-????-????".into()];
+        assert!(shows_one(&two, Some("1")) && shows_one(&two, Some("GPU-99")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvidia_smi_is_not_waited_for_when_it_hangs() {
+        let tools = crate::fake::Tools::new("nvidia-smi");
+        let list = "echo 'GPU 0: A card (UUID: GPU-12-34)'\necho '  MIG 1g (UUID: MIG-5)'";
+        let ids = |name: &str, body: &str, within| {
+            nvidia_smi_lists(&tools.script(name, body), Duration::from_millis(within))
+        };
+        assert_eq!(ids("lists", list, 30_000), ["GPU-12-34"]);
+        assert!(ids("none", "echo No devices found.", 30_000).is_empty());
+        assert!(ids("fails", &format!("{list}\nexit 9"), 30_000).is_empty());
+        let started = std::time::Instant::now();
+        assert!(ids("hangs", &format!("{list}\nsleep 20"), 200).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

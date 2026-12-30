@@ -15,7 +15,7 @@
 //! tell is whether an AMD card is of the generation the build was made for:
 //! harlettizer says so itself, when it encodes.
 
-use crate::config::{Config, Encoder, option_value};
+use crate::config::{Config, Encoder, has_switch, option_value};
 use crate::{encode, run, tools};
 #[cfg(not(test))]
 use crate::{rocm, setup};
@@ -138,7 +138,7 @@ impl Gpus {
         let why = self.why_not(&name)?;
         let refused = format!(
             "{}: {FLAG} {name} cannot be used, {why}",
-            encoder.describe()
+            encode::described(encoder, options)
         );
         // Without a harlettizer the processor is no way out either.
         if self.built.is_none() {
@@ -149,8 +149,13 @@ impl Gpus {
             [] => String::new(),
             names => format!("choose {}, or ", names.join(" or ")),
         };
+        // It is refused without the other.
+        let out = match has_switch(options, "--gpu-verify") {
+            true => format!("{FLAG} and --gpu-verify"),
+            false => FLAG.to_string(),
+        };
         Some(format!(
-            "{refused}; {instead}leave {FLAG} out for the processor"
+            "{refused}; {instead}leave {out} out for the processor"
         ))
     }
 }
@@ -224,6 +229,15 @@ pub(crate) mod tests {
         assert_eq!(said(&amd, "--bitrate 768"), None);
         let why = said(&gpus(&[], &[Hip]), "--gpu=hip").unwrap();
         assert!(why.contains("built without hip; leave --gpu out"), "{why}");
+        let why = said(&amd, "--gpu cuda --gpu-verify").unwrap();
+        assert!(
+            why.ends_with("leave --gpu and --gpu-verify out for the processor"),
+            "{why}"
+        );
+        let why = amd
+            .refusal(Encoder::Dtsx, "--layout 5.1 --gpu cuda")
+            .unwrap();
+        assert!(why.starts_with("DTS-HD Master Audio 5.1"), "{why}");
         let why = said(&amd, "--gpu vulkan").unwrap();
         assert!(why.contains("no GPU mode called `vulkan`"), "{why}");
         let absent = Gpus {
