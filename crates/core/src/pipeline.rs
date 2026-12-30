@@ -270,8 +270,12 @@ fn pick_up(
 
 /// The tracks already there that `jobs` would write over and that were made
 /// with other settings, for whoever starts them to ask about first. Nothing
-/// is changed. A film that cannot be read is left for its run to say so.
+/// is changed. A film that cannot be read, or a series that is refused, is
+/// left for its run to say so.
 pub fn existing(config: &Config, jobs: &[Options]) -> Vec<Existing> {
+    if check_series(config, jobs).is_err() {
+        return Vec::new();
+    }
     let of = |options: &Options| -> Result<Vec<Existing>> {
         let media = probe::media(config, &options.source, &crate::progress::quiet)?;
         let catalogue = Catalogue::load()?;
@@ -3761,6 +3765,9 @@ echo ']}}'"#,
             }
             let found = existing(&fakes.config, std::slice::from_ref(&film));
             assert_eq!(found[0].why(), "its settings are not known");
+            // Nothing is asked for a series that is not going to run.
+            let twice = [film.clone(), film.clone()];
+            assert_eq!(existing(&fakes.config, &twice), []);
             // Another file was shown than this one.
             let mut shown = found;
             shown[0].path = versioned(&usual, 2);
