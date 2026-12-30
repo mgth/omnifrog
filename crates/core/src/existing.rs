@@ -10,7 +10,8 @@
 //! its tags again, whatever its number.
 
 use crate::config::{Config, Inference, Track};
-use crate::job::{Job, MadeWith, Manifest, SeparateState, Step, TrackRef, versioned};
+use crate::job::{Job, MadeWith, Manifest, SeparateState, TrackRef, versioned};
+use crate::pipeline::{signature_dub, signature_original};
 use crate::{Error, Result, encode, tags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,16 +104,10 @@ fn held(manifest: &Manifest, n: usize) -> Vec<Track> {
 
 /// Where each file of `job` goes, in the order of [`Job::outputs`]: on the
 /// usual name when the track there may be replaced, else on the one already
-/// made with its settings, else on the first version that is free. `from` is
-/// the first step this run does again, as far as is known before it starts:
-/// [`put`] looks again at what was made.
-pub(crate) fn places(
-    config: &Config,
-    job: &Job,
-    from: Option<Step>,
-    replace: &Replace,
-) -> Vec<Place> {
-    let wanted = as_it_will_be(&job.manifest, from);
+/// made with its settings, else on the first version that is free. As far as
+/// is known before the run starts: [`put`] looks again at what was made.
+pub(crate) fn places(config: &Config, job: &Job, replace: &Replace) -> Vec<Place> {
+    let wanted = as_it_will_be(&job.manifest);
     let place = |(n, usual): (usize, PathBuf)| {
         let there = versions(&usual);
         let mut other = None;
@@ -183,18 +178,18 @@ fn versions(usual: &Path) -> Vec<u32> {
     found
 }
 
-/// `manifest` with only the stems a run from `from` keeps, which say what
-/// they were separated with: the others are made with the run's settings.
-fn as_it_will_be(manifest: &Manifest, from: Option<Step>) -> Manifest {
+/// `manifest` with only the stems its run keeps, which say what they were
+/// separated with: those of its signature, also when it starts over
+/// (`pipeline::claim`). The others are made with the run's settings.
+fn as_it_will_be(manifest: &Manifest) -> Manifest {
+    let (original, dub) = (signature_original(manifest), signature_dub(manifest));
     let mut manifest = manifest.clone();
-    for (step, state) in [
-        (Step::SeparateOriginal, &mut manifest.separate_original),
-        (Step::SeparateDub, &mut manifest.separate_dub),
-    ] {
-        if from.is_some_and(|from| from <= step) {
-            *state = None;
-        }
-    }
+    manifest
+        .separate_original
+        .take_if(|state| state.signature != original);
+    manifest
+        .separate_dub
+        .take_if(|state| state.signature != dub);
     manifest
 }
 

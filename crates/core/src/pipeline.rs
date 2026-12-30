@@ -263,7 +263,7 @@ fn pick_up(
         true => Some(Step::Extract),
         false => job.manifest.resume_at(previous),
     };
-    let places = existing::places(config, job, from, &options.replace);
+    let places = existing::places(config, job, &options.replace);
     job.manifest.versions = places.iter().map(|place| place.version).collect();
     (from, places)
 }
@@ -1074,7 +1074,7 @@ fn finish(
 }
 
 /// The signature of the dub's stems for this manifest.
-fn signature_dub(manifest: &Manifest) -> String {
+pub(crate) fn signature_dub(manifest: &Manifest) -> String {
     separate::signature(
         &manifest.model_dub,
         &manifest.source,
@@ -1086,7 +1086,7 @@ fn signature_dub(manifest: &Manifest) -> String {
 }
 
 /// The signature of the original's stems for this manifest.
-fn signature_original(manifest: &Manifest) -> String {
+pub(crate) fn signature_original(manifest: &Manifest) -> String {
     separate::signature(
         &manifest.model_original,
         &manifest.source,
@@ -3888,8 +3888,7 @@ echo ']}}'"#,
                 fs::write(&finished, "new").unwrap();
                 existing::put(config, &finished, place, manifest, 0).unwrap()
             };
-            let from = Some(Step::SeparateOriginal);
-            let places = |config: &Config| existing::places(config, &job, from, &replace);
+            let places = |config: &Config| existing::places(config, &job, &replace);
             let first = fs::read(&usual).unwrap();
             let place = places(&fakes.config).remove(0);
             assert_eq!(place.version, 1);
@@ -3902,7 +3901,7 @@ echo ']}}'"#,
             } else {
                 // Agreed to, whatever was foreseen of it.
                 let same = fakes.separated(&film);
-                let place = existing::places(&fakes.config, &same, from, &replace).remove(0);
+                let place = existing::places(&fakes.config, &same, &replace).remove(0);
                 assert!(!place.replaces());
                 assert_eq!(put(&fakes.config, &other, &place), 1);
                 fs::write(&usual, &first).unwrap();
@@ -3940,6 +3939,41 @@ echo ']}}'"#,
         fakes.separated(&film);
         let why = existing(&fakes.config, jobs)[0].why();
         assert!(why.contains("original: msst, now pymss, 50 %"), "{why}");
+    }
+
+    /// Starting over keeps the stems that are still the run's, so the track
+    /// they give is the one that is there, whatever overlap is asked for now.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_of_stems_that_are_kept_is_found_when_a_run_starts_over() {
+        let (mut fakes, film, _) = made("over", "");
+        let mut job = fakes.separated(&film);
+        let made_with = fakes.config.inference;
+        fakes.config.inference = crate::config::Inference::default();
+        let again = Options {
+            restart: true,
+            ..film
+        };
+        for kept in [true, false] {
+            let of = |signature: String| {
+                Some(SeparateState {
+                    signature: if kept { signature } else { "other".into() },
+                    elements: vec!["10".into()],
+                    made_with: vec![crate::job::MadeWith {
+                        inference: made_with,
+                        elements: vec!["10".into()],
+                    }],
+                    unrecorded: None,
+                    lkfs: -20.0,
+                    identical: None,
+                })
+            };
+            job.manifest.separate_original = of(signature_original(&job.manifest));
+            job.manifest.separate_dub = of(signature_dub(&job.manifest));
+            job.save().unwrap();
+            let found = existing(&fakes.config, std::slice::from_ref(&again));
+            assert_eq!(found.is_empty(), kept, "{found:?}");
+        }
     }
 
     /// Hours pass between the question and the end of a run: a file that

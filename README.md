@@ -365,7 +365,8 @@ another container without separating again. A run that stops leaves its log in t
 Running the same film again picks up where the last one stopped, and a parameter that changed sends
 it back to the earliest step that parameter decides — another model does not re-extract the film,
 another track does. Inside a step the resume is per element: an interruption costs the one element
-that was in flight, never the ones already done. `--restart` starts over.
+that was in flight, never the ones already done. `--restart` starts over, but for
+the stems it finds of the same model and track.
 
 ### Options harlettizer refuses
 
@@ -530,7 +531,10 @@ What is compared: the film and its two tracks, the passage, the models, the pair
 overlap of the separation, the gain, the duplicates, and the options of the track's encoder. What is
 not: the size of the batches and of the blocks, which are about memory, and the versions of the
 programs, so a track made by an older harlettizer with the same settings counts as the same. The
-engine and the overlap never make a kept job separate again: that is still `--restart`.
+engine and the overlap never make a kept job separate again, not even with `--restart`, which keeps
+the stems of the same model: remove the job's directory for that. A model is its key and its
+checkpoint, and the engine is the one asked for: to compare one checkpoint run in two ways, give
+each its entry in the catalogue, as `bd2` and `bd2q` have, rather than change one in place.
 
 A file named in an option counts by its name alone, which is all the tags say of it. harlettizer
 takes the settings its frames are signed with and the reports it writes that way, and the sound
