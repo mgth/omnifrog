@@ -3830,12 +3830,19 @@ echo ']}}'"#,
             let first = fs::read(&usual).unwrap();
             let place = places(&fakes.config).remove(0);
             assert_eq!(place.version, 1);
+            // Its stems were kept from a run with another engine.
+            let mut other = job.manifest.clone();
+            other.inference = crate::config::Inference::default();
             if replace == Replace::Nothing {
-                // Its stems were kept from a run with another engine.
-                let mut other = job.manifest.clone();
-                other.inference = crate::config::Inference::default();
                 assert_eq!(put(&fakes.config, &other, &place), 2);
                 assert_eq!(fs::read(&usual).unwrap(), first);
+            } else {
+                // Agreed to, whatever was foreseen of it.
+                let same = fakes.separated(&film);
+                let place = existing::places(&fakes.config, &same, from, &replace).remove(0);
+                assert!(!place.replaces());
+                assert_eq!(put(&fakes.config, &other, &place), 1);
+                fs::write(&usual, &first).unwrap();
             }
             // Another run finishes once the tags are read.
             let ffprobe = fakes.config.tools.ffprobe.take().unwrap();

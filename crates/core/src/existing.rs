@@ -78,6 +78,8 @@ pub(crate) struct Place {
     pub version: u32,
     /// The file it takes the place of, as it was when that was decided.
     over: Option<Stamp>,
+    /// Whether that file may be replaced however it was made.
+    agreed: bool,
     /// The one made otherwise at the usual name, when that decides
     /// anything: replaced if `version` is 1, else kept.
     pub other: Option<Existing>,
@@ -86,7 +88,7 @@ pub(crate) struct Place {
 impl Place {
     /// Whether a track made otherwise is to be replaced, as was agreed to.
     pub fn replaces(&self) -> bool {
-        self.version == 1 && self.other.is_some()
+        self.agreed && self.other.is_some()
     }
 }
 
@@ -119,24 +121,26 @@ pub(crate) fn places(
             // Before its tags are read: they are this file's, or an earlier
             // one's, never a later one's.
             let over = stamp(&path);
+            let agreed = version == 1 && replace.allows(&path);
             let differs = differences(config, &path, &wanted, &held(&wanted, n));
             if differs.as_ref().is_some_and(Vec::is_empty) {
                 return Place {
                     usual,
                     version,
                     over,
+                    agreed,
                     other: None,
                 };
             }
             if version == 1 {
                 let differs = differs.unwrap_or_default();
-                let agreed = replace.allows(&path);
                 other = Some(Existing { path, differs });
                 if agreed {
                     return Place {
                         usual,
                         version,
                         over,
+                        agreed,
                         other,
                     };
                 }
@@ -147,6 +151,7 @@ pub(crate) fn places(
             usual,
             version: free.unwrap_or(1),
             over: None,
+            agreed: false,
             other,
         }
     };
@@ -347,7 +352,7 @@ pub(crate) fn put(
     if place.over.is_some() {
         let there = path(place.version);
         let same = || differences(config, &there, manifest, &held(manifest, n));
-        if (place.replaces() || same().is_some_and(|differs| differs.is_empty()))
+        if (place.agreed || same().is_some_and(|differs| differs.is_empty()))
             && stamp(&there) == place.over
         {
             moved(&there)?;

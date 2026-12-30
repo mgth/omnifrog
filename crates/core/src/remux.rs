@@ -294,6 +294,8 @@ pub fn temporary(dir: &Path, output: &Path) -> Result<PathBuf> {
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(beside).map_err(|e| Error::io(beside, e))?;
+    // Where it is, not how it is written: `work` is one in each directory.
+    let dir = std::path::absolute(dir).map_err(|e| Error::io(dir, e))?;
     let name = crate::job::cut(&dir.to_string_lossy(), crate::NAME);
     let path = beside.join(format!(".{name}.part"));
     let _ = fs::remove_file(&path);
@@ -559,5 +561,10 @@ mod tests {
         // Another run's, of the same film in another working directory.
         let other = temporary(Path::new("/other/F.omnifrog"), &output);
         assert_ne!(path, other.unwrap());
+        // And one directory is one job, relative or not.
+        let relative = Path::new("work/F.omnifrog");
+        let here = std::env::current_dir().unwrap().join(relative);
+        let [relative, here] = [relative, &here].map(|job| temporary(job, &output).unwrap());
+        assert_eq!(relative, here);
     }
 }
