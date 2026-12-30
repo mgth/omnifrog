@@ -101,7 +101,8 @@ pub fn detect() -> Gpu {
     Gpu::Cpu
 }
 
-/// The id of each card `nvidia-smi` lists.
+/// The id of each card `nvidia-smi` lists, and of each part of one that is
+/// cut in parts.
 fn nvidia_smi() -> Vec<String> {
     tools::on_path("nvidia-smi")
         .map(|smi| nvidia_smi_lists(&smi, Duration::from_secs(30)))
@@ -116,41 +117,35 @@ fn nvidia_smi_lists(smi: &Path, within: Duration) -> Vec<String> {
     let Ok(said) = run::answer(asked, within) else {
         return Vec::new();
     };
-    // `GPU 0: <name> (UUID: GPU-…)`; under it, those of a card cut in parts.
-    let id = |line: &str| {
-        let id = line.rsplit_once("UUID: ").map_or("", |(_, id)| id);
-        id.trim_end_matches([')', ' ']).to_string()
-    };
-    match said.status.success() {
-        true => said
-            .stdout
-            .lines()
-            .filter(|l| l.starts_with("GPU "))
-            .map(id)
-            .collect(),
-        false => Vec::new(),
+    if !said.status.success() {
+        return Vec::new();
     }
+    // `GPU 0: <name> (UUID: GPU-…)`; under it, `  MIG <name> (UUID: MIG-…)`.
+    let ids = said.stdout.lines().filter_map(|l| l.split_once("(UUID: "));
+    ids.map(|(_, id)| id.trim_end_matches([')', ' ']).to_string())
+        .collect()
 }
 
-/// The id of each card the driver lists itself, on Linux.
+/// The same from the driver itself, on Linux, with `?` for what it does not
+/// tell: a card's id before its first use, and the parts of one.
 fn nvidia_driver_lists() -> Vec<String> {
     let of = |card: fs::DirEntry| {
         let about = fs::read_to_string(card.path().join("information")).unwrap_or_default();
         let id = about.lines().find_map(|l| l.strip_prefix("GPU UUID:"));
-        id.unwrap_or_default().trim().to_string()
+        [id.unwrap_or("GPU-?").trim().to_string(), "MIG-?".into()]
     };
     let cards = fs::read_dir("/proc/driver/nvidia/gpus");
-    cards.into_iter().flatten().flatten().map(of).collect()
+    cards.into_iter().flatten().flatten().flat_map(of).collect()
 }
 
 /// Whether this machine has an NVIDIA card a program started from here can
-/// use, whatever else it has: [`detect`] stops at the first maker. The
-/// driver lists its cards itself on Linux, where `nvidia-smi` is a package
-/// of its own.
+/// use, whatever else it has: [`detect`] stops at the first maker. Where
+/// `nvidia-smi` does not answer, a package of its own on Linux, the driver
+/// tells.
 pub fn has_nvidia() -> bool {
-    let mut cards = nvidia_driver_lists();
+    let mut cards = nvidia_smi();
     if cards.is_empty() {
-        cards = nvidia_smi();
+        cards = nvidia_driver_lists();
     }
     shows_one(
         &cards,
@@ -159,25 +154,23 @@ pub fn has_nvidia() -> bool {
 }
 
 /// Whether `list`, `CUDA_VISIBLE_DEVICES`, leaves one of `cards`, given by
-/// their ids. It ends at the first entry that names no card, `-1` by custom:
-/// the first one tells. An entry is an index or the start of an id, and the
-/// driver may write a card's id with `?` before it is first used.
+/// their ids and those of their parts. It ends at the first entry that names
+/// none, `-1` by custom: the first one tells. An entry is the index of a
+/// card, or the start of an id; one that is not known is taken at its word.
 fn shows_one(cards: &[String], list: Option<&str>) -> bool {
+    let whole = cards.iter().filter(|id| id.starts_with("GPU-")).count();
     let Some(list) = list else {
-        return !cards.is_empty();
+        return whole > 0;
     };
     let first = list.split(',').next().unwrap_or_default().trim();
     if let Ok(index) = first.parse::<usize>() {
-        return index < cards.len();
+        return index < whole;
     }
-    match first.get(..4) {
-        // A part of a card, which is not listed among them.
-        Some("MIG-") => !cards.is_empty(),
-        Some("GPU-") => cards
-            .iter()
-            .any(|id| id.starts_with(first) || id.is_empty() || id.contains('?')),
-        _ => false,
-    }
+    let kind = ["GPU-", "MIG-"].into_iter().find(|k| first.starts_with(k));
+    kind.is_some_and(|kind| {
+        let mut same = cards.iter().filter(|id| id.starts_with(kind));
+        same.any(|id| id.starts_with(first) || id.contains('?'))
+    })
 }
 
 /// The device the models will run on, as far as the machine says.
@@ -626,17 +619,20 @@ mod tests {
 
     #[test]
     fn a_list_that_names_no_card_hides_them_all() {
-        let cards = ["GPU-1234-5678".to_string()];
-        // The second and the last are cards that are no longer there.
-        for list in ["", "1", "-1", " -1,0", "none", "GPU-99"] {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let cards = ids(&["GPU-1234-5678", "MIG-1"]);
+        // A second card, a card and a part of one that are no longer there.
+        for list in ["", "1", "-1", " -1,0", "none", "GPU-99", "MIG-2"] {
             assert!(!shows_one(&cards, Some(list)), "{list}");
         }
         for list in [None, Some("0"), Some("0,7"), Some("GPU-12"), Some("MIG-1")] {
             assert!(shows_one(&cards, list), "{list:?}");
             assert!(!shows_one(&[], list), "{list:?}");
         }
-        let two = [cards[0].clone(), "GPU-????-????".into()];
-        assert!(shows_one(&two, Some("1")) && shows_one(&two, Some("GPU-99")));
+        // What the driver alone does not tell.
+        let untold = ids(&["GPU-????-????", "MIG-?"]);
+        assert!(shows_one(&untold, Some("GPU-99")) && shows_one(&untold, Some("MIG-2")));
+        assert!(!shows_one(&untold, Some("1")));
     }
 
     #[cfg(unix)]
@@ -647,7 +643,7 @@ mod tests {
         let ids = |name: &str, body: &str, within| {
             nvidia_smi_lists(&tools.script(name, body), Duration::from_millis(within))
         };
-        assert_eq!(ids("lists", list, 30_000), ["GPU-12-34"]);
+        assert_eq!(ids("lists", list, 30_000), ["GPU-12-34", "MIG-5"]);
         assert!(ids("none", "echo No devices found.", 30_000).is_empty());
         assert!(ids("fails", &format!("{list}\nexit 9"), 30_000).is_empty());
         let started = std::time::Instant::now();
