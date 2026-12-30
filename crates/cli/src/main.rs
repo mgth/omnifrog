@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use omnifrog_core::config::{Config, DEE_ELEMENTS, Encoders, IamfCodec, IamfCodecs, Pairs};
 use omnifrog_core::doctor::{self, Status};
+use omnifrog_core::existing::Replace;
 use omnifrog_core::job::Step;
 use omnifrog_core::models::{self, Catalogue};
 use omnifrog_core::progress::{Event, Unit};
@@ -132,6 +133,9 @@ enum Command {
         /// Start over, whatever the job's manifest says is done
         #[arg(long)]
         restart: bool,
+        /// Write over a track of the same name made with other settings; default: keep it and write the new one beside it, as -v2
+        #[arg(long)]
+        replace: bool,
         /// One JSON object per line on stderr instead of progress lines
         #[arg(long)]
         json: bool,
@@ -532,6 +536,7 @@ fn main() -> Result<()> {
             work,
             out,
             restart,
+            replace,
             json: _,
         } => cmd_dub(
             files,
@@ -560,6 +565,10 @@ fn main() -> Result<()> {
                 },
                 out_dir: out,
                 restart,
+                replace: match replace {
+                    true => Replace::Any,
+                    false => Replace::Nothing,
+                },
             },
             work,
             batch_size,

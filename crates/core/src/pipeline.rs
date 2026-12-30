@@ -6,10 +6,11 @@
 //! live here rather than in a front end.
 
 use crate::config::{Config, Encoder, Encoders, IamfCodecs, Pairs, Track};
+use crate::existing::{self, Existing, Place, Replace};
 use crate::job::{EncodeState, Job, Manifest, MasterState, SeparateState, Step};
 use crate::judge::{self, Verdict};
 use crate::master::{MasterSet, Revoiced, Trajectories};
-use crate::models::Catalogue;
+use crate::models::{Catalogue, Model};
 use crate::probe::{AudioTrack, Media};
 use crate::progress::{Event, Progress, Unit};
 use crate::runlog::RunLog;
@@ -62,6 +63,8 @@ pub struct Options {
     pub out_dir: Option<PathBuf>,
     /// Start over, whatever the manifest says is done.
     pub restart: bool,
+    /// The tracks made with other settings that this run may replace.
+    pub replace: Replace,
 }
 
 impl Options {
@@ -195,43 +198,15 @@ fn encode_failed(why: &Error, dir: &Path, restarted: bool) -> Error {
     ))
 }
 
-fn run_logged(
+/// The manifest of the run `options` ask for, before anything is done.
+fn asked(
     config: &Config,
     options: &Options,
-    progress: Progress,
-    log: &RunLog,
-    mut series: Option<Series>,
-) -> Result<Outcome> {
-    if options.mkv && options.seconds.is_some() {
-        // A trial is a track to listen to; a film whose new track stops
-        // after a minute, around a picture that goes on for two hours, is
-        // not one — and cutting the picture is not something this program does.
-        return Err(Error::msg(
-            "--seconds makes a trial, which is an .mka to listen to; --mkv writes the whole film",
-        ));
-    }
-    if options.mkv && options.starts_at().is_some() {
-        return Err(Error::msg(
-            "--start makes a trial, which is an .mka to listen to; --mkv writes the whole film",
-        ));
-    }
-    let media = probe::media(config, &options.source, progress)?;
-    let (original, dub) = choose(&media, options)?;
-    progress(Event::message(format!(
-        "original: track {} · {}",
-        original.index,
-        original.summary().trim_end()
-    )));
-    progress(Event::message(format!(
-        "dub:      track {} · {}",
-        dub.index,
-        dub.summary().trim_end()
-    )));
-
-    let catalogue = Catalogue::load()?;
-    let model_original = catalogue.get(&config.models.vo)?;
-    let model_dub = catalogue.get(&config.models.vf)?;
-    let mut manifest = Manifest::new(&media, original, dub, (model_original, model_dub), config);
+    media: &Media,
+    tracks: (&AudioTrack, &AudioTrack),
+    models: (&Model, &Model),
+) -> Manifest {
+    let mut manifest = Manifest::new(media, tracks.0, tracks.1, models, config);
     manifest.seconds = options.seconds;
     manifest.start = options.starts_at();
     manifest.mkv = options.mkv;
@@ -270,26 +245,129 @@ fn run_logged(
         manifest.cancel_duplicates = cancel;
     }
     manifest.out_dir = options.out_dir.clone();
+    manifest
+}
 
+/// Take over what `previous` measured, then settle where the run picks up
+/// by its settings, and where its files go.
+fn pick_up(
+    config: &Config,
+    options: &Options,
+    job: &mut Job,
+    previous: Option<&Manifest>,
+) -> (Option<Step>, Vec<Place>) {
+    if let Some(previous) = previous {
+        job.manifest.carry_over(previous);
+    }
+    let from = match options.restart {
+        true => Some(Step::Extract),
+        false => job.manifest.resume_at(previous),
+    };
+    let places = existing::places(config, job, &options.replace);
+    job.manifest.versions = places.iter().map(|place| place.version).collect();
+    (from, places)
+}
+
+/// The tracks already there that `jobs` would write over and that were made
+/// with other settings, for whoever starts them to ask about first. Nothing
+/// is changed. A film that cannot be read is left for its run to say so.
+pub fn existing(config: &Config, jobs: &[Options]) -> Vec<Existing> {
+    let of = |options: &Options| -> Result<Vec<Existing>> {
+        let media = probe::media(config, &options.source, &crate::progress::quiet)?;
+        let catalogue = Catalogue::load()?;
+        let models = (
+            catalogue.get(&config.models.vo)?,
+            catalogue.get(&config.models.vf)?,
+        );
+        let manifest = asked(config, options, &media, choose(&media, options)?, models);
+        let mut job = Job::new(config, manifest);
+        let previous = Job::left(&job.dir);
+        let (_, places) = pick_up(config, options, &mut job, previous.as_ref());
+        Ok(places.into_iter().filter_map(|place| place.other).collect())
+    };
+    jobs.iter()
+        .flat_map(|job| of(job).unwrap_or_default())
+        .collect()
+}
+
+/// Say what becomes of the tracks made with other settings.
+fn tell_existing(job: &Job, places: &[Place], progress: Progress) {
+    for (place, output) in places.iter().zip(job.outputs()) {
+        let Some(other) = &place.other else {
+            continue;
+        };
+        let (path, why) = (other.path.display(), other.why());
+        progress(Event::message(match place.version {
+            1 => format!("{path} will be replaced; {why}"),
+            _ => format!(
+                "{path} is kept (--replace writes over it); {why}. The new track goes to {}",
+                output.display()
+            ),
+        }));
+    }
+}
+
+fn run_logged(
+    config: &Config,
+    options: &Options,
+    progress: Progress,
+    log: &RunLog,
+    mut series: Option<Series>,
+) -> Result<Outcome> {
+    if options.mkv && options.seconds.is_some() {
+        // A trial is a track to listen to; a film whose new track stops
+        // after a minute, around a picture that goes on for two hours, is
+        // not one — and cutting the picture is not something this program does.
+        return Err(Error::msg(
+            "--seconds makes a trial, which is an .mka to listen to; --mkv writes the whole film",
+        ));
+    }
+    if options.mkv && options.starts_at().is_some() {
+        return Err(Error::msg(
+            "--start makes a trial, which is an .mka to listen to; --mkv writes the whole film",
+        ));
+    }
+    let media = probe::media(config, &options.source, progress)?;
+    let (original, dub) = choose(&media, options)?;
+    progress(Event::message(format!(
+        "original: track {} · {}",
+        original.index,
+        original.summary().trim_end()
+    )));
+    progress(Event::message(format!(
+        "dub:      track {} · {}",
+        dub.index,
+        dub.summary().trim_end()
+    )));
+
+    let catalogue = Catalogue::load()?;
+    let model_original = catalogue.get(&config.models.vo)?;
+    let model_dub = catalogue.get(&config.models.vf)?;
+    let models = (model_original, model_dub);
+    let manifest = asked(config, options, &media, (original, dub), models);
     let mut job = Job::new(config, manifest);
+    let _alone = job.alone()?;
     let (previous, complaint) = job.previous();
     if let Some(complaint) = complaint {
         progress(Event::message(complaint));
     }
     // What the previous run measured and left behind, before anything is
     // asked about it: `gone` looks the recorded files up on disk.
-    if let Some(previous) = &previous {
-        job.manifest.carry_over(previous);
-    }
+    let (by_parameters, places) = pick_up(config, options, &mut job, previous.as_ref());
+    tell_existing(&job, &places, progress);
     let from = if options.restart {
-        Some(Step::Extract)
+        by_parameters
     } else {
-        let by_parameters = job.manifest.resume_at(previous.as_ref());
         match (by_parameters, gone(&job, progress)) {
             (Some(step), Some(missing)) => Some(step.min(missing)),
             (None, missing) => missing,
             (step, None) => step,
         }
+    };
+    // Nothing else may be left to do than to replace what is there.
+    let from = match places.iter().any(Place::replaces) {
+        true => Some(from.unwrap_or(Step::Remux)),
+        false => from,
     };
     // Before any other step than the encode the previous file's encoder
     // goes: a separation may follow, and it wants the GPU to itself.
@@ -353,7 +431,7 @@ fn run_logged(
     }
     job.save()?;
     log.open(&job.log_path());
-    let outcome = Outcome {
+    let mut outcome = Outcome {
         dir: job.dir.clone(),
         outputs: job.outputs(),
         resumed_at: from,
@@ -658,26 +736,47 @@ fn run_logged(
                         tags: &tags[n],
                     })
                     .collect();
-                let outputs = job.outputs();
+                let begin = job.manifest.original_begin();
+                let wanted = job.outputs();
+                let mut versions = Vec::new();
+                let mut put = |finished: PathBuf, n: usize| -> Result<()> {
+                    let made = &job.manifest;
+                    versions.push(existing::put(config, &finished, &places[n], made, n)?);
+                    Ok(())
+                };
                 if job.manifest.mkv {
+                    let finished = remux::temporary(&job.dir, &wanted[0])?;
                     remux::mkv(
                         config,
                         &media.path,
                         &job.manifest.original,
                         &job.manifest.dub,
                         &tracks,
-                        &outputs[0],
+                        &finished,
                         progress,
                     )?;
+                    put(finished, 0)?;
                 } else {
-                    for (n, (track, output)) in tracks.iter().zip(&outputs).enumerate() {
+                    for (n, (track, output)) in tracks.iter().zip(&wanted).enumerate() {
                         let part = |event| progress(share(event, "remuxing", n, tracks.len()));
-                        remux::mka(config, *track, job.manifest.original_begin(), output, &part)?;
+                        let finished = remux::temporary(&job.dir, output)?;
+                        remux::mka(config, *track, begin, &finished, &part)?;
+                        put(finished, n)?;
                     }
                 }
-                for output in &outputs {
+                job.manifest.versions = versions;
+                let outputs = job.outputs();
+                for (wanted, output) in wanted.iter().zip(&outputs) {
+                    if wanted != output {
+                        progress(Event::message(format!(
+                            "{} is not the file it was when the run started, or was not made \
+                             as this track was in the end, and is kept",
+                            wanted.display()
+                        )));
+                    }
                     progress(Event::message(format!("wrote {}", output.display())));
                 }
+                outcome.outputs = outputs.clone();
                 job.manifest.outputs = outputs;
             }
         }
@@ -975,7 +1074,7 @@ fn finish(
 }
 
 /// The signature of the dub's stems for this manifest.
-fn signature_dub(manifest: &Manifest) -> String {
+pub(crate) fn signature_dub(manifest: &Manifest) -> String {
     separate::signature(
         &manifest.model_dub,
         &manifest.source,
@@ -987,7 +1086,7 @@ fn signature_dub(manifest: &Manifest) -> String {
 }
 
 /// The signature of the original's stems for this manifest.
-fn signature_original(manifest: &Manifest) -> String {
+pub(crate) fn signature_original(manifest: &Manifest) -> String {
     separate::signature(
         &manifest.model_original,
         &manifest.source,
@@ -1271,6 +1370,8 @@ mod tests {
 
     use crate::config::IamfCodec;
     use crate::job::tests::manifest;
+    #[cfg(unix)]
+    use crate::job::versioned;
     use crate::outside::Outside;
     use crate::runlog::FILE_NAME;
     use std::fs;
@@ -2720,13 +2821,13 @@ grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
     #[test]
     fn a_trial_writes_beside_the_film_s_track_and_the_other_trials() {
         let mut fakes = Fakes::new("trials");
+        tagging(&mut fakes);
         iamf_encoder(&mut fakes, "");
         fakes.config.encoders = Encoder::Iamf.into();
         let film = fakes.film("film.mkv");
         fakes.separated(&film);
         let whole = run(&fakes.config, &film, &|_| {}).unwrap().outputs;
-        // A trial of an earlier version, or the film: the name is the same.
-        fs::write(&whole[0], "written before").unwrap();
+        let before = fs::read(&whole[0]).unwrap();
         let mut outputs = whole.clone();
         for (seconds, start) in [(300.0, None), (300.0, Some(3723.0)), (60.0, Some(3723.0))] {
             let trial = passage(&film, seconds, start);
@@ -2736,7 +2837,7 @@ grep spatial_clusters "$2" > "$(dirname "$2")/vf-dee.thd""#;
         let names: std::collections::BTreeSet<_> = outputs.iter().collect();
         assert_eq!(names.len(), 4, "{outputs:?}");
         assert!(outputs.iter().all(|output| output.is_file()));
-        assert_eq!(fs::read_to_string(&whole[0]).unwrap(), "written before");
+        assert_eq!(fs::read(&whole[0]).unwrap(), before);
         // The film is still done, and says so.
         let again = run(&fakes.config, &film, &|_| {}).unwrap();
         assert_eq!((again.resumed_at, again.outputs), (None, whole));
@@ -2921,6 +3022,7 @@ echo '  presentations the folds {folds}'
     fn a_run_that_encodes_nothing_still_moves_an_opus_stream() {
         for remux in [false, true] {
             let mut fakes = Fakes::new(&format!("moved-{remux}"));
+            tagging(&mut fakes);
             iamf_encoder(&mut fakes, "");
             let film = fakes.film("film.mkv");
             let mut job = fakes.separated(&film);
@@ -2943,9 +3045,8 @@ echo '  presentations the folds {folds}'
             if remux {
                 fs::remove_file(output).unwrap();
             }
-            let (said, result) = fakes.run(std::slice::from_ref(&film));
-            result.unwrap();
-            assert_eq!(said.contains(&"remux".to_string()), remux, "{said:?}");
+            let resumed = told(&fakes, &film).1.resumed_at;
+            assert_eq!(resumed, remux.then_some(Step::Remux));
             assert!(output.is_file());
             let saved = job.previous().0.unwrap();
             for (state, name) in saved.encodes.iter().zip(["vf-opus.mka", "vf-bed-opus.mka"]) {
@@ -3478,5 +3579,471 @@ echo stream > "$2""#,
         fakes.config.iamf_opts = "--dialnorm -9".into();
         let done = run(&fakes.config, &film, &|_| {}).unwrap();
         assert_eq!(done.resumed_at, Some(Step::Encode));
+    }
+
+    /// A mkvmerge whose files hold their tracks' tags, and a ffprobe that
+    /// reads them there.
+    #[cfg(unix)]
+    fn tagging(fakes: &mut Fakes) {
+        let ffprobe = fakes.config.tools.ffprobe.clone().unwrap();
+        let mkvmerge = r#"if [ "$1" = -J ]; then
+  echo '{"tracks":[{"id":0,"type":"video"},{"id":1,"type":"audio"},{"id":2,"type":"audio"}]}'
+  exit
+fi
+while [ "$1" != -o ]; do shift; done
+out="$2"
+while [ $# -gt 0 ]; do
+  if [ "$1" = --tags ]; then cat "${2#0:}"; fi
+  shift
+done > "$out""#;
+        let reads = format!(
+            r#"case "$*" in
+*OMNIFROG_MANIFEST*) ;;
+*) exec '{}' "$@" ;;
+esac
+for file; do :; done
+echo '{{"streams":['
+sed -n '/OMNIFROG_MANIFEST/{{
+n
+s/.*<String>\(.*\)<\/String>.*/\1/
+s/&quot;/"/g
+s/&lt;/</g
+s/&gt;/>/g
+s/&amp;/\&/g
+s/\\/\\\\/g
+s/"/\\"/g
+s/.*/{{"tags":{{"OMNIFROG_MANIFEST":"&"}}}}/
+p
+}}' "$file" | paste -sd, -
+echo ']}}'"#,
+            ffprobe.display()
+        );
+        let tools = &mut fakes.config.tools;
+        tools.mkvmerge = Some(fakes.tools.script("mkvmerge-tags", mkvmerge));
+        tools.ffprobe = Some(fakes.tools.script("ffprobe-tags", &reads));
+    }
+
+    /// A film whose IAMF track is made, its work gone but for the master.
+    #[cfg(unix)]
+    fn made(name: &str, instead: &str) -> (Fakes, Options, PathBuf) {
+        let mut fakes = Fakes::new(name);
+        tagging(&mut fakes);
+        iamf_encoder(&mut fakes, instead);
+        fakes.config.encoders = Encoder::Iamf.into();
+        let film = fakes.film("film.mkv");
+        fakes.separated(&film);
+        let mut outputs = run(&fakes.config, &film, &|_| {}).unwrap().outputs;
+        (fakes, film, outputs.remove(0))
+    }
+
+    /// What a run says, and where its tracks are.
+    #[cfg(unix)]
+    fn told(fakes: &Fakes, film: &Options) -> (String, Outcome) {
+        let said = std::sync::Mutex::new(String::new());
+        let outcome = run(&fakes.config, film, &|event| {
+            *said.lock().unwrap() += &format!("{event:?}\n");
+        });
+        (said.into_inner().unwrap(), outcome.unwrap())
+    }
+
+    /// The number of a version finds its room in a name that has none left,
+    /// and the version is found again under it.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_version_of_a_name_as_long_as_can_be_is_written_and_found() {
+        let (mut fakes, short, usual) = made("long-version", "");
+        let name = |path: &Path| path.file_name().unwrap().len();
+        let room = crate::remux::LONGEST_NAME - (name(&usual) - "film".len());
+        let film = fakes.film(&format!("{}.mkv", "a".repeat(room)));
+        fakes.separated(&film);
+        let first = told(&fakes, &film).1.outputs.remove(0);
+        assert_eq!(name(&first), crate::remux::LONGEST_NAME);
+        for (version, options) in [(2, "--dialnorm -20"), (3, "--dialnorm -21")] {
+            fakes.config.iamf_opts = options.into();
+            for _ in 0..2 {
+                fakes.separated(&film);
+                let output = told(&fakes, &film).1.outputs.remove(0);
+                assert_eq!(output, versioned(&first, version));
+                assert!(name(&output) <= crate::remux::LONGEST_NAME);
+                assert!(
+                    output
+                        .to_string_lossy()
+                        .ends_with(&format!("-v{version}.mka"))
+                );
+            }
+        }
+        assert!(first.is_file() && short.source.is_file());
+    }
+
+    /// A track made with another setting that its name does not say is kept,
+    /// and the new one goes beside it, where the next runs find it.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_made_with_other_settings_is_kept_unless_told_otherwise() {
+        let (mut fakes, film, usual) = made("other-settings", "");
+        let first = fs::read(&usual).unwrap();
+        let jobs = std::slice::from_ref(&film);
+        // The same settings: nothing to ask, whether the work is there or
+        // was removed.
+        assert_eq!(existing(&fakes.config, jobs), []);
+        assert_eq!(told(&fakes, &film).1.resumed_at, None);
+        assert_eq!(fs::read(&usual).unwrap(), first);
+        fakes.separated(&film);
+        assert_eq!(existing(&fakes.config, jobs), []);
+        assert_eq!(told(&fakes, &film).1.outputs, std::slice::from_ref(&usual));
+        assert!(!versioned(&usual, 2).exists());
+        let first = fs::read(&usual).unwrap();
+
+        fakes.config.iamf_opts = "--dialnorm -20".into();
+        let before = holds(fakes.tools.dir());
+        let found = existing(&fakes.config, jobs);
+        assert_eq!(holds(fakes.tools.dir()), before);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, usual);
+        let why = found[0].why();
+        assert!(why.contains("none, now --dialnorm -20"), "{why}");
+        let (said, outcome) = told(&fakes, &film);
+        let second = versioned(&usual, 2);
+        assert_eq!(outcome.outputs, std::slice::from_ref(&second));
+        assert!(said.contains(&why) && said.contains("is kept"), "{said}");
+        assert_eq!(fs::read(&usual).unwrap(), first);
+        assert!(second.with_extension("log").is_file());
+
+        // Found again under its number, by the job and by its tags alone.
+        assert_eq!(existing(&fakes.config, jobs), []);
+        let (_, again) = told(&fakes, &film);
+        assert_eq!((again.resumed_at, again.outputs), (None, vec![second]));
+        fakes.separated(&film);
+        let (said, again) = told(&fakes, &film);
+        assert_eq!(again.outputs, [versioned(&usual, 2)]);
+        assert!(!said.contains("is kept"), "{said}");
+        // And the first, once its settings are asked for again.
+        fakes.config.iamf_opts.clear();
+        assert_eq!(told(&fakes, &film).1.outputs, std::slice::from_ref(&usual));
+        // A third way is a third file.
+        fakes.config.iamf_opts = "--dialnorm -21".into();
+        let (_, third) = told(&fakes, &film);
+        assert_eq!(third.outputs, [versioned(&usual, 3)]);
+
+        // Agreed to, for that file or for any, it is replaced.
+        for (n, replace) in [Replace::These(vec![usual.clone()]), Replace::Any]
+            .into_iter()
+            .enumerate()
+        {
+            fakes.config.iamf_opts = format!("--dialnorm -1{n}");
+            let film = Options {
+                replace,
+                ..film.clone()
+            };
+            let (said, outcome) = told(&fakes, &film);
+            assert_eq!(outcome.outputs, std::slice::from_ref(&usual));
+            assert!(said.contains("will be replaced"), "{said}");
+            let held = fs::read_to_string(&usual).unwrap();
+            assert!(held.contains(&format!("--dialnorm -1{n}")), "{held}");
+        }
+        assert!(!versioned(&usual, 4).exists());
+    }
+
+    /// Nothing says how a file without our tags was made: it is not taken
+    /// for the run's own, nor replaced without a word.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_that_does_not_say_its_settings_is_kept() {
+        // Whether the job that wrote a track there is still there, or is
+        // about to be made again.
+        for kept in [true, false] {
+            let (fakes, film, usual) = made(&format!("untagged-{kept}"), "");
+            fs::write(&usual, "from elsewhere").unwrap();
+            if !kept {
+                fakes.separated(&film);
+            }
+            let found = existing(&fakes.config, std::slice::from_ref(&film));
+            assert_eq!(found[0].why(), "its settings are not known");
+            // Another file was shown than this one.
+            let film = Options {
+                replace: Replace::These(vec![versioned(&usual, 2)]),
+                ..film
+            };
+            let (_, outcome) = told(&fakes, &film);
+            assert_eq!(outcome.outputs, [versioned(&usual, 2)]);
+            assert_eq!(fs::read_to_string(&usual).unwrap(), "from elsewhere");
+        }
+    }
+
+    /// A track of ours added to the file since is another's to lose.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_holds_one_more_of_our_tracks_is_kept() {
+        let (mut fakes, film, usual) = made("one-more", "");
+        let first = fs::read_to_string(&usual).unwrap();
+        fakes.config.iamf_opts = "--dialnorm -20".into();
+        let second = told(&fakes, &film).1.outputs.remove(0);
+        let both = first + &fs::read_to_string(second).unwrap();
+        fs::write(&usual, &both).unwrap();
+        fakes.config.iamf_opts.clear();
+        assert_eq!(told(&fakes, &film).1.outputs, [versioned(&usual, 3)]);
+        assert_eq!(fs::read_to_string(&usual).unwrap(), both);
+    }
+
+    /// A job is one run's from its manifest to its cleanup: another, with
+    /// other options, is refused and touches nothing of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_run_of_a_job_is_refused_until_the_first_is_done() {
+        let (mut fakes, film, usual) = made("two-runs", "");
+        fs::remove_file(&usual).unwrap();
+        fakes.config.keep_work = false;
+        let dir = fakes.separated(&film).dir;
+        let mkvmerge = fakes.config.tools.mkvmerge.take().unwrap();
+        let (begun, go) = (dir.with_extension("begun"), dir.with_extension("go"));
+        let slow = format!(
+            "touch '{}'\nfor n in $(seq 200); do [ -e '{}' ] && break; sleep 0.05; done\n\
+             '{}' \"$@\"",
+            begun.display(),
+            go.display(),
+            mkvmerge.display()
+        );
+        fakes.config.tools.mkvmerge = Some(fakes.tools.script("mkvmerge-slow", &slow));
+        let mut other = fakes.config.clone();
+        other.iamf_opts = "--dialnorm -20".into();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| told(&fakes, &film).1.outputs);
+            while !begun.exists() && !first.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let before = holds(&dir);
+            let refused = run(&other, &film, &|_| {}).unwrap_err().to_string();
+            let after = holds(&dir);
+            fs::write(&go, "").unwrap();
+            assert_eq!(first.join().unwrap(), [usual]);
+            assert!(refused.contains("another run is at work"), "{refused}");
+            assert_eq!(after, before);
+        });
+        assert!(!dir.exists());
+        fakes.separated(&film);
+        run(&other, &film, &|_| {}).unwrap();
+    }
+
+    /// A codec the free options name is not one that can be chosen, LPCM: a
+    /// track of it says its settings all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_of_a_codec_the_options_name_is_found_again() {
+        let mut fakes = Fakes::new("lpcm");
+        tagging(&mut fakes);
+        iamf_encoder(&mut fakes, "");
+        fakes.config.encoders = "iamf,iamf-bed".parse().unwrap();
+        fakes.config.iamf_opts = "--codec lpcm".into();
+        for mkv in [false, true] {
+            let film = Options {
+                mkv,
+                ..fakes.film("film.mkv")
+            };
+            fakes.separated(&film);
+            let first = told(&fakes, &film).1.outputs;
+            assert_eq!(told(&fakes, &film).1.resumed_at, None);
+            fakes.separated(&film);
+            assert_eq!(told(&fakes, &film).1.outputs, first);
+        }
+    }
+
+    /// `--replace` is about the usual name, whatever else is there or done.
+    #[cfg(unix)]
+    #[test]
+    fn the_usual_name_is_replaced_when_a_version_or_the_job_has_the_settings() {
+        let (mut fakes, film, usual) = made("usual-name", "");
+        let first = fs::read(&usual).unwrap();
+        fakes.config.iamf_opts = "--dialnorm -20".into();
+        assert_eq!(told(&fakes, &film).1.outputs, [versioned(&usual, 2)]);
+        let film = Options {
+            replace: Replace::Any,
+            ..film
+        };
+        // `-v2` has the settings asked for.
+        assert_eq!(told(&fakes, &film).1.outputs, std::slice::from_ref(&usual));
+        assert_ne!(fs::read(&usual).unwrap(), first);
+        // The job is done, and another track came back under its name.
+        fs::write(&usual, &first).unwrap();
+        let (_, again) = told(&fakes, &film);
+        assert_eq!(again.resumed_at, Some(Step::Remux));
+        assert_ne!(fs::read(&usual).unwrap(), first);
+        // Nothing is left to replace.
+        assert_eq!(told(&fakes, &film).1.resumed_at, None);
+    }
+
+    /// What a file is replaced for is seen again at the end: how the new
+    /// track was made after all, and whether the file is the one whose tags
+    /// were read, another run having finished right after.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_is_replaced_by_one_made_as_it_was_and_not_after_another_run() {
+        for (name, replace) in [("as-made", Replace::Nothing), ("as-told", Replace::Any)] {
+            let (mut fakes, film, usual) = made(name, "");
+            let mut job = fakes.separated(&film);
+            if replace == Replace::Any {
+                job.manifest.gain_db = 3.0;
+            }
+            let finished = fakes.tools.dir().join("finished");
+            let put = |config: &Config, manifest: &Manifest, place: &Place| {
+                fs::write(&finished, "new").unwrap();
+                existing::put(config, &finished, place, manifest, 0).unwrap()
+            };
+            let places = |config: &Config| existing::places(config, &job, &replace);
+            let first = fs::read(&usual).unwrap();
+            let place = places(&fakes.config).remove(0);
+            assert_eq!(place.version, 1);
+            // Its stems were kept from a run with another engine.
+            let mut other = job.manifest.clone();
+            other.inference = crate::config::Inference::default();
+            if replace == Replace::Nothing {
+                assert_eq!(put(&fakes.config, &other, &place), 2);
+                assert_eq!(fs::read(&usual).unwrap(), first);
+            } else {
+                // Agreed to, whatever was foreseen of it.
+                let same = fakes.separated(&film);
+                let place = existing::places(&fakes.config, &same, &replace).remove(0);
+                assert!(!place.replaces());
+                assert_eq!(put(&fakes.config, &other, &place), 1);
+                fs::write(&usual, &first).unwrap();
+            }
+            // Another run finishes once the tags are read.
+            let ffprobe = fakes.config.tools.ffprobe.take().unwrap();
+            let after = format!(
+                "'{}' \"$@\"\nfor file; do :; done\necho another run > \"$file\"",
+                ffprobe.display()
+            );
+            fakes.config.tools.ffprobe = Some(fakes.tools.script("ffprobe-after", &after));
+            let place = places(&fakes.config).remove(0);
+            fakes.config.tools.ffprobe = Some(ffprobe);
+            assert_eq!(place.version, 1);
+            assert!(put(&fakes.config, &job.manifest, &place) > 1);
+            assert_eq!(fs::read_to_string(&usual).unwrap(), "another run\n");
+        }
+    }
+
+    /// How the models are run decides nothing of what is resumed, and is
+    /// said all the same of a track to be made again; how much memory they
+    /// are given is not.
+    #[cfg(unix)]
+    #[test]
+    fn another_overlap_is_said_and_another_batch_is_not() {
+        let (mut fakes, film, _) = made("overlap", "");
+        let jobs = std::slice::from_ref(&film);
+        fakes.config.inference.batch_size = 7;
+        fakes.separated(&film);
+        assert_eq!(existing(&fakes.config, jobs), []);
+        fakes.config.inference = crate::config::Inference {
+            overlap: 50,
+            ..Default::default()
+        };
+        fakes.separated(&film);
+        let why = existing(&fakes.config, jobs)[0].why();
+        assert!(why.contains("original: msst, now pymss, 50 %"), "{why}");
+    }
+
+    /// Starting over keeps the stems that are still the run's, so the track
+    /// they give is the one that is there, whatever overlap is asked for now.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_of_stems_that_are_kept_is_found_when_a_run_starts_over() {
+        let (mut fakes, film, _) = made("over", "");
+        let mut job = fakes.separated(&film);
+        let made_with = fakes.config.inference;
+        fakes.config.inference = crate::config::Inference::default();
+        let again = Options {
+            restart: true,
+            ..film
+        };
+        for kept in [true, false] {
+            let of = |signature: String| {
+                Some(SeparateState {
+                    signature: if kept { signature } else { "other".into() },
+                    elements: vec!["10".into()],
+                    made_with: vec![crate::job::MadeWith {
+                        inference: made_with,
+                        elements: vec!["10".into()],
+                    }],
+                    unrecorded: None,
+                    lkfs: -20.0,
+                    identical: None,
+                })
+            };
+            job.manifest.separate_original = of(signature_original(&job.manifest));
+            job.manifest.separate_dub = of(signature_dub(&job.manifest));
+            job.save().unwrap();
+            let found = existing(&fakes.config, std::slice::from_ref(&again));
+            assert_eq!(found.is_empty(), kept, "{found:?}");
+        }
+    }
+
+    /// Hours pass between the question and the end of a run: a file that
+    /// came or changed meanwhile is not the one that was agreed to.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_that_came_during_the_run_is_never_replaced() {
+        for there in [false, true] {
+            let name = format!("meanwhile-{there}");
+            let (mut fakes, film, usual) = made(&name, "");
+            if !there {
+                fs::remove_file(&usual).unwrap();
+            }
+            let program = fakes.tools.dir().join("harlettizer-iamf");
+            fs::remove_file(program).unwrap();
+            iamf_encoder(
+                &mut fakes,
+                &format!("echo another run > '{}'", usual.display()),
+            );
+            fakes.config.iamf_opts = "--dialnorm -20".into();
+            let film = Options {
+                replace: Replace::Any,
+                ..film
+            };
+            let (said, outcome) = told(&fakes, &film);
+            assert_eq!(outcome.outputs, [versioned(&usual, 2)]);
+            assert_eq!(fs::read_to_string(&usual).unwrap(), "another run\n");
+            assert!(said.contains("and is kept"), "{said}");
+            // Which its tags say from then on.
+            let film = Options {
+                replace: Replace::Nothing,
+                ..film
+            };
+            let (_, again) = told(&fakes, &film);
+            assert_eq!(again.resumed_at, None);
+            assert_eq!(again.outputs, [versioned(&usual, 2)]);
+        }
+    }
+
+    /// Of several formats only those that differ go beside, and one `.mkv`
+    /// that holds them all differs when any does.
+    #[cfg(unix)]
+    #[test]
+    fn each_file_is_judged_by_the_tracks_it_holds() {
+        for mkv in [false, true] {
+            let mut fakes = Fakes::new(&format!("judged-{mkv}"));
+            settings_encoders(&mut fakes);
+            tagging(&mut fakes);
+            fakes.config.encoders = "dtsx,dee".parse().unwrap();
+            let film = Options {
+                mkv,
+                ..fakes.film("film.mkv")
+            };
+            fakes.separated(&film);
+            let first = told(&fakes, &film).1.outputs;
+            assert_eq!(first.len(), if mkv { 1 } else { 2 });
+            fakes.separated(&film);
+            assert_eq!(existing(&fakes.config, std::slice::from_ref(&film)), []);
+            fakes.config.dts_opts = "--no-curves".into();
+            // Two films, one of them new: one answer for both.
+            let films = [film, fakes.film("new.mkv")];
+            let found = existing(&fakes.config, &films);
+            assert_eq!(found.len(), 1, "{found:?}");
+            let (_, outcome) = told(&fakes, &films[0]);
+            for (before, now) in first.iter().zip(&outcome.outputs) {
+                let differs = *before == found[0].path;
+                let expected = versioned(before, if differs { 2 } else { 1 });
+                assert_eq!(*now, expected);
+                assert!(before.is_file());
+            }
+        }
     }
 }

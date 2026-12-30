@@ -21,11 +21,12 @@
 //! - `OMNIFROG_TOOL` — this program and its version, so a track says which
 //!   of the two tools made it.
 
-use crate::config::{Coded, Encoder, Track};
+use crate::config::{Coded, Config, Encoder, Track, names_codec};
 use crate::encode::{join, split};
 use crate::job::{Manifest, SeparateState};
 use crate::models::Catalogue;
-use crate::{Error, NAME, Result, VERSION};
+use crate::tools::{self, Tool};
+use crate::{Error, NAME, Result, VERSION, run};
 use serde_json::Value;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -173,6 +174,62 @@ fn published(manifest: &Manifest, track: impl Into<Track>) -> Result<String> {
         encode.remove("options");
     }
     serde_json::to_string(&value).map_err(|e| Error::msg(format!("the manifest as a tag: {e}")))
+}
+
+/// What `track` is made with, as its tag would say it: two of them compare
+/// whatever run, machine or directory each is from.
+pub fn recipe(manifest: &Manifest, track: Track) -> Option<Manifest> {
+    recorded(&published(manifest, track).ok()?)
+}
+
+/// The recipe in a track's tag. What the tag leaves out, being a resume's
+/// alone, is empty.
+fn recorded(tag: &str) -> Option<Manifest> {
+    let mut value: Value = serde_json::from_str(tag).ok()?;
+    let object = value.as_object_mut()?;
+    for state in ["extract", "master", "encode"] {
+        object.remove(state);
+    }
+    // Free options that name the codec say it, whichever it is.
+    if object
+        .get("iamf_opts")
+        .and_then(Value::as_str)
+        .is_some_and(names_codec)
+    {
+        object.remove("iamf_codec");
+    }
+    for (key, empty) in [("done", Value::from(0)), ("hz_opts", Value::from(""))] {
+        object.entry(key).or_insert(empty);
+    }
+    for separated in ["separate_original", "separate_dub"] {
+        if let Some(Value::Object(inner)) = object.get_mut(separated) {
+            inner.entry("signature").or_insert("".into());
+        }
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// The recipe of each track of the file at `path` that carries one; none
+/// when one of them cannot be read, or it was made by something else.
+pub fn read(config: &Config, path: &Path) -> Vec<Manifest> {
+    let Ok(ffprobe) = tools::require(config, Tool::Ffprobe) else {
+        return Vec::new();
+    };
+    let mut command = run::command(ffprobe);
+    command
+        .args(["-v", "error", "-select_streams", "a", "-of", "json"])
+        .args(["-show_entries", "stream_tags=OMNIFROG_MANIFEST"])
+        .arg(path);
+    let said = run::output(command)
+        .ok()
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        .unwrap_or_default();
+    let streams = said["streams"].as_array().into_iter().flatten();
+    streams
+        .filter_map(|stream| stream["tags"]["OMNIFROG_MANIFEST"].as_str())
+        .map(recorded)
+        .collect::<Option<_>>()
+        .unwrap_or_default()
 }
 
 /// What separates the parts of a path, on any system: a manifest made on

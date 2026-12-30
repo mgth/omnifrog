@@ -437,6 +437,11 @@ pub struct Manifest {
         with = "one_or_many"
     )]
     pub outputs: Vec<PathBuf>,
+    /// The version of each of those names this run writes, where another's
+    /// track keeps the name itself ([`crate::existing`]); empty is the names
+    /// themselves. Decided by each run from the files that are there.
+    #[serde(skip)]
+    pub versions: Vec<u32>,
     /// Keys a later version wrote and this one does not know, kept so a
     /// job is not downgraded by being read.
     #[serde(flatten, default)]
@@ -497,6 +502,7 @@ impl Manifest {
             encodes: Vec::new(),
             out_dir: None,
             outputs: Vec::new(),
+            versions: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -543,7 +549,7 @@ impl Manifest {
     /// What a trial puts in a name: its length and where it starts, exactly,
     /// so that two passages are two files, `trial-300s-from-1h02m03`. Empty
     /// for the whole film.
-    fn trial_part(&self) -> String {
+    pub(crate) fn trial_part(&self) -> String {
         if !self.is_trial() {
             return String::new();
         }
@@ -817,7 +823,7 @@ const HASH: usize = 9;
 /// spelled out rather than taken from the standard library, whose hasher may
 /// change between releases: a job has to find its directory again after an
 /// upgrade.
-fn cut(name: &str, head: &str) -> String {
+pub(crate) fn cut(name: &str, head: &str) -> String {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in name.bytes() {
         hash ^= u32::from(byte);
@@ -830,6 +836,19 @@ fn cut(name: &str, head: &str) -> String {
 /// after the film's name ([`Job::named`]).
 fn undotted(value: f64) -> String {
     value.to_string().replace('.', "_")
+}
+
+/// `path` for the first version, `<name>-v2.mka` for the second, with the
+/// film's part cut where the number leaves no room for it ([`fitted`]).
+pub(crate) fn versioned(path: &Path, version: u32) -> PathBuf {
+    if version <= 1 {
+        return path.to_path_buf();
+    }
+    let part = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().display().to_string();
+    let (stem, extension) = (part(path.file_stem()), part(path.extension()));
+    let label = stem.rfind('.').unwrap_or(stem.len());
+    let rest = format!("{}-v{version}.{extension}", &stem[label..]);
+    path.with_file_name(fitted(&stem[..label], &rest, LONGEST_NAME))
 }
 
 impl Job {
@@ -998,10 +1017,25 @@ impl Job {
                 .map(Path::to_path_buf)
                 .unwrap_or_default(),
         };
+        let versions = self.manifest.versions.iter().copied();
         self.output_names()
             .into_iter()
-            .map(|name| dir.join(name))
+            .zip(versions.chain(std::iter::repeat(1)))
+            .map(|(name, version)| versioned(&dir.join(name), version))
             .collect()
+    }
+
+    /// The job for this run alone, until what is returned is dropped: another
+    /// would write the same files and clean them away. The lock is beside the
+    /// directory, `.omnifrog~<hash>.lock`, and stays there as the
+    /// separation's does ([`crate::worker::Lock`]).
+    pub(crate) fn alone(&self) -> Result<fs::File> {
+        let work = self.dir.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(work).map_err(|e| Error::io(work, e))?;
+        let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        // `Film` and `film` are one directory on Windows.
+        let path = work.join(format!(".{}.lock", cut(&name.to_lowercase(), crate::NAME)));
+        crate::worker::hold(&path, "another run is at work on this film")
     }
 
     /// Remove what this program put in the job's directory, and the
@@ -1032,10 +1066,14 @@ impl Job {
     /// or when its manifest cannot be read. It touches nothing, for a job
     /// whose turn has not come.
     pub(crate) fn left_at(dir: &Path) -> u32 {
-        fs::read_to_string(dir.join("manifest.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Manifest>(&text).ok())
-            .map_or(0, |manifest| manifest.done)
+        Self::left(dir).map_or(0, |manifest| manifest.done)
+    }
+
+    /// What the last run left in `dir`, if it can be read; it too touches
+    /// nothing.
+    pub(crate) fn left(dir: &Path) -> Option<Manifest> {
+        let text = fs::read_to_string(dir.join("manifest.json")).ok()?;
+        serde_json::from_str(&text).ok()
     }
 
     /// The manifest a previous run left, or `None`. An unreadable one is
@@ -1155,6 +1193,7 @@ pub(crate) mod tests {
             encodes: Vec::new(),
             out_dir: None,
             outputs: Vec::new(),
+            versions: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -1678,6 +1717,28 @@ pub(crate) mod tests {
         let read: Manifest = serde_json::from_value(value).unwrap();
         assert_eq!(read.iamf_opts, "");
         assert_eq!(read.resume_at(Some(&manifest())), None);
+    }
+
+    #[test]
+    fn a_job_is_held_however_its_film_is_capitalized() {
+        let work = std::env::temp_dir().join(format!("omnifrog-alone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let config = Config {
+            work_dir: Some(work.clone()),
+            ..Config::default()
+        };
+        let film = |name: &str| {
+            let mut m = manifest();
+            m.source = name.into();
+            Job::new(&config, m)
+        };
+        let held = film("Film.mkv").alone().unwrap();
+        let refused = film("film.mkv").alone().unwrap_err().to_string();
+        assert!(refused.contains("another run is at work"), "{refused}");
+        film("Another.mkv").alone().unwrap();
+        drop(held);
+        film("film.mkv").alone().unwrap();
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]

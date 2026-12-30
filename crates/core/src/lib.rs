@@ -21,6 +21,7 @@ pub mod doctor;
 pub mod download;
 pub mod duplicates;
 pub mod encode;
+pub mod existing;
 pub mod extract;
 #[cfg(all(test, unix))]
 mod fake;
