@@ -703,10 +703,14 @@ left out for the rest of the step, and what it did not make is made here. A mach
 sees no GPU, whose omnifrog is another version, or whose card is under a ROCm override it cannot
 run (see [Linux](#linux)), is left out from the start, and the progress says why.
 
-**While the last remote passes finish.** Once this machine runs out of original elements,
-it uses the local dub worker loaded during extraction to separate a channel one block at a time.
-The dub step continues with that worker, including its partial channel and the fade between
-blocks. The original takes priority again at the next block if a remote returns a pass.
+**While the last passes of the original finish.** A machine that runs out of original elements,
+this one or a remote, does not wait for the others: it uses its own dub worker loaded during
+extraction to separate a channel one block at a time. No two machines take the same channel, and
+the dub step continues with that worker, including its partial channel and the fade between
+blocks. The original takes priority again at the next block if a machine returns a pass. Once the
+original is over, this machine goes on with the dub for as long as a remote is on its block, so
+the original's step can end after a block of the dub. A remote that fails on a channel puts it
+back in line for this machine, and one whose block has not moved for a minute by then is let go.
 This overlap requires pymss and a dub processed one channel at a time.
 
 **Recovery.** This machine starts a second copy of a remote pass after a minute in which nothing
