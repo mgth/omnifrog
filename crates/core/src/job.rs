@@ -1033,7 +1033,8 @@ impl Job {
         let work = self.dir.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(work).map_err(|e| Error::io(work, e))?;
         let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
-        let path = work.join(format!(".{}.lock", cut(&name, crate::NAME)));
+        // `Film` and `film` are one directory on Windows.
+        let path = work.join(format!(".{}.lock", cut(&name.to_lowercase(), crate::NAME)));
         crate::worker::hold(&path, "another run is at work on this film")
     }
 
@@ -1716,6 +1717,28 @@ pub(crate) mod tests {
         let read: Manifest = serde_json::from_value(value).unwrap();
         assert_eq!(read.iamf_opts, "");
         assert_eq!(read.resume_at(Some(&manifest())), None);
+    }
+
+    #[test]
+    fn a_job_is_held_however_its_film_is_capitalized() {
+        let work = std::env::temp_dir().join(format!("omnifrog-alone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let config = Config {
+            work_dir: Some(work.clone()),
+            ..Config::default()
+        };
+        let film = |name: &str| {
+            let mut m = manifest();
+            m.source = name.into();
+            Job::new(&config, m)
+        };
+        let held = film("Film.mkv").alone().unwrap();
+        let refused = film("film.mkv").alone().unwrap_err().to_string();
+        assert!(refused.contains("another run is at work"), "{refused}");
+        film("Another.mkv").alone().unwrap();
+        drop(held);
+        film("film.mkv").alone().unwrap();
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
