@@ -706,6 +706,11 @@ fn run_logged(
             }
             Step::Remux => {
                 announce(step, progress);
+                // A run at a time: another of the same job writes the same
+                // files under the same temporary names.
+                let path = job.master_dir().join("remux.lock");
+                let alone = std::fs::File::create(&path).map_err(|e| Error::io(&path, e))?;
+                alone.lock().map_err(|e| Error::io(&path, e))?;
                 let made = job.manifest.tracks();
                 let names = remux::track_names(&made, &job.manifest.dts_opts);
                 let mut streams = Vec::new();
@@ -3782,6 +3787,61 @@ echo ']}}'"#,
         fakes.config.iamf_opts.clear();
         assert_eq!(told(&fakes, &film).1.outputs, [versioned(&usual, 3)]);
         assert_eq!(fs::read_to_string(&usual).unwrap(), both);
+    }
+
+    /// Two runs that finish one job at once both write whole files.
+    #[cfg(unix)]
+    #[test]
+    fn two_runs_of_a_finished_job_do_not_write_into_each_other_s_file() {
+        let (mut fakes, film, usual) = made("two-runs", "");
+        let whole = fs::metadata(&usual).unwrap().len();
+        fs::write(&usual, "from elsewhere").unwrap();
+        let mkvmerge = fakes.config.tools.mkvmerge.take().unwrap();
+        let slow = format!("'{}' \"$@\"\nsleep 0.5", mkvmerge.display());
+        fakes.config.tools.mkvmerge = Some(fakes.tools.script("mkvmerge-slow", &slow));
+        let film = Options {
+            replace: Replace::Any,
+            ..film
+        };
+        let mut outputs: Vec<PathBuf> = std::thread::scope(|scope| {
+            let after = |millis| {
+                let (fakes, film) = (&fakes, &film);
+                scope.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(millis));
+                    told(fakes, film).1.outputs.remove(0)
+                })
+            };
+            // The second comes while the first is writing.
+            [after(0), after(250)].map(|run| run.join().unwrap()).into()
+        });
+        outputs.sort();
+        for output in &outputs {
+            assert_eq!(fs::metadata(output).unwrap().len(), whole);
+        }
+        assert!(outputs.contains(&usual), "{outputs:?}");
+    }
+
+    /// A codec the free options name is not one that can be chosen, LPCM: a
+    /// track of it says its settings all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_of_a_codec_the_options_name_is_found_again() {
+        let mut fakes = Fakes::new("lpcm");
+        tagging(&mut fakes);
+        iamf_encoder(&mut fakes, "");
+        fakes.config.encoders = "iamf,iamf-bed".parse().unwrap();
+        fakes.config.iamf_opts = "--codec lpcm".into();
+        for mkv in [false, true] {
+            let film = Options {
+                mkv,
+                ..fakes.film("film.mkv")
+            };
+            fakes.separated(&film);
+            let first = told(&fakes, &film).1.outputs;
+            assert_eq!(told(&fakes, &film).1.resumed_at, None);
+            fakes.separated(&film);
+            assert_eq!(told(&fakes, &film).1.outputs, first);
+        }
     }
 
     /// `--replace` is about the usual name, whatever else is there or done.

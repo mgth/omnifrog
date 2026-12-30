@@ -21,7 +21,7 @@
 //! - `OMNIFROG_TOOL` — this program and its version, so a track says which
 //!   of the two tools made it.
 
-use crate::config::{Coded, Config, Encoder, Track};
+use crate::config::{Coded, Config, Encoder, Track, names_codec};
 use crate::encode::{join, split};
 use crate::job::{Manifest, SeparateState};
 use crate::models::Catalogue;
@@ -189,6 +189,14 @@ fn recorded(tag: &str) -> Option<Manifest> {
     let object = value.as_object_mut()?;
     for state in ["extract", "master", "encode"] {
         object.remove(state);
+    }
+    // Free options that name the codec say it, whichever it is.
+    if object
+        .get("iamf_opts")
+        .and_then(Value::as_str)
+        .is_some_and(names_codec)
+    {
+        object.remove("iamf_codec");
     }
     for (key, empty) in [("done", Value::from(0)), ("hz_opts", Value::from(""))] {
         object.entry(key).or_insert(empty);
