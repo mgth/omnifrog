@@ -11,7 +11,7 @@
 //! run, not the window.
 
 use omnifrog_core::config::{Config, Encoders, Inference};
-use omnifrog_core::existing::Replace;
+use omnifrog_core::existing::{Existing, Replace};
 use omnifrog_core::models::{self, Catalogue};
 use omnifrog_core::pipeline;
 use omnifrog_core::progress::Event;
@@ -37,13 +37,17 @@ pub enum Request {
     },
     /// Download models, by catalogue key.
     Fetch { keys: Vec<String> },
-    /// Re-voice a film.
-    Dub(Dub),
+    /// Re-voice a film, or ask first ([`Reply::Ask`]).
+    Dub(Box<Dub>),
 }
 
-/// A run, as the window words it; the rest is the configuration's.
+/// A run, as the window words it; the rest is its configuration's.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Dub {
+    /// The window's when the run was asked for. The file may be another by
+    /// the time a worker reads it, and what was looked for and agreed to
+    /// goes with these settings.
+    pub config: Config,
     pub source: PathBuf,
     #[serde(default)]
     pub more: Vec<PathBuf>,
@@ -60,10 +64,10 @@ pub struct Dub {
     pub cancel_duplicates: Option<bool>,
     pub out_dir: Option<PathBuf>,
     pub restart: bool,
-    /// The tracks made with other settings that may be replaced, once
-    /// somebody was shown them.
+    /// The tracks made with other settings that may be replaced; `None`
+    /// until somebody was asked.
     #[serde(default)]
-    pub replace: Replace,
+    pub replace: Option<Replace>,
 }
 
 impl Dub {
@@ -81,7 +85,7 @@ impl Dub {
             cancel_duplicates: self.cancel_duplicates,
             out_dir: self.out_dir.clone(),
             restart: self.restart,
-            replace: self.replace.clone(),
+            replace: self.replace.clone().unwrap_or_default(),
             ..Default::default()
         };
         let mut jobs = vec![options.clone()];
@@ -95,6 +99,29 @@ impl Dub {
     }
 }
 
+/// A run that did not start, and the tracks made with other settings that
+/// are where it would write its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Asked {
+    pub dub: Dub,
+    pub existing: Vec<Existing>,
+}
+
+impl Asked {
+    /// The run to start: `replace` is for the tracks that were shown, and
+    /// for no other.
+    pub fn answered(self, replace: bool) -> Dub {
+        let replace = match replace {
+            true => Replace::These(self.existing),
+            false => Replace::Nothing,
+        };
+        Dub {
+            replace: Some(replace),
+            ..self.dub
+        }
+    }
+}
+
 /// One line of a worker's standard output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
@@ -105,6 +132,9 @@ pub enum Reply {
     Progress {
         event: Event,
     },
+    /// What to ask before the run is started again with the answer: this one
+    /// is then done, having written nothing.
+    Ask(Box<Asked>),
     /// The work is done; `outputs` are the tracks a run wrote, none for
     /// anything else.
     Done {
@@ -138,7 +168,7 @@ pub fn serve() -> std::process::ExitCode {
         Err(e) => Reply::Failed {
             error: format!("the window sent a request this worker does not read: {e}"),
         },
-        Ok(request) => match std::panic::catch_unwind(|| perform(&request)) {
+        Ok(request) => match std::panic::catch_unwind(|| perform(&request, &send)) {
             Ok(Ok(outputs)) => Reply::Done { outputs },
             Ok(Err(error)) => Reply::Failed { error },
             Err(panic) => Reply::Failed {
@@ -162,15 +192,21 @@ pub fn serve() -> std::process::ExitCode {
     }
 }
 
-fn send(reply: &Reply) {
-    if let Ok(text) = serde_json::to_string(reply) {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{text}");
-        let _ = out.flush();
-    }
+/// Whether `reply` can be said: JSON has no word for a date before 1970.
+fn send(reply: &Reply) -> bool {
+    let Ok(text) = serde_json::to_string(reply) else {
+        return false;
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}");
+    let _ = out.flush();
+    true
 }
 
-fn perform(request: &Request) -> Result<Vec<PathBuf>, String> {
+fn perform(
+    request: &Request,
+    send: &(dyn Fn(&Reply) -> bool + Sync),
+) -> Result<Vec<PathBuf>, String> {
     // A trace is for the run's log, which the run keeps here: the window
     // has nothing to do with it.
     let progress = |event: Event| {
@@ -213,11 +249,25 @@ fn perform(request: &Request) -> Result<Vec<PathBuf>, String> {
             Ok(Vec::new())
         }
         Request::Dub(dub) => {
-            let config = Config::load().map_err(text)?;
             let jobs = dub.jobs();
+            // Here and not in the window, which may not be on screen to go
+            // on from there when there is nothing to ask.
+            if dub.replace.is_none() {
+                progress(Event::message("looking at the tracks already there"));
+                let existing = pipeline::existing(&dub.config, &jobs);
+                let asked = |existing| {
+                    let dub = Dub::clone(dub);
+                    Reply::Ask(Box::new(Asked { dub, existing }))
+                };
+                // Those that cannot be told are kept, as by any run nobody
+                // answered for.
+                if !existing.is_empty() && send(&asked(existing)) {
+                    return Ok(Vec::new());
+                }
+            }
             let mut last = Vec::new();
             pipeline::run_series(
-                &config,
+                &dub.config,
                 &jobs,
                 &progress,
                 |i, path| {
@@ -283,4 +333,201 @@ fn watch_parent() {
         }
         std::process::exit(1);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnifrog_core::config::{Encoder, Engine, IamfCodec, Remote};
+    use omnifrog_core::tls::{Group, Suite, Tls};
+
+    /// The settings reach the worker as the window has them, on the one line
+    /// it reads.
+    #[test]
+    fn a_run_takes_its_configuration_to_the_worker() {
+        let mut config = Config {
+            work_dir: Some("/films/the work é".into()),
+            models_dir: Some("/models".into()),
+            python: Some("/venv/bin/python".into()),
+            msst_dir: Some("/msst".into()),
+            encoders: "iamf,hz,dee".parse().unwrap(),
+            hz_opts: "--gpu hip --title 'a \"b\"'".into(),
+            dee_elements: Some(14),
+            joc_opts: "--bitrate 640".into(),
+            dts_opts: "--layout 7.1".into(),
+            iamf_opts: "--dialnorm -20\n--frame-size 960".into(),
+            iamf_codecs: "flac,opus".parse().unwrap(),
+            iamf_bitrate: 96,
+            iamf_bits: Some(24),
+            cancel_duplicates: false,
+            keep_work: true,
+            remotes: vec![
+                Remote::new("user@gpu-box"),
+                Remote {
+                    host: "other".into(),
+                    command: "DATA=/srv /opt/omnifrog".into(),
+                    idle_below_gib: 0.1,
+                    batch_size: 0,
+                },
+            ],
+            tls: Tls {
+                groups: vec![Group::P384, Group::X25519Mlkem768],
+                suites: vec![Suite::Aes128Gcm],
+            },
+            inference: Inference {
+                engine: Engine::Msst,
+                overlap: 5,
+                block_seconds: 60,
+                batch_size: 0,
+            },
+            pairs: omnifrog_core::config::Pairs::ALL,
+            ..Config::default()
+        };
+        config.models.vo = "one".into();
+        config.models.vf = "two".into();
+        let tools = &mut config.tools;
+        for (n, tool) in [
+            &mut tools.ffmpeg,
+            &mut tools.ffprobe,
+            &mut tools.mkvmerge,
+            &mut tools.harletty,
+            &mut tools.harlettizer,
+            &mut tools.dee,
+            &mut tools.wine,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *tool = Some(format!("/tools/{n}").into());
+        }
+        config.extra.insert("later".into(), vec![1, 2].into());
+        let one = Config {
+            encoders: Encoder::Joc.into(),
+            iamf_codecs: IamfCodec::Opus.into(),
+            ..config.clone()
+        };
+        for config in [config, one, Config::default()] {
+            let dub = Dub {
+                config: config.clone(),
+                ..Default::default()
+            };
+            let line = serde_json::to_string(&Request::Dub(Box::new(dub))).unwrap();
+            assert!(!line.contains('\n'), "{line}");
+            let Request::Dub(read) = serde_json::from_str(&line).unwrap() else {
+                panic!("{line}");
+            };
+            assert_eq!(read.config, config);
+            assert_eq!(read.replace, None);
+        }
+        // Without one it is not a run on the defaults.
+        let mut bare = serde_json::to_value(Dub::default()).unwrap();
+        bare.as_object_mut().unwrap().remove("config");
+        let refused = serde_json::from_value::<Dub>(bare).unwrap_err();
+        assert!(refused.to_string().contains("config"), "{refused}");
+    }
+
+    /// Two films of one name, refused for the folder they would share: the
+    /// run's own, not the file's.
+    #[test]
+    fn a_run_is_made_with_the_configuration_it_came_with() {
+        let dub = Dub {
+            config: Config {
+                work_dir: Some("/carried".into()),
+                ..Config::default()
+            },
+            source: "/films/one/film.mkv".into(),
+            more: vec!["/films/two/film.mkv".into()],
+            replace: Some(Replace::Nothing),
+            ..Default::default()
+        };
+        let refused = perform(&Request::Dub(Box::new(dub)), &|_| true).unwrap_err();
+        let folder = PathBuf::from("/carried").join("");
+        assert!(refused.contains(&folder.display().to_string()), "{refused}");
+    }
+
+    /// One worker looks and runs: with nothing in the way it goes on by
+    /// itself. It looks, too, with the configuration it came with, whose
+    /// tools are the only ones that read this film.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_goes_on_by_itself_unless_there_is_something_to_ask() {
+        let dir = std::env::temp_dir().join(format!("omnifrog-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // ffprobe, and harletty about the first track.
+        // Written by another process: none started here holds it open.
+        let script = r#"cat > tool <<'end'
+#!/bin/sh
+case " $* " in
+*" truehd "*) echo '{"schema":1,"channels":8,"spatial":{"label":"scene"}}' ;;
+*) echo '{"streams":[
+{"index":0,"codec_type":"audio","codec_name":"truehd","channels":8},
+{"index":1,"codec_type":"audio","codec_name":"ac3","channels":2}],"format":{"duration":"1"}}' ;;
+esac
+end
+chmod +x tool; : > film.mkv"#;
+        let mut write = std::process::Command::new("sh");
+        write.arg("-c").arg(script).current_dir(&dir);
+        assert!(write.status().unwrap().success());
+
+        let tool = Some(dir.join("tool"));
+        let mut dub = Dub {
+            source: dir.join("film.mkv"),
+            original: Some(1),
+            dub: Some(2),
+            ..Default::default()
+        };
+        dub.config.work_dir = Some(dir.join("work"));
+        dub.config.tools.ffprobe = tool.clone();
+        dub.config.tools.ffmpeg = tool.clone();
+        dub.config.tools.harletty = tool;
+        dub.config.tools.harlettizer = Some(dir.join("none"));
+        // What it says, what it asks, and whether the run began.
+        let worker = |dub: &Dub| {
+            let lines = std::sync::Mutex::new(Vec::new());
+            let result = perform(&Request::Dub(Box::new(dub.clone())), &|reply| {
+                let line = serde_json::to_string(reply);
+                line.map(|line| lines.lock().unwrap().push(line)).is_ok()
+            });
+            let lines = lines.into_inner().unwrap();
+            let asked = lines
+                .iter()
+                .find_map(|line| match serde_json::from_str(line).unwrap() {
+                    Reply::Ask(asked) => Some(*asked),
+                    _ => None,
+                });
+            let ran = lines.iter().any(|line| line.contains("original: track 1"));
+            // No run goes far without an encoder.
+            assert_eq!(result.is_err(), ran, "{result:?}");
+            (lines.join("\n"), asked, ran)
+        };
+        let usual = dir.join("film.Omnifrog-gfu3-kf2b-hz.mka");
+        std::fs::write(&usual, "from elsewhere").unwrap();
+        let (said, asked, ran) = worker(&dub);
+        assert!(said.contains("looking at the tracks"), "{said}");
+        assert!(!ran && !dir.join("work").exists(), "{said}");
+        let asked = asked.unwrap();
+        assert_eq!(asked.existing.len(), 1);
+        assert_eq!(asked.existing[0].path, usual);
+        assert_eq!(asked.dub.config, dub.config);
+
+        // Answered, it does not ask again.
+        for replace in [true, false] {
+            let (said, again, ran) = worker(&asked.clone().answered(replace));
+            assert!(again.is_none() && ran, "{said}");
+            assert!(!said.contains("looking at the tracks"), "{said}");
+        }
+        // A date that cannot be told is no reason to stop there.
+        let file = std::fs::File::options().write(true).open(&usual).unwrap();
+        let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        file.set_modified(old).unwrap();
+        let (said, asked, ran) = worker(&dub);
+        assert!(asked.is_none() && ran, "{said}");
+        assert_eq!(std::fs::read_to_string(&usual).unwrap(), "from elsewhere");
+
+        std::fs::remove_file(&usual).unwrap();
+        let (said, asked, ran) = worker(&dub);
+        assert!(asked.is_none() && ran, "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

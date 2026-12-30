@@ -527,7 +527,7 @@ track of the same name what it was made with:
   `…-hz-v2.mka`, then `-v3`. The run says which file it keeps and what differs. The next run with
   the same settings finds that one again, whatever its number. `--replace` writes over the track of
   the usual name instead. The window asks, once for all the films and before the first starts: keep
-  both, or replace those it lists.
+  both, or replace those it lists; one that changed since is kept.
 
 What is compared: the film and its two tracks, the passage, the models, the pairs, the engine and the
 overlap of the separation, the gain, the duplicates, and the options of the track's encoder. What is

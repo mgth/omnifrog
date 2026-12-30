@@ -1,13 +1,12 @@
 //! The window's state, and what loads in the background.
 
 use crate::edit::Edit;
-use crate::run::{Kind, Run};
-use crate::task::{self, Request};
+use crate::run::{Ending, Kind, Run};
+use crate::task::{Asked, Dub, Request};
 use crate::theme::{self, icon, palette};
 use egui::{Button, RichText, Ui};
 use omnifrog_core::config::{Config, Inference, Track};
 use omnifrog_core::doctor::{self, Check, Status};
-use omnifrog_core::existing::{Existing, Replace};
 use omnifrog_core::judge;
 use omnifrog_core::models::Catalogue;
 use omnifrog_core::probe::{self, Media};
@@ -46,29 +45,6 @@ pub enum Loaded {
         chosen: Option<(u32, u32)>,
     },
     Judged(Question, Judged),
-    /// The tracks made with other settings where a run asked for would
-    /// write its own.
-    Existing(Vec<Existing>),
-}
-
-/// A run asked for, until it is known what it may replace.
-pub struct Asked {
-    pub dub: task::Dub,
-    /// What to ask about; `None` while it is being looked for.
-    pub existing: Option<Vec<Existing>>,
-}
-
-impl Asked {
-    /// The run to start: `replace` is for the tracks that were shown, and
-    /// for no other.
-    pub fn answered(self, replace: bool) -> task::Dub {
-        let mut dub = self.dub;
-        if replace {
-            let shown = self.existing.unwrap_or_default();
-            dub.replace = Replace::These(shown.into_iter().map(|found| found.path).collect());
-        }
-        dub
-    }
 }
 
 /// The harlettizer configured and the options of each track it writes.
@@ -141,6 +117,7 @@ pub struct App {
     pub form: DubForm,
 
     pub run: Option<Run>,
+    /// What the last run asked instead of starting.
     pub asked: Option<Asked>,
     loaded_tx: Sender<Loaded>,
     loaded_rx: Receiver<Loaded>,
@@ -552,23 +529,28 @@ impl App {
         self.start(Kind::Fetch, title, Request::Fetch { keys });
     }
 
-    /// Ask for the run of the form. It starts at once unless a track made
-    /// with other settings is in its place: that is asked about first, for
-    /// every film, and [`App::answer`] starts it.
+    /// Start the run of the form. Where a track made with other settings is
+    /// in its place, it asks about it first, for every film, and
+    /// [`App::answer`] starts it again.
     pub fn dub(&mut self) {
-        let Some(source) = self.source.clone() else {
-            return;
-        };
-        if self.busy() {
+        if self.source.is_none() || self.busy() {
             return;
         }
-        // The worker reads the configuration from disk.
+        // Nothing starts on a file that changed behind the window.
         self.save_config();
         if self.config_detached {
             return;
         }
-        let dub = task::Dub {
-            source,
+        if let Some(dub) = self.asked_for() {
+            self.start_dub(dub);
+        }
+    }
+
+    /// The run of the form, with the configuration as it is now.
+    fn asked_for(&self) -> Option<Dub> {
+        Some(Dub {
+            config: self.config.clone(),
+            source: self.source.clone()?,
             more: self.more.clone(),
             original: self.original,
             dub: self.dub,
@@ -580,29 +562,22 @@ impl App {
             cancel_duplicates: Some(self.form.cancel_duplicates),
             out_dir: self.form.out_dir.clone(),
             restart: self.form.restart,
-            replace: Replace::Nothing,
-        };
-        let (config, jobs) = (self.config.clone(), dub.jobs());
-        self.asked = Some(Asked {
-            dub,
-            existing: None,
-        });
-        self.background(move || Loaded::Existing(pipeline::existing(&config, &jobs)));
+            replace: None,
+        })
     }
 
-    /// Start the run asked for: over the tracks that were shown, or beside
+    /// Start the run that asked: over the tracks that were shown, or beside
     /// them; `None` drops it.
     pub fn answer(&mut self, replace: Option<bool>) {
-        let (Some(asked), Some(replace)) = (self.asked.take(), replace) else {
-            return;
-        };
-        let dub = asked.answered(replace);
-        let name = dub
-            .source
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.start(Kind::Dub, name, Request::Dub(dub));
+        if let (Some(asked), Some(replace)) = (self.asked.take(), replace) {
+            self.start_dub(asked.answered(replace));
+        }
+    }
+
+    fn start_dub(&mut self, dub: Dub) {
+        let name = dub.source.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
+        self.start(Kind::Dub, name, Request::Dub(Box::new(dub)));
     }
 
     /// Not while the configuration is unreadable: the request would be
@@ -647,12 +622,6 @@ impl App {
                         self.tab = Tab::Setup;
                     }
                 }
-                Loaded::Existing(found) if found.is_empty() => self.answer(Some(false)),
-                Loaded::Existing(found) => {
-                    if let Some(asked) = &mut self.asked {
-                        asked.existing = Some(found);
-                    }
-                }
                 Loaded::Probe {
                     id,
                     path,
@@ -673,10 +642,19 @@ impl App {
                 }
             }
         }
-        if let Some(run) = &mut self.run
-            && run.pump()
-            && matches!(run.kind, Kind::Setup | Kind::Fetch)
+        let Some(run) = &mut self.run else {
+            return;
+        };
+        if !run.pump() {
+            return;
+        }
+        if let Some(asked) = run.question.take()
+            && !matches!(run.ending, Some((Ending::Stopped, _)))
         {
+            // Nothing was run: the question takes the place of its panel.
+            self.asked = Some(asked);
+            self.run = None;
+        } else if matches!(run.kind, Kind::Setup | Kind::Fetch) {
             // setup writes the venv and MSST into the configuration. A file
             // edited into an unreadable one meanwhile is reported, and
             // protected, as at start.
@@ -831,6 +809,8 @@ fn probe_tools(config: &Config) -> [&Option<PathBuf>; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::{child::tests::soon, task::Reply};
     use omnifrog_core::config::{ENV_CONFIG, ENV_DATA, Encoder};
     use std::fs;
 
@@ -842,7 +822,7 @@ mod tests {
         let path = dir.join("config.yaml");
         let broken = "work_dir: /films/work\ntls: {group: [X25519MLKEM768]}\n";
         fs::write(&path, broken).unwrap();
-        // The only test of this binary that sets or reads the environment.
+        // The only test of this binary that sets the environment.
         unsafe {
             std::env::set_var(ENV_CONFIG, &path);
             std::env::set_var(ENV_DATA, dir.join("data"));
@@ -928,7 +908,71 @@ mod tests {
         app.config.keep_work = false;
         app.save_config();
         assert!(!app.config_detached);
+
+        // A run takes its settings along, and nobody was asked yet.
+        let dub = app.asked_for().unwrap();
+        assert_eq!(dub.config, app.config);
+        assert_ne!(dub.config, Config::default());
+        assert_eq!(dub.replace, None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A run that asked, over films and settings the window has not.
+    #[cfg(unix)]
+    fn that_asked() -> (App, Asked) {
+        use omnifrog_core::existing::Existing;
+        let mut dub = Dub {
+            source: "/films/first.mkv".into(),
+            ..Default::default()
+        };
+        dub.config.hz_opts = "--gpu hip".into();
+        let asked = Asked {
+            dub,
+            existing: vec![Existing {
+                path: "/films/first.mka".into(),
+                stamp: Some((5, Some(std::time::SystemTime::now()))),
+                differs: vec!["gain of the voices: 0 dB, now 3 dB".into()],
+            }],
+        };
+        let ctx = egui::Context::default();
+        let mut app = App::build(&ctx, Ok(Config::default()), None, false);
+        app.run = Some(crate::run::tests::told(&[
+            Reply::Ask(Box::new(asked.clone())),
+            Reply::Done {
+                outputs: Vec::new(),
+            },
+        ]));
+        (app, asked)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_asked_leaves_its_question_and_no_panel() {
+        let (mut app, asked) = that_asked();
+        assert!(soon(|| {
+            app.drain();
+            app.run.is_none()
+        }));
+        assert!(app.busy());
+        let there = app.asked.take().unwrap();
+        assert_eq!(there.existing, asked.existing);
+        assert_eq!(there.dub.source, asked.dub.source);
+        assert_eq!(there.dub.config, asked.dub.config);
+        assert!(!app.busy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_stopped_before_its_question_is_read_asks_nothing() {
+        let (mut app, _) = that_asked();
+        app.run.as_mut().unwrap().stop();
+        assert!(soon(|| {
+            app.drain();
+            !app.busy()
+        }));
+        assert!(app.asked.is_none());
+        let ending = app.run.unwrap().ending;
+        assert!(matches!(ending, Some((Ending::Stopped, _))));
     }
 
     #[test]

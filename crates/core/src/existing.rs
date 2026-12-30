@@ -20,9 +20,11 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// A track made otherwise that has the name a run would give its own.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Existing {
     pub path: PathBuf,
+    /// The file that was looked at: another may have that name since.
+    pub stamp: Option<Stamp>,
     /// Each setting that differs, with both its values; empty when nothing
     /// says what the track was made with.
     pub differs: Vec<String>,
@@ -45,24 +47,24 @@ pub enum Replace {
     /// None: the new track goes beside them.
     #[default]
     Nothing,
-    /// Those somebody was shown.
-    These(Vec<PathBuf>),
+    /// Those somebody was shown, as long as they are the same files.
+    These(Vec<Existing>),
     /// Any that is there when the film's turn comes.
     Any,
 }
 
 impl Replace {
-    fn allows(&self, path: &Path) -> bool {
+    fn allows(&self, path: &Path, stamp: Option<Stamp>) -> bool {
         match self {
             Self::Nothing => false,
-            Self::These(paths) => paths.iter().any(|p| p == path),
+            Self::These(shown) => shown.iter().any(|s| s.path == path && s.stamp == stamp),
             Self::Any => true,
         }
     }
 }
 
 /// What a file was when it was looked at: its size and its date.
-type Stamp = (u64, Option<SystemTime>);
+pub type Stamp = (u64, Option<SystemTime>);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let file = fs::metadata(path).ok()?;
@@ -115,7 +117,7 @@ pub(crate) fn places(config: &Config, job: &Job, replace: &Replace) -> Vec<Place
             // Before its tags are read: they are this file's, or an earlier
             // one's, never a later one's.
             let over = stamp(&path);
-            let agreed = version == 1 && replace.allows(&path);
+            let agreed = version == 1 && replace.allows(&path, over);
             let differs = differences(config, &path, &wanted, &held(&wanted, n));
             if differs.as_ref().is_some_and(Vec::is_empty) {
                 return Place {
@@ -128,7 +130,11 @@ pub(crate) fn places(config: &Config, job: &Job, replace: &Replace) -> Vec<Place
             }
             if version == 1 {
                 let differs = differs.unwrap_or_default();
-                other = Some(Existing { path, differs });
+                other = Some(Existing {
+                    path,
+                    stamp: over,
+                    differs,
+                });
                 if agreed {
                     return Place {
                         usual,
