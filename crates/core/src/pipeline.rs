@@ -270,8 +270,12 @@ fn pick_up(
 
 /// The tracks already there that `jobs` would write over and that were made
 /// with other settings, for whoever starts them to ask about first. Nothing
-/// is changed. A film that cannot be read is left for its run to say so.
+/// is changed. A film that cannot be read, or a series that is refused, is
+/// left for its run to say so.
 pub fn existing(config: &Config, jobs: &[Options]) -> Vec<Existing> {
+    if check_series(config, jobs).is_err() {
+        return Vec::new();
+    }
     let of = |options: &Options| -> Result<Vec<Existing>> {
         let media = probe::media(config, &options.source, &crate::progress::quiet)?;
         let catalogue = Catalogue::load()?;
@@ -3726,7 +3730,9 @@ echo ']}}'"#,
         assert_eq!(third.outputs, [versioned(&usual, 3)]);
 
         // Agreed to, for that file or for any, it is replaced.
-        for (n, replace) in [Replace::These(vec![usual.clone()]), Replace::Any]
+        fakes.config.iamf_opts = "--dialnorm -10".into();
+        let found = existing(&fakes.config, jobs);
+        for (n, replace) in [Replace::These(found), Replace::Any]
             .into_iter()
             .enumerate()
         {
@@ -3759,15 +3765,51 @@ echo ']}}'"#,
             }
             let found = existing(&fakes.config, std::slice::from_ref(&film));
             assert_eq!(found[0].why(), "its settings are not known");
+            // Nothing is asked for a series that is not going to run.
+            let twice = [film.clone(), film.clone()];
+            assert_eq!(existing(&fakes.config, &twice), []);
             // Another file was shown than this one.
+            let mut shown = found;
+            shown[0].path = versioned(&usual, 2);
             let film = Options {
-                replace: Replace::These(vec![versioned(&usual, 2)]),
+                replace: Replace::These(shown),
                 ..film
             };
             let (_, outcome) = told(&fakes, &film);
             assert_eq!(outcome.outputs, [versioned(&usual, 2)]);
             assert_eq!(fs::read_to_string(&usual).unwrap(), "from elsewhere");
         }
+    }
+
+    /// What was agreed to is the file that was shown, not whatever has its
+    /// name when the film's turn comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_that_changed_since_it_was_shown_is_kept() {
+        let (mut fakes, film, usual) = made("changed-since", "");
+        fakes.config.iamf_opts = "--dialnorm -20".into();
+        let shown = existing(&fakes.config, std::slice::from_ref(&film));
+        assert_eq!(shown[0].path, usual);
+        // As the window hands it to the run.
+        let shown = serde_json::to_string(&Replace::These(shown)).unwrap();
+        let film = Options {
+            replace: serde_json::from_str(&shown).unwrap(),
+            ..film
+        };
+        let first = fs::read(&usual).unwrap();
+        fs::write(&usual, "another run's").unwrap();
+        let (said, outcome) = told(&fakes, &film);
+        assert_eq!(outcome.outputs, [versioned(&usual, 2)]);
+        assert!(said.contains("is kept"), "{said}");
+        assert_eq!(fs::read_to_string(&usual).unwrap(), "another run's");
+        // Of the same size, it still has another date.
+        fs::remove_file(versioned(&usual, 2)).unwrap();
+        fs::write(&usual, &first).unwrap();
+        let file = fs::File::options().write(true).open(&usual).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        fakes.separated(&film);
+        assert_eq!(told(&fakes, &film).1.outputs, [versioned(&usual, 2)]);
+        assert_eq!(fs::read(&usual).unwrap(), first);
     }
 
     /// A track of ours added to the file since is another's to lose.

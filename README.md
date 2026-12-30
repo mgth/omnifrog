@@ -524,8 +524,10 @@ track of the same name what it was made with:
   there; once it is gone, the track is made again and replaced;
 - other settings, or none that can be read (a file without these tags, or one that holds another of
   this program's tracks besides): the track is kept, and the new one is written beside it as
-  `…-hz-v2.mka`, then `-v3`. The run says which file it keeps and what differs. The next run with the same settings finds that one again, whatever its number.
-  `--replace` writes over the track of the usual name instead. The window keeps both.
+  `…-hz-v2.mka`, then `-v3`. The run says which file it keeps and what differs. The next run with
+  the same settings finds that one again, whatever its number. `--replace` writes over the track of
+  the usual name instead. The window asks, once for all the films and before the first starts: keep
+  both, or replace those it lists; one that changed since is kept.
 
 What is compared: the film and its two tracks, the passage, the models, the pairs, the engine and the
 overlap of the separation, the gain, the duplicates, and the options of the track's encoder. What is

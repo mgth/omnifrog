@@ -2,7 +2,7 @@
 //! it said, and how it ended.
 
 use crate::child::{Heard, Running};
-use crate::task::{Reply, Request};
+use crate::task::{Asked, Reply, Request};
 use crate::theme::{self, icon, palette};
 use egui::{Label, RichText, Ui};
 use omnifrog_core::doctor::Status;
@@ -70,6 +70,8 @@ pub struct Run {
     stopping: bool,
     started: Instant,
     pub ending: Option<(Ending, Duration)>,
+    /// What the worker asked instead of running.
+    pub question: Option<Asked>,
     /// For a run: the step under way (index into [`Step::ALL`]) and the
     /// first this run did — the earlier ones were done by a previous run.
     step: Option<usize>,
@@ -124,6 +126,7 @@ impl Run {
             stopping: false,
             started: Instant::now(),
             ending: None,
+            question: None,
             step: None,
             first_step: None,
             step_started: Instant::now(),
@@ -161,8 +164,14 @@ impl Run {
             match reply {
                 Reply::File { title } => self.begin_file(title, at),
                 Reply::Progress { event } => self.heard(event, at),
+                Reply::Ask(asked) => self.question = Some(*asked),
                 Reply::Done { outputs } => {
-                    self.finish(Ending::Done(outputs), at);
+                    // Stopped before its question was read: it is not asked.
+                    let ending = match self.stopping && self.question.is_some() {
+                        true => Ending::Stopped,
+                        false => Ending::Done(outputs),
+                    };
+                    self.finish(ending, at);
                     ended = true;
                 }
                 Reply::Failed { error } => {
@@ -727,8 +736,16 @@ pub fn reveal(path: &std::path::Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A run whose worker has said `replies`, not read yet.
+    #[cfg(unix)]
+    pub fn told(replies: &[Reply]) -> Run {
+        let mut run = Run::new(Kind::Dub, "film");
+        run.worker = Some(crate::child::tests::told(replies));
+        run
+    }
 
     /// The run's panel at the bottom of a window of this size, with these
     /// events: the lines of text that can be read, and where it starts.

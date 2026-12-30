@@ -572,6 +572,62 @@ pub fn start_bar(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// The question before a run that would write over tracks made with other
+/// settings: one for all its films, before the first starts.
+pub fn ask(app: &mut App, ui: &Ui) {
+    let Some(crate::task::Asked { existing, .. }) = &app.asked else {
+        return;
+    };
+    let mut answer = None;
+    let frame = egui::Frame::popup(ui.style()).inner_margin(16);
+    let modal = egui::Modal::new(egui::Id::new("existing")).frame(frame);
+    // What is around the list, with the note on two lines: the buttons stay
+    // in view in the smallest window with its text twice as large.
+    let around = 170.0;
+    let room = ui.ctx().content_rect().height() - around;
+    let modal = modal.show(ui.ctx(), |ui| {
+        ui.set_width(ui.available_width().min(560.0));
+        ui.label(theme::title(match existing.len() {
+            1 => "A track is already there".to_string(),
+            n => format!("{n} tracks are already there"),
+        }));
+        egui::ScrollArea::vertical()
+            .max_height(room.min(320.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for found in existing {
+                    let name = found.path.file_name().unwrap_or_default();
+                    ui.add_space(4.0);
+                    ui.add(Label::new(name.to_string_lossy()).wrap())
+                        .on_hover_text(found.path.display().to_string());
+                    theme::note(ui, found.why());
+                }
+            });
+        ui.add_space(8.0);
+        theme::note(
+            ui,
+            "Kept, a track stays as it is, and the new one is written beside it with a number, -v2.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if theme::action(ui, true, icon::STACK, "Keep both").clicked() {
+                answer = Some(Some(false));
+            }
+            if ui.button("Replace").clicked() {
+                answer = Some(Some(true));
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(None);
+            }
+        });
+    });
+    if modal.should_close() {
+        answer = answer.or(Some(None));
+    }
+    if let Some(answer) = answer {
+        app.answer(answer);
+    }
+}
+
 /// What a run would write, in one line.
 fn writes(app: &App) -> String {
     let form = &app.form;
@@ -637,39 +693,77 @@ pub(crate) mod tests {
     /// The first is the narrowest window with its text twice as large.
     pub const WIDTHS: [f32; 4] = [380.0, 760.0, 1040.0, 1900.0];
 
+    /// What `draw` puts on a screen of `size` once `events` are in, each
+    /// shape with the part of the screen it may show in.
+    fn shapes(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        draw: &mut dyn FnMut(&mut Ui),
+    ) -> Vec<(egui::Rect, egui::Shape)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, draw);
+        output.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for shape in output.shapes {
+            let parts = match shape.shape {
+                egui::Shape::Vec(parts) => parts,
+                one => vec![one],
+            };
+            // A shadow may fall past the edge.
+            let shadow = |part: &egui::Shape| match part {
+                egui::Shape::Rect(rect) => rect.blur_width > 0.0,
+                _ => false,
+            };
+            let parts = parts.into_iter().filter(|part| !shadow(part));
+            shapes.extend(parts.map(|part| (shape.clip_rect, part)));
+        }
+        shapes
+    }
+
+    /// Where the button that says `name` is, and the part of the screen it
+    /// may show in.
+    fn button(shapes: &[(egui::Rect, egui::Shape)], name: &str) -> (egui::Rect, egui::Rect) {
+        let named = shapes.iter().find_map(|(clip, shape)| match shape {
+            egui::Shape::Text(text) if text.galley.text().ends_with(name) => {
+                // Its padding, which theme::install sets.
+                Some((text.visual_bounding_rect().expand2(vec2(10.0, 4.0)), *clip))
+            }
+            _ => None,
+        });
+        named.unwrap_or_else(|| panic!("{name} is not drawn"))
+    }
+
     /// What `draw` puts on a screen this wide, as its texts.
     pub fn texts(width: f32, mut draw: impl FnMut(&mut Ui)) -> Vec<String> {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let mut shapes = Vec::new();
+        let mut drawn = Vec::new();
         for _ in 0..3 {
             // What is below the screen is not drawn, and so not looked at.
-            let size = vec2(width, 20_000.0);
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, &mut draw);
-            output.textures_delta.clear();
-            shapes = output.shapes;
+            drawn = shapes(&ctx, vec2(width, 20_000.0), Vec::new(), &mut draw);
         }
         // Every one that runs past the edge, to be told all at once.
         let mut past = Vec::new();
-        let texts: Vec<_> = shapes
+        let texts: Vec<_> = drawn
             .iter()
-            .filter_map(|shape| {
+            .filter_map(|(clip, shape)| {
+                let clip = clip.right();
                 // Cards, menus and fields too, not only what is written. What
                 // draws nothing has no place: a button without a name has an
                 // empty text.
-                let rect = shape.shape.visual_bounding_rect();
-                let clip = shape.clip_rect.right();
+                let rect = shape.visual_bounding_rect();
                 let right = match rect.is_finite() {
                     false => 0.0,
                     // A field shows a part of what is typed in it.
                     true if clip < width => rect.right().min(clip),
                     true => rect.right(),
                 };
-                match &shape.shape {
+                match shape {
                     egui::Shape::Text(text) if text.galley.text().is_empty() => None,
                     egui::Shape::Text(text) => {
                         let text = text.galley.text().to_string();
@@ -937,6 +1031,105 @@ pub(crate) mod tests {
         assert!(writes(&app).starts_with("3 films, a trial of 60 s of each · "));
         app.form.trial = false;
         assert!(writes(&app).starts_with("3 films · "));
+    }
+
+    /// One question for all the films, at any width, before any starts; and
+    /// what is agreed to is what was shown.
+    #[test]
+    fn a_run_asks_before_it_replaces_a_track_made_otherwise() {
+        use omnifrog_core::existing::{Existing, Replace};
+        let asked = |existing| crate::task::Asked {
+            dub: crate::task::Dub {
+                source: "/films/first.mkv".into(),
+                more: vec!["/films/second.mkv".into()],
+                ..Default::default()
+            },
+            existing,
+        };
+        let mut app = ready(&egui::Context::default());
+        assert!(texts(1040.0, |ui| ask(&mut app, ui)).is_empty());
+
+        let found = |name: &str, differs: &[&str]| Existing {
+            path: format!("/films/{name}.mka").into(),
+            stamp: Some((name.len() as u64, None)),
+            differs: differs.iter().map(|text| text.to_string()).collect(),
+        };
+        let long = "options of hz: --gpu hip, now --gpu hip --thorough --overlay-level=-3";
+        let shown = vec![found("first", &[long]), found("second", &[])];
+        app.asked = Some(asked(shown.clone()));
+        assert!(app.busy());
+        for width in WIDTHS {
+            let said = texts(width, |ui| ask(&mut app, ui)).join("\n");
+            for part in [
+                "2 tracks are already there",
+                "first.mka",
+                long,
+                "second.mka",
+                "its settings are not known",
+                "Keep both",
+                "Replace",
+                "Cancel",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+        }
+        // Drawn, it waits for its answer.
+        assert!(app.asked.is_some());
+
+        // A name with nowhere to break, and a setting.
+        let endless = Existing {
+            path: long_path(),
+            stamp: None,
+            differs: vec!["w".repeat(150)],
+        };
+        app.asked = Some(asked(vec![endless; 3]));
+        for width in WIDTHS {
+            let said = texts(width, |ui| ask(&mut app, ui)).join("\n");
+            assert!(said.contains("3 tracks are already there"), "{said}");
+        }
+
+        let jobs = asked(shown.clone()).answered(true).jobs();
+        assert_eq!(jobs.len(), 2);
+        assert!(
+            jobs.iter()
+                .all(|job| job.replace == Replace::These(shown.clone()))
+        );
+        let jobs = asked(shown).answered(false).jobs();
+        assert!(jobs.iter().all(|job| job.replace == Replace::Nothing));
+        app.answer(None);
+        assert!(!app.busy() && app.run.is_none());
+    }
+
+    /// However many tracks it lists, the question can be answered.
+    #[test]
+    fn the_buttons_of_the_question_stay_on_screen() {
+        let found = omnifrog_core::existing::Existing {
+            path: format!("/films/{}.mka", "a long name ".repeat(12)).into(),
+            stamp: None,
+            differs: vec!["options of hz: --gpu hip, now --thorough".into(); 3],
+        };
+        let mut app = ready(&egui::Context::default());
+        app.asked = Some(crate::task::Asked {
+            dub: Default::default(),
+            existing: vec![found; 12],
+        });
+        // The smallest window, and with its text twice as large.
+        for size in [vec2(380.0, 280.0), vec2(760.0, 560.0)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut drawn = Vec::new();
+            for _ in 0..3 {
+                drawn = shapes(&ctx, size, Vec::new(), &mut |ui| ask(&mut app, ui));
+            }
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for name in ["Keep both", "Replace", "Cancel"] {
+                let (place, clip) = button(&drawn, name);
+                assert!(
+                    screen.intersect(clip).contains_rect(place),
+                    "{name} at {place:?} in {size:?}"
+                );
+            }
+        }
     }
 
     /// While the window and the file disagree nothing starts, so Start says

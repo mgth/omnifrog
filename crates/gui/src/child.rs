@@ -326,8 +326,19 @@ mod job {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A worker that has said `replies`, the last of them how it ended.
+    #[cfg(unix)]
+    pub fn told(replies: &[Reply]) -> Running {
+        let line = |reply| serde_json::to_string(reply).unwrap() + "\n";
+        let mut command = Command::new("printf");
+        command.arg("%s").args(replies.iter().map(line));
+        let running = Running::spawn(command, || {}).unwrap();
+        assert!(soon(|| running.ended.load(Ordering::Acquire)));
+        running
+    }
 
     #[test]
     fn a_gone_program_is_named_and_explained() {
@@ -380,7 +391,7 @@ mod tests {
 
     /// Whether `what` holds within ten seconds.
     #[cfg(unix)]
-    fn soon(mut what: impl FnMut() -> bool) -> bool {
+    pub fn soon(mut what: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !what() {
             if std::time::Instant::now() > deadline {
