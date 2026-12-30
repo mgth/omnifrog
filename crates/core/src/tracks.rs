@@ -39,6 +39,77 @@ pub fn dub(media: &Media) -> Result<&AudioTrack> {
         })
 }
 
+/// What a dub that is not the usual one ([`dub`]) is called in the track's
+/// name, so that it lands beside the usual one's; `None` for that one. Its
+/// language, unless another track the voices could be taken from is in it
+/// too, as the home dub is for a Québec one: then its title, and its number
+/// when that says no more.
+///
+/// `dub-eng`, `dub-vfq_quebecois`, `dub-track-3`: in a name whose parts are
+/// told apart by hyphens, what a track calls itself is one part, after a word
+/// no encoder's settings hold. A title is thus never read as a bitrate, a
+/// trial's passage or another track's number, whatever it says.
+pub fn dub_part(media: &Media, chosen: &AudioTrack) -> Option<String> {
+    if dub(media).is_ok_and(|usual| usual.index == chosen.index) {
+        return None;
+    }
+    let others = || {
+        let plain = media.audio.iter().filter(|t| !t.is_spatial());
+        plain.filter(|t| t.index != chosen.index)
+    };
+    let language = language_part(chosen);
+    if !language.is_empty() && others().all(|t| language_part(t) != language) {
+        return Some(format!("dub-{language}"));
+    }
+    let title = title_part(chosen);
+    if !title.is_empty() && others().all(|t| title_part(t) != title && language_part(t) != title) {
+        return Some(format!("dub-{title}"));
+    }
+    Some(format!("dub-track-{}", chosen.index))
+}
+
+/// `eng`, `fre_ca`; empty when the track does not say. A language is one
+/// whichever of its codes the track carries: `fra` is `fre` here.
+fn language_part(track: &AudioTrack) -> String {
+    let language = track.language.as_deref();
+    let code = primary(language);
+    let code = languages()
+        .find(|codes| codes.contains(&code.as_str()))
+        .map_or(code.as_str(), |codes| codes[0]);
+    match code {
+        "" | "und" => String::new(),
+        _ => name_part(&format!("{code} {}", region(language).unwrap_or_default())),
+    }
+}
+
+/// Each language of [`LANGUAGES`], its codes apart.
+fn languages() -> impl Iterator<Item = Vec<&'static str>> {
+    LANGUAGES
+        .split(',')
+        .map(|codes| codes.split_whitespace().collect())
+}
+
+fn title_part(track: &AudioTrack) -> String {
+    name_part(track.title.as_deref().unwrap_or(""))
+}
+
+/// The first words of `text` as one part of a file's name: letters without
+/// their accents, digits, and underscores between.
+fn name_part(text: &str) -> String {
+    let words = text::words(text).replace(|c: char| !c.is_ascii_alphanumeric(), " ");
+    let mut part = String::new();
+    for word in words.split_whitespace() {
+        if part.len() + word.len() >= 32 {
+            break;
+        }
+        if !part.is_empty() {
+            part.push('_');
+        }
+        part += word;
+    }
+    part
+}
+
 /// What the ranking compares, smallest first: not a side track, then the
 /// home dub before the Québec one, then more channels, a better codec, a
 /// higher bit rate, and — everything equal — the container's own order.
@@ -161,12 +232,42 @@ const LEAVE_AS_IS: [&str; 34] = [
     "tur", "ara", "heb", "hin", "tha", "ukr", "rum", "ron",
 ];
 
+/// The codes of each language that has several: the ISO 639-2 one Matroska
+/// carries, the other where there are two, the ISO 639-1 one, and those since
+/// withdrawn.
+const LANGUAGES: &str = "\
+    aar aa, abk ab, afr af, aka ak, alb sqi sq, amh am, ara ar, arg an, arm hye hy, asm as, \
+    ava av, ave ae, aym ay, aze az, bak ba, bam bm, baq eus eu, bel be, ben bn, bis bi, \
+    bos bs, bre br, bul bg, bur mya my, cat ca, cha ch, che ce, chi zho zh, chu cu, chv cv, \
+    cor kw, cos co, cre cr, cze ces cs, dan da, div dv, dut nld nl, dzo dz, eng en, epo eo, \
+    est et, ewe ee, fao fo, fij fj, fin fi, fre fra fr, fry fy, ful ff, geo kat ka, \
+    ger deu de, gla gd, gle ga, glg gl, glv gv, gre ell el, grn gn, guj gu, hat ht, hau ha, \
+    heb he iw, her hz, hin hi, hmo ho, hrv hr scr, hun hu, ibo ig, ice isl is, ido io, iii ii, \
+    iku iu, ile ie, ina ia, ind id in, ipk ik, ita it, jav jv jw, jpn ja, kal kl, kan kn, \
+    kas ks, kau kr, kaz kk, khm km, kik ki, kin rw, kir ky, kom kv, kon kg, kor ko, kua kj, \
+    kur ku, lao lo, lat la, lav lv, lim li, lin ln, lit lt, ltz lb, lub lu, lug lg, \
+    mac mkd mk, mah mh, mal ml, mao mri mi, mar mr, may msa ms, mlg mg, mlt mt, mon mn, \
+    nau na, nav nv, nbl nr, nde nd, ndo ng, nep ne, nno nn, nob nb, nor no, nya ny, oci oc, \
+    oji oj, ori or, orm om, oss os, pan pa, per fas fa, pli pi, pol pl, por pt, pus ps, \
+    que qu, roh rm, rum ron ro mol mo, run rn, rus ru, sag sg, san sa, sin si, slo slk sk, \
+    slv sl, sme se, smo sm, sna sn, snd sd, som so, sot st, spa es, srd sc, srp sr scc, \
+    ssw ss, sun su, swa sw, swe sv, tah ty, tam ta, tat tt, tel te, tgk tg, tgl tl, tha th, \
+    tib bod bo, tir ti, ton to, tsn tn, tso ts, tuk tk, tur tr, twi tw, uig ug, ukr uk, \
+    urd ur, uzb uz, ven ve, vie vi, vol vo, wel cym cy, wln wa, wol wo, xho xh, yid yi ji, \
+    yor yo, zha za, zul zu";
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::probe::Spatial;
 
-    fn track(index: u32, codec: Codec, channels: u32, language: &str, title: &str) -> AudioTrack {
+    pub(crate) fn track(
+        index: u32,
+        codec: Codec,
+        channels: u32,
+        language: &str,
+        title: &str,
+    ) -> AudioTrack {
         AudioTrack {
             index,
             stream: index,
@@ -185,7 +286,7 @@ mod tests {
         }
     }
 
-    fn media(audio: Vec<AudioTrack>) -> Media {
+    pub(crate) fn media(audio: Vec<AudioTrack>) -> Media {
         Media {
             path: "/films/Film.mkv".into(),
             duration: 6000.0,
@@ -258,6 +359,88 @@ mod tests {
             track(3, Codec::Eac3, 6, "spa", ""),
         ]);
         assert_eq!(dub(&media).unwrap().index, 3);
+    }
+
+    /// The usual dub is not named; another is by the first of its language,
+    /// its title and its number that no other track has.
+    #[test]
+    fn a_dub_that_is_not_the_usual_one_is_named() {
+        let film = media(vec![
+            spatial(track(1, Codec::TrueHd, 8, "eng", "")),
+            track(2, Codec::Eac3, 8, "fre", "VFF DD+ 7.1"),
+            track(
+                3,
+                Codec::Ac3,
+                6,
+                "fre",
+                "VFQ (Québécois), AC-3 5.1 @ 448 kb/s, stéréo",
+            ),
+            track(4, Codec::Ac3, 6, "fr-CA", ""),
+            track(5, Codec::Ac3, 6, "en", "Commentary"),
+            track(6, Codec::Ac3, 2, "ger", "Kino"),
+            track(7, Codec::Ac3, 2, "ger", "KINO"),
+            track(8, Codec::Ac3, 2, "ger", "eng"),
+            track(9, Codec::Ac3, 2, "und", "日本語"),
+            track(10, Codec::Ac3, 2, "vie", ""),
+            track(11, Codec::Ac3, 2, "", ""),
+        ]);
+        let named: Vec<_> = film.audio[1..]
+            .iter()
+            .map(|t| dub_part(&film, t).unwrap_or_default())
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "",
+                "dub-vfq_quebecois_ac_3_5_1_448_kb_s",
+                "dub-fre_ca",
+                "dub-eng",
+                "dub-track-6",
+                "dub-track-7",
+                "dub-track-8",
+                "dub-track-9",
+                "dub-vie",
+                "dub-track-11"
+            ]
+        );
+    }
+
+    /// Two codes of one language are one language: the title tells the dubs
+    /// apart, and the region still does.
+    #[test]
+    fn a_language_is_the_same_under_each_of_its_codes() {
+        let named = |language: &str, title: &str, other: &str| {
+            let film = media(vec![
+                track(1, Codec::Eac3, 8, "fre", "VFF"),
+                track(2, Codec::Ac3, 6, other, ""),
+                track(3, Codec::Ac3, 6, language, title),
+            ]);
+            dub_part(&film, &film.audio[2]).unwrap()
+        };
+        assert_eq!(named("fra", "VFQ", "eng"), "dub-vfq");
+        assert_eq!(named("fra-CA", "VFQ", "eng"), "dub-fre_ca");
+        assert_eq!(named("fra-CA", "VFQ", "fr-CA"), "dub-vfq");
+        assert_eq!(named("vi", "Kino", "vie"), "dub-kino");
+        assert_eq!(named("vi", "Kino", "eng"), "dub-vie");
+        for codes in languages() {
+            assert!(codes.len() > 1 && codes[0].len() == 3, "{codes:?}");
+            for a in &codes {
+                for b in &codes {
+                    assert_eq!(named(a, "Kino", b), "dub-kino", "{a} {b}");
+                }
+                if codes[0] != "fre" {
+                    assert_eq!(named(a, "Kino", "fre"), format!("dub-{}", codes[0]));
+                }
+            }
+        }
+        // No code under two languages, and Matroska's is the one `iso3` gives.
+        let all: Vec<_> = languages().flatten().collect();
+        let once: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(once.len(), all.len());
+        for (two, three) in TABLE {
+            let mut known = languages();
+            assert!(known.any(|l| l[0] == three && l.contains(&two)), "{two}");
+        }
     }
 
     #[test]
