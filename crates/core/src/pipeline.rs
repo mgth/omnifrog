@@ -389,27 +389,31 @@ fn run_logged(
             job.manifest.encodes.clear();
         }
     }
-    // An encoder that is missing, cannot run or has not the IAMF mode or the
-    // command asked for is known now, not after the hours of separation before the encode
-    // — and before the manifest is touched, so a refused run leaves the job
-    // as it was. Only the streams this run makes are asked about: one that
-    // is kept needs nothing of its encoder. The window counts on this to
-    // refuse what its own checks let start.
+    // An encoder that is missing, cannot run or has not the IAMF mode, the
+    // command or the GPU asked for is known now, not after the hours of
+    // separation before the encode — and before the manifest is touched, so a
+    // refused run leaves the job as it was. Only the streams this run makes
+    // are asked about: one that is kept needs nothing of its encoder. The
+    // window counts on this to refuse what its own checks let start.
     if from.is_some_and(|from| from <= Step::Encode) {
         let mut asked = Vec::new();
         for track in to_encode(&job) {
             // Options that do not read stop the encode: here, not there.
-            let options = job.manifest.encoder_options(track);
-            encode::split(&options)?;
+            encode::split(&job.manifest.encoder_options(track))?;
             // An IAMF in both codecs is one encoder.
             if !asked.contains(&track.encoder) {
                 encode::require(config, &job, track.encoder)?;
                 asked.push(track.encoder);
             }
+        }
+        // Before harlettizer refuses the mode itself: this names the others.
+        encode::require_gpu(config, &job.manifest, &asked)?;
+        for track in to_encode(&job) {
             if track.encoder == Encoder::Dee {
                 continue;
             }
-            // Nor are options harlettizer has something against.
+            let options = job.manifest.encoder_options(track);
+            // Options harlettizer has something against stop it too.
             let name = encode::described(track, &job.manifest.dts_opts);
             match judge::options(config, track, &options) {
                 Verdict::Taken => {}
@@ -2229,6 +2233,8 @@ esac"#,
 "encode-batch --help") echo HZB1; exit ;;
 "encode --help") echo --mono-prefix; echo --overlay; exit ;;
 --version) echo harlettizer; exit ;;
+"encode --gpu hip --help") exit ;;
+"encode --gpu cuda --help") exit 2 ;;
 encode-batch) ;;
 *) {}; exit 1 ;;
 esac
@@ -2382,6 +2388,25 @@ sleep 0.2
                 "film", "open", "encode", "closed", "remux", "film", "extract"
             ]
         );
+    }
+
+    /// Known before anything is extracted or separated, for every format of
+    /// the run, and nothing of the job is touched.
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_that_cannot_be_used_is_refused_before_anything_starts() {
+        let mut fakes = Fakes::new("gpu-refused");
+        let film = fakes.film("film.mkv");
+        fakes.config.hz_opts = "--gpu cuda".into();
+        let (said, result) = fakes.run(std::slice::from_ref(&film));
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("built without cuda"), "{why}");
+        assert!(why.contains("choose hip"), "{why}");
+        assert_eq!(said, ["film"]);
+        // The same film, on the mode harlettizer has: the run starts.
+        fakes.config.hz_opts = "--gpu hip".into();
+        let (said, _) = fakes.run(&[film]);
+        assert_eq!(said.last().unwrap(), "extract");
     }
 
     #[cfg(unix)]
@@ -3074,7 +3099,7 @@ echo '  presentations the folds {folds}'
         let whole = fakes.config.tools.harlettizer.replace(fakes.tools.script(
             "harlettizer-failing",
             r#"if [ "$1" = --version ]; then exit; fi
-if [ "$2" = --help ]; then echo --mono-prefix; echo --overlay; exit; fi
+case "$*" in *--help) echo --mono-prefix; echo --overlay; exit ;; esac
 while [ "$1" != --out ]; do shift; done
 echo partial > "$2"
 exit 1"#,

@@ -7,6 +7,7 @@ use crate::theme::{self, icon, palette};
 use egui::{Button, RichText, Ui};
 use omnifrog_core::config::{Config, Inference, Track};
 use omnifrog_core::doctor::{self, Check, Status};
+use omnifrog_core::gpu::Gpus;
 use omnifrog_core::judge;
 use omnifrog_core::models::Catalogue;
 use omnifrog_core::probe::{self, Media};
@@ -34,6 +35,9 @@ pub fn reload_label() -> String {
 pub enum Loaded {
     Device(Device, Recommendation),
     Checks(Vec<Check>),
+    /// What harlettizer can compute on, here: the answer to the question of
+    /// that number, on the one the configuration named.
+    Gpus(u64, Option<PathBuf>, Gpus),
     /// Each remote of the configuration, by host, as it answered, and
     /// where ssh found the agent for them.
     Remotes(Vec<(String, Verdict)>, Agent),
@@ -92,6 +96,11 @@ pub struct App {
     judging_past: bool,
     pub checks: Option<Vec<Check>>,
     pub checking: bool,
+    /// What a harlettizer can compute on, and which one the configuration
+    /// named then ([`Self::gpus`]).
+    pub gpus: Option<(Option<PathBuf>, Gpus)>,
+    /// The latest question's number.
+    gpus_id: u64,
     /// Checks asked for while others ran, on a configuration since
     /// changed: run again once those are in.
     recheck_pending: bool,
@@ -176,6 +185,8 @@ impl App {
             judged: None,
             judging: false,
             judging_past: false,
+            gpus: None,
+            gpus_id: 0,
             recheck_pending: false,
             remotes: None,
             remotes_pending: false,
@@ -232,6 +243,15 @@ impl App {
         // way does not tell.
         self.judged = None;
         self.judging_past = self.judging;
+        // Apart from the checks, which take a second or two: the menus
+        // wait for this one. It may still run when the next one starts.
+        self.gpus_id += 1;
+        let id = self.gpus_id;
+        let config = self.config.clone();
+        self.background(move || {
+            let gpus = Gpus::here(&config);
+            Loaded::Gpus(id, config.tools.harlettizer, gpus)
+        });
         let config = self.config.clone();
         self.background(move || Loaded::Checks(doctor::run(&config)));
     }
@@ -461,11 +481,37 @@ impl App {
     }
 
     /// Everything a run may need is there, the configured encoders
-    /// included.
+    /// included. How a format is set is not of it: see
+    /// [`Self::gpu_refused`].
     pub fn ready(&self) -> bool {
+        self.checks.is_some() && self.missing().next().is_none()
+    }
+
+    /// The checks that say what is missing to run anything.
+    pub fn missing(&self) -> impl Iterator<Item = &Check> {
         self.checks
-            .as_ref()
-            .is_some_and(|checks| !checks.iter().any(|c| c.status == Status::Missing))
+            .iter()
+            .flatten()
+            .filter(|c| c.status == Status::Missing && !c.is_setting())
+    }
+
+    /// What the harlettizer of the configuration can compute on; `None`
+    /// until it is known, a moment after the window is there or another one
+    /// is chosen.
+    pub fn gpus(&self) -> Option<Gpus> {
+        let (of, gpus) = self.gpus.as_ref()?;
+        (*of == self.config.tools.harlettizer).then(|| gpus.clone())
+    }
+
+    /// Why a format that is on cannot compute on the GPU it is told to. A
+    /// run that has a stream of it to make is refused, which the pipeline
+    /// knows: like a missing encoder, it does not hold a run back here.
+    pub fn gpu_refused(&self) -> Option<String> {
+        let gpus = self.gpus()?;
+        self.config
+            .encoders
+            .iter()
+            .find_map(|encoder| gpus.refusal(encoder, self.config.encoder_opts(encoder)))
     }
 
     /// Nothing is missing that every run needs. An encoder that is missing
@@ -594,6 +640,11 @@ impl App {
         while let Ok(loaded) = self.loaded_rx.try_recv() {
             match loaded {
                 Loaded::Device(device, advice) => self.device = Some((device, advice)),
+                Loaded::Gpus(id, of, gpus) => {
+                    if id == self.gpus_id {
+                        self.gpus = Some((of, gpus));
+                    }
+                }
                 Loaded::Remotes(remotes, agent) => {
                     self.remotes = Some(remotes);
                     self.agent = Some(agent);
@@ -1061,6 +1112,78 @@ mod tests {
         assert!(!app.ready() && !app.can_start());
         app.checks = Some(Vec::new());
         assert!(app.ready() && app.can_start());
+    }
+
+    #[test]
+    fn a_gpu_that_cannot_be_used_is_a_setting_not_a_missing_tool() {
+        use omnifrog_core::gpu::Mode;
+        let config = Config {
+            encoders: "joc".parse().unwrap(),
+            joc_opts: "--gpu cuda".into(),
+            ..Config::default()
+        };
+        let mut app = App::build(&egui::Context::default(), Ok(config), None, false);
+        // Nothing is said before it is known.
+        assert_eq!(app.gpu_refused(), None);
+        let gpus = Gpus {
+            built: Some(vec![Mode::Hip]),
+            cards: vec![Mode::Hip],
+        };
+        app.loaded_tx
+            .send(Loaded::Gpus(app.gpus_id, None, gpus))
+            .unwrap();
+        let check = Check {
+            name: "joc gpu".into(),
+            status: Status::Missing,
+            detail: "no NVIDIA card".into(),
+            encoding: true,
+        };
+        app.loaded_tx.send(Loaded::Checks(vec![check])).unwrap();
+        app.drain();
+        assert!(app.ready());
+        assert!(app.tab == Tab::Film);
+        assert!(app.gpu_refused().unwrap().contains("no NVIDIA card"));
+        // The options are left for the person to change.
+        assert_eq!(app.config.joc_opts, "--gpu cuda");
+        app.config.joc_opts = "--gpu hip".into();
+        assert_eq!(app.gpu_refused(), None);
+    }
+
+    /// The checks run again, on another harlettizer, before the first one
+    /// was done telling: its answer, come last, is not that of the new one.
+    #[test]
+    fn the_gpus_are_those_of_the_latest_checks() {
+        use omnifrog_core::gpu::Mode;
+        let ctx = egui::Context::default();
+        let mut app = App::build(&ctx, Ok(Config::default()), None, false);
+        let of = |mode| Gpus {
+            built: Some(vec![mode]),
+            cards: vec![mode],
+        };
+        app.recheck();
+        let first = app.gpus_id;
+        app.loaded_tx.send(Loaded::Checks(Vec::new())).unwrap();
+        app.drain();
+        app.recheck();
+        for (id, mode) in [(app.gpus_id, Mode::Hip), (first, Mode::Cuda)] {
+            app.loaded_tx
+                .send(Loaded::Gpus(id, None, of(mode)))
+                .unwrap();
+        }
+        app.drain();
+        assert_eq!(app.gpus(), Some(of(Mode::Hip)));
+
+        // Another one is chosen, while checks run: what is known, and what
+        // they will answer, is of the one before.
+        app.recheck();
+        app.config.tools.harlettizer = Some("another".into());
+        assert_eq!(app.gpus(), None);
+        app.recheck();
+        assert!(app.recheck_pending);
+        let late = Loaded::Gpus(app.gpus_id, None, of(Mode::Cuda));
+        app.loaded_tx.send(late).unwrap();
+        app.drain();
+        assert_eq!(app.gpus(), None);
     }
 
     #[test]

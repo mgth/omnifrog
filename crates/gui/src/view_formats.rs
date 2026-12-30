@@ -15,7 +15,9 @@ use omnifrog_core::config::{
     Coded, Config, DEE_ELEMENTS, Encoder, Encoders, IAMF_BITS, IamfCodec, Track, has_switch,
     is_flag, names_codec, option_value, set_option, set_switch,
 };
+use omnifrog_core::doctor::Status;
 use omnifrog_core::encode::{dts_is_x, split, supplied};
+use omnifrog_core::gpu::{self, Gpus};
 use omnifrog_core::judge::{self, Verdict};
 use std::ops::RangeInclusive;
 
@@ -33,15 +35,6 @@ const JOC_RATES: Choices = &[
     (Some("896"), "896 kbit/s"),
     (Some("1024"), "1024 kbit/s"),
 ];
-
-const GPU: Choices = &[
-    (None, "CPU"),
-    (Some("hip"), "GPU, AMD (hip)"),
-    (Some("cuda"), "GPU, NVIDIA (cuda)"),
-];
-
-const GPU_ABOUT: &str =
-    "what the encoder computes on; the GPU needs a harlettizer built for it (--gpu)";
 
 const DTS_LAYOUTS: Choices = &[
     (None, "7.1.4, DTS:X"),
@@ -143,15 +136,18 @@ pub fn chosen(config: &Config) -> Vec<&'static str> {
 }
 
 /// Every format, a row each. `judged` is what the encoder installed says of
-/// the options of each track, once it was asked.
-pub fn ui(ui: &mut Ui, config: &mut Config, judged: &[(Track, Verdict)]) {
+/// the options of each track, once it was asked; `gpus` is what it can
+/// compute on, `None` until that is known.
+pub fn ui(ui: &mut Ui, config: &mut Config, judged: &[(Track, Verdict)], gpus: Option<&Gpus>) {
     ui.spacing_mut().item_spacing.y = 2.0;
     for (i, format) in FORMATS.iter().enumerate() {
         if i > 0 {
             line(ui);
         }
         // An identity for each format: two of them have a menu of one flag.
-        ui.push_id(format.name, |ui| format_row(ui, format, config, judged));
+        ui.push_id(format.name, |ui| {
+            format_row(ui, format, config, judged, gpus)
+        });
     }
 }
 
@@ -162,7 +158,13 @@ fn line(ui: &mut Ui) {
 
 /// A format: its switch, a line of what it is set to, and its settings when
 /// that line or the caret was clicked.
-fn format_row(ui: &mut Ui, format: &Format, config: &mut Config, judged: &[(Track, Verdict)]) {
+fn format_row(
+    ui: &mut Ui,
+    format: &Format,
+    config: &mut Config,
+    judged: &[(Track, Verdict)],
+    gpus: Option<&Gpus>,
+) {
     let p = palette(ui);
     let fold = format.fold();
     let mut toggled = false;
@@ -189,8 +191,14 @@ fn format_row(ui: &mut Ui, format: &Format, config: &mut Config, judged: &[(Trac
         },
     );
     let on = format.is_on(&config.encoders);
+    let encoder = format.modes[0];
+    // Said before the encoder's own refusal of the mode: it names those that
+    // can be chosen.
+    let no_gpu = gpus.and_then(|g| g.refusal(encoder, config.encoder_opts(encoder)));
     let refused = judged.iter().find_map(|(track, verdict)| match verdict {
-        Verdict::Refused(why) if format.modes.contains(&track.encoder) => Some(why.as_str()),
+        Verdict::Refused(why) if no_gpu.is_none() && format.modes.contains(&track.encoder) => {
+            Some(why.as_str())
+        }
         _ => None,
     });
     // As high as its small text, not as a control, and under the name.
@@ -202,8 +210,10 @@ fn format_row(ui: &mut Ui, format: &Format, config: &mut Config, judged: &[(Trac
             ui.add(Label::new(brief).truncate().selectable(false));
             return;
         }
-        let (text, color) = match summary(format.modes[0], config) {
+        let (text, color) = match summary(encoder, config, gpus) {
             Err(why) => (format!("options: {why}"), p.error),
+            // The row says itself that the mode is not available.
+            Ok(text) if no_gpu.is_some() => (text, p.error),
             // The whole of its answer is among the settings.
             Ok(_) if refused.is_some() => {
                 let why = judge::reason(refused.unwrap_or_default());
@@ -215,15 +225,18 @@ fn format_row(ui: &mut Ui, format: &Format, config: &mut Config, judged: &[(Trac
             true => theme::with_icon(theme::icon::WARNING, &text),
             false => text,
         };
-        toggled |= ui
+        let mut line = ui
             .add(
                 Label::new(RichText::new(text).small().color(color))
                     .truncate()
                     .selectable(false)
                     .sense(Sense::click()),
             )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked();
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if let Some(why) = no_gpu {
+            line = line.on_hover_text(why);
+        }
+        toggled |= line.clicked();
     });
     ui.spacing_mut().interact_size.y = height;
     let open = theme::is_open(ui.ctx(), fold) != toggled;
@@ -239,10 +252,10 @@ fn format_row(ui: &mut Ui, format: &Format, config: &mut Config, judged: &[(Trac
                 ui.add(Label::new(RichText::new(said).small().color(p.error)).wrap());
             }
             match format.modes[0] {
-                Encoder::Hz => truehd(ui, &mut config.hz_opts),
+                Encoder::Hz => truehd(ui, &mut config.hz_opts, gpus),
                 Encoder::Dee => dee(ui, &mut config.dee_elements),
-                Encoder::Joc => joc(ui, &mut config.joc_opts),
-                Encoder::Dtsx => dts(ui, &mut config.dts_opts),
+                Encoder::Joc => joc(ui, &mut config.joc_opts, gpus),
+                Encoder::Dtsx => dts(ui, &mut config.dts_opts, gpus),
                 Encoder::Iamf | Encoder::IamfBed => iamf(ui, config),
             };
         });
@@ -299,9 +312,12 @@ fn format_switch(
 /// what decides the file first, then what differs from the usual, then how
 /// many options it has that no control shows. An error when its options do
 /// not read or hold one the run gives itself, which would stop the run.
-fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
-    let gpu = |options: &str| match option_value(options, "--gpu") {
-        Some(gpu) => format!("GPU ({gpu})"),
+fn summary(encoder: Encoder, config: &Config, gpus: Option<&Gpus>) -> Result<String, String> {
+    let gpu = |options: &str| match option_value(options, gpu::FLAG) {
+        Some(name) if gpus.is_some_and(|gpus| gpus.why_not(&name).is_some()) => {
+            format!("GPU ({name}) not available")
+        }
+        Some(name) => format!("GPU ({name})"),
         None => "CPU".to_string(),
     };
     let rate = |options: &str, choices: Choices| {
@@ -333,7 +349,13 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             }
             parts.extend(drc(options, HZ_DRC));
             parts.push(gpu(options));
-            let controls = ["--drc", "--gpu", "--presentations", "--fast", "--thorough"];
+            let controls = [
+                "--drc",
+                gpu::FLAG,
+                "--presentations",
+                "--fast",
+                "--thorough",
+            ];
             others = unshown(encoder, options, &controls)?;
         }
         Encoder::Dee => {
@@ -345,14 +367,14 @@ fn summary(encoder: Encoder, config: &Config) -> Result<String, String> {
             parts.push(rate(options, JOC_RATES));
             parts.extend(dialogue(options));
             parts.push(gpu(options));
-            others = unshown(encoder, options, &["--bitrate", "--dialnorm", "--gpu"])?;
+            others = unshown(encoder, options, &["--bitrate", "--dialnorm", gpu::FLAG])?;
         }
         Encoder::Dtsx => {
             let options = config.dts_opts.as_str();
             parts.push(shown(options, "--layout", DTS_LAYOUTS));
             parts.push(shown(options, "--bits", DTS_BITS));
             parts.push(gpu(options));
-            others = unshown(encoder, options, &["--layout", "--bits", "--gpu"])?;
+            others = unshown(encoder, options, &["--layout", "--bits", gpu::FLAG])?;
         }
         Encoder::Iamf | Encoder::IamfBed => {
             let options = config.iamf_opts.as_str();
@@ -454,7 +476,7 @@ fn effort_label(effort: &str) -> &'static str {
     }
 }
 
-fn truehd(ui: &mut Ui, options: &mut String) {
+fn truehd(ui: &mut Ui, options: &mut String, gpus: Option<&Gpus>) {
     theme::row(ui, "Search", |ui| {
         let before = effort(options);
         let mut effort = before;
@@ -487,7 +509,7 @@ fn truehd(ui: &mut Ui, options: &mut String) {
         HZ_DRC,
         "what a decoder set to a night mode goes by; the sound that is coded is the same",
     );
-    menu(ui, options, "Runs on", "--gpu", GPU, GPU_ABOUT);
+    runs_on(ui, options, gpus);
     theme::row(ui, "Folds", |ui| {
         switch(
             ui,
@@ -531,7 +553,7 @@ fn dee(ui: &mut Ui, elements: &mut Option<u32>) {
     });
 }
 
-fn joc(ui: &mut Ui, options: &mut String) {
+fn joc(ui: &mut Ui, options: &mut String, gpus: Option<&Gpus>) {
     menu(
         ui,
         options,
@@ -548,7 +570,7 @@ fn joc(ui: &mut Ui, options: &mut String) {
         "by which a decoder sets how loud it plays; not stated, it is −31, which turns nothing \
          down",
     );
-    menu(ui, options, "Runs on", "--gpu", GPU, GPU_ABOUT);
+    runs_on(ui, options, gpus);
     free(
         ui,
         options,
@@ -557,7 +579,7 @@ fn joc(ui: &mut Ui, options: &mut String) {
     )
 }
 
-fn dts(ui: &mut Ui, options: &mut String) {
+fn dts(ui: &mut Ui, options: &mut String, gpus: Option<&Gpus>) {
     let speakers = menu(
         ui,
         options,
@@ -582,7 +604,7 @@ fn dts(ui: &mut Ui, options: &mut String) {
             "of the lossless layer; 7.1.4 is 24 bits",
         );
     });
-    menu(ui, options, "Runs on", "--gpu", GPU, GPU_ABOUT);
+    runs_on(ui, options, gpus);
     free(ui, options, "harlettizer dts", "--adpcm, --core-residual")
 }
 
@@ -765,6 +787,56 @@ fn menu(
         set_option(options, flag, chosen.as_deref());
     }
     picked
+}
+
+/// What the encoder computes on: the processor, and the GPU modes that work
+/// here. One the options ask for and that does not is kept and said, with
+/// why: another is for the person to choose.
+fn runs_on(ui: &mut Ui, options: &mut String, gpus: Option<&Gpus>) {
+    let set = option_value(options, gpu::FLAG);
+    let why = set
+        .as_ref()
+        .and_then(|name| gpus.and_then(|gpus| gpus.why_not(name)));
+    let mut names: Vec<(String, String)> = gpus
+        .map(Gpus::usable)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mode| {
+            let label = format!("GPU, {} ({})", mode.maker(), mode.name());
+            (mode.name().to_string(), label)
+        })
+        .collect();
+    if let Some(name) = &set
+        && !names.iter().any(|(known, _)| known == name)
+    {
+        names.push((
+            name.clone(),
+            match why {
+                Some(_) => format!("GPU ({name}), not available"),
+                None => format!("GPU ({name})"),
+            },
+        ));
+    }
+    let mut choices = vec![(None, "CPU")];
+    choices.extend(
+        names
+            .iter()
+            .map(|(name, label)| (Some(name.as_str()), label.as_str())),
+    );
+    let about = match gpus {
+        None => "what the encoder computes on; the GPUs it can use here are being looked for",
+        Some(gpus) if gpus.usable().is_empty() => {
+            "what the encoder computes on; a GPU needs its card in this machine, which does every \
+             encode, and a harlettizer built for it"
+        }
+        Some(_) => "what the encoder computes on, among what works on this machine",
+    };
+    menu(ui, options, "Runs on", gpu::FLAG, &choices, about);
+    if let Some(why) = why {
+        theme::row(ui, "", |ui| {
+            theme::state(ui, Status::Missing, format!("{why}: choose another"));
+        });
+    }
 }
 
 /// The switch of a flag that takes no value.
@@ -968,7 +1040,7 @@ pub mod tests {
                 )),
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |root| ui(root, &mut config, &[]));
+            let mut output = ctx.run_ui(input, |root| ui(root, &mut config, &[], None));
             output.textures_delta.clear();
             texts = output
                 .shapes
@@ -1045,12 +1117,15 @@ pub mod tests {
     /// options may say more than the menu can.
     #[test]
     fn the_choice_already_shown_clears_what_goes_against_it() {
-        let search = |before, shown, name| choose(truehd, before, shown, name);
+        let search = |before, shown, name| {
+            choose(|ui, options| truehd(ui, options, None), before, shown, name)
+        };
         let both = "--fast --curves --thorough";
         assert_eq!(search(both, "normal", "normal"), "--curves");
         assert_eq!(search(both, "normal", "fast"), "--fast --curves");
         assert_eq!(search("--fast --curves", "fast", "fast"), "--fast --curves");
-        let speakers = |before, shown, name| choose(dts, before, shown, name);
+        let speakers =
+            |before, shown, name| choose(|ui, options| dts(ui, options, None), before, shown, name);
         let x = "7.1.4, DTS:X";
         assert_eq!(speakers("--bits 16 --adpcm", x, x), "--adpcm");
         assert_eq!(
@@ -1069,7 +1144,7 @@ pub mod tests {
                 Some(rate) => format!("{rate} kbit/s"),
                 None => "448 kbit/s (the encoder's own)".to_string(),
             };
-            choose(joc, before, &shown, name)
+            choose(|ui, options| joc(ui, options, None), before, &shown, name)
         };
         let default = "448 kbit/s (the encoder's own)";
         assert_eq!(click("--bitrate --curves", default), "--curves");
@@ -1110,7 +1185,7 @@ pub mod tests {
                     events,
                     ..Default::default()
                 };
-                let mut output = ctx.run_ui(input, |root| ui(root, config, &[]));
+                let mut output = ctx.run_ui(input, |root| ui(root, config, &[], None));
                 output.textures_delta.clear();
             };
             let press = |key| {
@@ -1175,7 +1250,7 @@ pub mod tests {
             };
             let mut output = ctx.run_ui(input, |root| {
                 let drawn = config.clone();
-                ui(root, config, &[]);
+                ui(root, config, &[], None);
                 saved |= crate::edit::settle(root, &mut edit, drawn, config);
             });
             output.textures_delta.clear();
@@ -1243,7 +1318,7 @@ pub mod tests {
             dts_opts: "--layout 7.1 --bits 16".into(),
             ..Config::default()
         };
-        let said = |config: &Config, encoder| summary(encoder, config).unwrap();
+        let said = |config: &Config, encoder| summary(encoder, config, None).unwrap();
         assert_eq!(
             said(&config, Encoder::Hz),
             "lossless · thorough search · GPU (hip) · + 2 options"
@@ -1288,7 +1363,7 @@ pub mod tests {
                 iamf_opts: options.into(),
                 ..Config::default()
             };
-            summary(encoder, &config)
+            summary(encoder, &config, None)
         };
         for (encoder, options, why) in [
             (Encoder::Joc, "--bitrate '700", "unbalanced quote"),
@@ -1331,7 +1406,7 @@ pub mod tests {
             let judged = [(Encoder::Hz.into(), verdict)];
             crate::view_film::tests::texts(1040.0, |ui| {
                 theme::set_open(ui.ctx(), FORMATS[0].fold(), open);
-                super::ui(ui, &mut config, &judged);
+                super::ui(ui, &mut config, &judged, None);
             })
         };
         let refused = Verdict::Refused(why.into());
@@ -1385,6 +1460,108 @@ pub mod tests {
             };
             assert_eq!(dts.brief(&config), brief, "{options}");
         }
+    }
+
+    /// What the formats' settings show, and the entries of the menu of what
+    /// TrueHD runs on once it is open.
+    fn runs_on_shows(options: &str, gpus: Option<&Gpus>) -> (Vec<String>, String) {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut options = options.to_string();
+        let mut texts = Vec::new();
+        let mut frame = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(700.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut found = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                runs_on(ui, &mut options, gpus);
+            });
+            output.textures_delta.clear();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let at = text.pos + text.galley.rect.center().to_vec2();
+                    found.push((text.galley.text().to_string(), at));
+                }
+            }
+            texts = found.iter().map(|(text, _)| text.clone()).collect();
+            found
+        };
+        frame(Vec::new());
+        // The menu shows what is set: click that.
+        let shown = frame(Vec::new());
+        let at = shown
+            .iter()
+            .find(|(text, _)| text == "CPU" || text.starts_with("GPU"))
+            .unwrap()
+            .1;
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        frame(Vec::new());
+        frame(Vec::new());
+        (texts, options)
+    }
+
+    #[test]
+    fn only_the_gpus_that_work_are_offered_and_one_that_does_not_is_said() {
+        use omnifrog_core::gpu::Mode::{Cuda, Hip};
+        let gpus = |built: &[gpu::Mode], cards: &[gpu::Mode]| Gpus {
+            built: Some(built.to_vec()),
+            cards: cards.to_vec(),
+        };
+        const AMD: &str = "GPU, AMD (hip)";
+        const NVIDIA: &str = "GPU, NVIDIA (cuda)";
+        for (gpus, offered) in [
+            (gpus(&[Hip], &[Hip]), &[AMD][..]),
+            (gpus(&[Cuda], &[Cuda]), &[NVIDIA]),
+            (gpus(&[Hip, Cuda], &[Hip, Cuda]), &[AMD, NVIDIA]),
+            (gpus(&[Hip], &[Hip, Cuda]), &[AMD]),
+            (gpus(&[Hip, Cuda], &[]), &[]),
+            (gpus(&[], &[Hip]), &[]),
+        ] {
+            let (texts, options) = runs_on_shows("--bitrate 768", Some(&gpus));
+            for name in [AMD, NVIDIA] {
+                let there = texts.iter().any(|text| text == name);
+                assert_eq!(there, offered.contains(&name), "{gpus:?}: {texts:?}");
+            }
+            // The menu's own text and its first entry.
+            assert_eq!(texts.iter().filter(|t| *t == "CPU").count(), 2, "{texts:?}");
+            assert_eq!(options, "--bitrate 768");
+        }
+        // One that was set and does not work here stays, with why.
+        let amd = gpus(&[Hip], &[Hip]);
+        let (texts, options) = runs_on_shows("--gpu cuda", Some(&amd));
+        let has = |what: &str| texts.iter().any(|text| text.contains(what));
+        assert!(has("GPU (cuda), not available"), "{texts:?}");
+        assert!(has("no NVIDIA card on this machine"), "{texts:?}");
+        assert!(has(AMD) && has("CPU"), "{texts:?}");
+        assert_eq!(options, "--gpu cuda");
+        // Until it is known, what is set is neither offered against nor
+        // called wrong.
+        let (texts, _) = runs_on_shows("--gpu cuda", None);
+        assert!(
+            !texts.iter().any(|t| t.contains("not available")),
+            "{texts:?}"
+        );
+        // The folded row says it too.
+        let config = Config {
+            joc_opts: "--gpu cuda".into(),
+            ..Config::default()
+        };
+        let folded = summary(Encoder::Joc, &config, Some(&amd)).unwrap();
+        assert!(folded.contains("GPU (cuda) not available"), "{folded}");
     }
 
     #[test]

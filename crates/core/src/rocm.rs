@@ -345,6 +345,15 @@ pub fn check() -> Option<Report> {
     check_in(Path::new("/sys"), &|key| std::env::var(key).ok())
 }
 
+/// Whether ROCm shows a card to a program started from here.
+pub fn has_card() -> bool {
+    cfg!(target_os = "linux") && has_card_in(Path::new("/sys"), &|key| std::env::var(key).ok())
+}
+
+fn has_card_in(sys: &Path, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    !visible(&cards(sys), env).is_empty()
+}
+
 /// [`check`] against the topology under `sys`, with `env` for the
 /// variables.
 pub fn check_in(sys: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<Report> {
@@ -625,6 +634,17 @@ mod tests {
     fn no_topology_is_nothing_to_compare() {
         let sys = Sys::new("empty", &[]);
         assert_eq!(sys.check(&[(OVERRIDE, "11.0.0")]), None);
+    }
+
+    #[test]
+    fn a_card_counts_when_rocm_shows_it() {
+        let sys = Sys::new("has-card", &[(RDNA4, 0, None)]);
+        assert!(has_card_in(&sys.0, &|_| None));
+        let hidden = |key: &str| (key == "ROCR_VISIBLE_DEVICES").then(String::new);
+        assert!(!has_card_in(&sys.0, &hidden));
+        let hidden = |key: &str| (key == "HIP_VISIBLE_DEVICES").then(|| "-1".to_string());
+        assert!(!has_card_in(&sys.0, &hidden));
+        assert!(!has_card_in(&Sys::new("no-card", &[]).0, &|_| None));
     }
 
     #[test]
