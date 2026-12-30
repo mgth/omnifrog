@@ -285,9 +285,10 @@ pub(crate) const LONGEST_NAME: usize = 255;
 
 /// The file a remux writes beside `output` until it is whole, hidden and
 /// with an extension no library scanner takes for a track:
-/// `.omnifrog~<hash>.part`. It is the job's own (`dir`), so that two runs
-/// that would give a track the same name do not write into each other's, and
-/// the next run of a job that was stopped removes what it left.
+/// `.omnifrog~<hash>.part`. It is one for each job (`dir`) and each of its
+/// files, so that two runs that would give a track the same name do not write
+/// into each other's, nor an `.mkv` and an `.mka` of one job; and the next
+/// run of a job that was stopped removes what it left.
 pub fn temporary(dir: &Path, output: &Path) -> Result<PathBuf> {
     let beside = output
         .parent()
@@ -296,7 +297,8 @@ pub fn temporary(dir: &Path, output: &Path) -> Result<PathBuf> {
     fs::create_dir_all(beside).map_err(|e| Error::io(beside, e))?;
     // Where it is, not how it is written: `work` is one in each directory.
     let dir = std::path::absolute(dir).map_err(|e| Error::io(dir, e))?;
-    let name = crate::job::cut(&dir.to_string_lossy(), crate::NAME);
+    let own = dir.join(output.file_name().unwrap_or_default());
+    let name = crate::job::cut(&own.to_string_lossy(), crate::NAME);
     let path = beside.join(format!(".{name}.part"));
     let _ = fs::remove_file(&path);
     Ok(path)
@@ -560,6 +562,9 @@ mod tests {
         assert!(name.starts_with('.') && name.ends_with(".part"), "{name}");
         // Another run's, of the same film in another working directory.
         let other = temporary(Path::new("/other/F.omnifrog"), &output);
+        assert_ne!(path, other.unwrap());
+        // Another file of the same job, which a second run may be writing.
+        let other = temporary(job, &output.with_extension("mkv"));
         assert_ne!(path, other.unwrap());
         // And one directory is one job, relative or not.
         let relative = Path::new("work/F.omnifrog");
