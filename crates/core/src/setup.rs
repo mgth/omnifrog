@@ -169,7 +169,9 @@ fn shows_one(cards: &[String], list: Option<&str>) -> bool {
     let kind = ["GPU-", "MIG-"].into_iter().find(|k| first.starts_with(k));
     kind.is_some_and(|kind| {
         let mut same = cards.iter().filter(|id| id.starts_with(kind));
-        same.any(|id| id.starts_with(first) || id.contains('?'))
+        // The start of two ids names neither.
+        same.clone().filter(|id| id.starts_with(first)).count() == 1
+            || same.any(|id| id.contains('?'))
     })
 }
 
@@ -629,6 +631,8 @@ mod tests {
             assert!(shows_one(&cards, list), "{list:?}");
             assert!(!shows_one(&[], list), "{list:?}");
         }
+        let alike = ids(&["GPU-1234", "GPU-1256"]);
+        assert!(shows_one(&alike, Some("GPU-125")) && !shows_one(&alike, Some("GPU-12")));
         // What the driver alone does not tell.
         let untold = ids(&["GPU-????-????", "MIG-?"]);
         assert!(shows_one(&untold, Some("GPU-99")) && shows_one(&untold, Some("MIG-2")));
