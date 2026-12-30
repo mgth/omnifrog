@@ -361,8 +361,9 @@ pub(crate) fn put(
             let _ = fs::remove_file(finished);
             return Ok(version);
         }
-        // Free all the same: not every file system has links.
-        if !output.exists() {
+        // Free all the same: not every file system has links. A link to a
+        // disk that is away is there too.
+        if fs::symlink_metadata(&output).is_err() {
             return moved(&output).map(|()| version);
         }
         version += 1;
@@ -409,6 +410,13 @@ mod tests {
         });
         give(0, 2);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 501);
+        #[cfg(unix)]
+        {
+            let away = dir.join("film 500.mka");
+            std::os::unix::fs::symlink(dir.join("away"), &away).unwrap();
+            give(500, 2);
+            assert!(away.is_symlink());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
