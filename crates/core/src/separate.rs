@@ -1933,7 +1933,10 @@ fn run(
                 // the worker that began it, which then serves the step.
                 let handed_on = began.is_some();
                 if let Some(mut began) = began {
-                    if let Some(mut running) = began.take_worker() {
+                    // One that died before the step is started again in it.
+                    if let Some(mut running) = began.take_worker()
+                        && running.is_alive()
+                    {
                         running.set_stop(Some(stop.clone()));
                         shared.listen(device, running.pulse());
                         worker = Some(Box::new(running));

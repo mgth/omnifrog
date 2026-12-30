@@ -4450,7 +4450,7 @@ mod tests {
     }
 
     /// A remote that dies on the dub before its step gives its channel back:
-    /// the step makes it from its beginning.
+    /// the step makes it from its beginning, and the remote serves again.
     #[cfg(unix)]
     #[test]
     fn a_remote_that_dies_on_the_early_dub_gives_its_channel_back() {
@@ -4473,6 +4473,8 @@ mod tests {
             after.lines()
         );
         assert!(after.any(&format!("({})", there[0])), "{}", after.lines());
+        // By another worker there: nothing is asked of the one that died.
+        assert!(!after.any("made here instead"), "{}", after.lines());
         same(&made, &expected);
     }
 
