@@ -816,6 +816,7 @@ mod tests {
 
     #[test]
     fn the_configuration_file_is_never_overwritten_behind_the_window() {
+        let _held = crate::task::tests::ENVIRONMENT.lock();
         let dir = std::env::temp_dir().join(format!("omnifrog-gui-config-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

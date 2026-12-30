@@ -326,10 +326,14 @@ fn watch_parent() {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use omnifrog_core::config::{Encoder, Engine, IamfCodec, Remote};
     use omnifrog_core::tls::{Group, Suite, Tls};
+
+    /// Held by the test that changes the environment, and by the one that
+    /// reads the catalogue it names.
+    pub static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The settings reach the worker as the window has them, on the one line
     /// it reads.
@@ -491,7 +495,13 @@ chmod +x tool; : > film.mkv"#;
             assert_eq!(result.is_err(), ran, "{result:?}");
             (lines.join("\n"), asked, ran)
         };
-        let usual = dir.join("film.Omnifrog-gfu3-kf2b-hz.mka");
+        // Named by the catalogue the worker reads, which may be the user's.
+        let _held = ENVIRONMENT.lock();
+        let catalogue = Catalogue::load().unwrap();
+        let code = |key: &str| catalogue.get(key).unwrap().code.clone();
+        let models = &dub.config.models;
+        let codes = format!("{}-{}", code(&models.vo), code(&models.vf));
+        let usual = dir.join(format!("film.Omnifrog-{codes}-hz.mka"));
         std::fs::write(&usual, "from elsewhere").unwrap();
         let (said, asked, ran) = worker(&dub);
         assert!(said.contains("looking at the tracks"), "{said}");
