@@ -192,21 +192,15 @@ pub fn serve() -> std::process::ExitCode {
     }
 }
 
-/// Whether `reply` can be said: JSON has no word for a date before 1970.
-fn send(reply: &Reply) -> bool {
-    let Ok(text) = serde_json::to_string(reply) else {
-        return false;
-    };
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{text}");
-    let _ = out.flush();
-    true
+fn send(reply: &Reply) {
+    if let Ok(text) = serde_json::to_string(reply) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{text}");
+        let _ = out.flush();
+    }
 }
 
-fn perform(
-    request: &Request,
-    send: &(dyn Fn(&Reply) -> bool + Sync),
-) -> Result<Vec<PathBuf>, String> {
+fn perform(request: &Request, send: &(dyn Fn(&Reply) + Sync)) -> Result<Vec<PathBuf>, String> {
     // A trace is for the run's log, which the run keeps here: the window
     // has nothing to do with it.
     let progress = |event: Event| {
@@ -255,13 +249,9 @@ fn perform(
             if dub.replace.is_none() {
                 progress(Event::message("looking at the tracks already there"));
                 let existing = pipeline::existing(&dub.config, &jobs);
-                let asked = |existing| {
+                if !existing.is_empty() {
                     let dub = Dub::clone(dub);
-                    Reply::Ask(Box::new(Asked { dub, existing }))
-                };
-                // Those that cannot be told are kept, as by any run nobody
-                // answered for.
-                if !existing.is_empty() && send(&asked(existing)) {
+                    send(&Reply::Ask(Box::new(Asked { dub, existing })));
                     return Ok(Vec::new());
                 }
             }
@@ -440,7 +430,7 @@ mod tests {
             replace: Some(Replace::Nothing),
             ..Default::default()
         };
-        let refused = perform(&Request::Dub(Box::new(dub)), &|_| true).unwrap_err();
+        let refused = perform(&Request::Dub(Box::new(dub)), &|_| ()).unwrap_err();
         let folder = PathBuf::from("/carried").join("");
         assert!(refused.contains(&folder.display().to_string()), "{refused}");
     }
@@ -486,8 +476,8 @@ chmod +x tool; : > film.mkv"#;
         let worker = |dub: &Dub| {
             let lines = std::sync::Mutex::new(Vec::new());
             let result = perform(&Request::Dub(Box::new(dub.clone())), &|reply| {
-                let line = serde_json::to_string(reply);
-                line.map(|line| lines.lock().unwrap().push(line)).is_ok()
+                let line = serde_json::to_string(reply).unwrap();
+                lines.lock().unwrap().push(line);
             });
             let lines = lines.into_inner().unwrap();
             let asked = lines
@@ -517,12 +507,14 @@ chmod +x tool; : > film.mkv"#;
             assert!(again.is_none() && ran, "{said}");
             assert!(!said.contains("looking at the tracks"), "{said}");
         }
-        // A date that cannot be told is no reason to stop there.
+        // A date from before 1970 is asked about like any other.
         let file = std::fs::File::options().write(true).open(&usual).unwrap();
         let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
         file.set_modified(old).unwrap();
-        let (said, asked, ran) = worker(&dub);
-        assert!(asked.is_none() && ran, "{said}");
+        let (said, old, ran) = worker(&dub);
+        assert!(!ran, "{said}");
+        let old = old.unwrap().existing.remove(0).stamp.unwrap();
+        assert_eq!(old.1, Some(-1_000_000));
         assert_eq!(std::fs::read_to_string(&usual).unwrap(), "from elsewhere");
 
         std::fs::remove_file(&usual).unwrap();

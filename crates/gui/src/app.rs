@@ -930,7 +930,7 @@ mod tests {
             dub,
             existing: vec![Existing {
                 path: "/films/first.mka".into(),
-                stamp: Some((5, Some(std::time::SystemTime::now()))),
+                stamp: Some((5, Some(-1))),
                 differs: vec!["gain of the voices: 0 dB, now 3 dB".into()],
             }],
         };

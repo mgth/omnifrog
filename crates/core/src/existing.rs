@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A track made otherwise that has the name a run would give its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,12 +63,18 @@ impl Replace {
     }
 }
 
-/// What a file was when it was looked at: its size and its date.
-pub type Stamp = (u64, Option<SystemTime>);
+/// What a file was when it was looked at: its size and its date, in
+/// microseconds from 1970, before it too: a `SystemTime` from before has no
+/// JSON form.
+pub type Stamp = (u64, Option<i64>);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let file = fs::metadata(path).ok()?;
-    Some((file.len(), file.modified().ok()))
+    let micros = |date: SystemTime| match date.duration_since(UNIX_EPOCH) {
+        Ok(since) => since.as_micros() as i64,
+        Err(before) => -(before.duration().as_micros() as i64),
+    };
+    Some((file.len(), file.modified().ok().map(micros)))
 }
 
 /// Where one of a run's files goes.
