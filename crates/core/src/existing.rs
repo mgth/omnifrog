@@ -10,9 +10,10 @@
 //! its tags again, whatever its number.
 
 use crate::config::{Config, Inference, Track};
-use crate::job::{Job, Manifest, SeparateState, Step, TrackRef, versioned};
+use crate::job::{Job, MadeWith, Manifest, SeparateState, Step, TrackRef, versioned};
 use crate::{Error, Result, encode, tags};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -82,52 +83,70 @@ pub(crate) struct Place {
     pub other: Option<Existing>,
 }
 
-/// Where each file of `job` goes, in the order of [`Job::outputs`]:
-/// on the one already made with its settings, else on the usual name when
-/// that is free or may be replaced, else on the first version that is free.
-/// `previous` is what the job's directory says of its last run, and `from`
-/// the first step this one does again.
+impl Place {
+    /// Whether a track made otherwise is to be replaced, as was agreed to.
+    pub fn replaces(&self) -> bool {
+        self.version == 1 && self.other.is_some()
+    }
+}
+
+/// The tracks the `n`-th file of a run holds: one, or all in an `.mkv`.
+fn held(manifest: &Manifest, n: usize) -> Vec<Track> {
+    let tracks = manifest.tracks();
+    match manifest.mkv {
+        true => tracks,
+        false => vec![tracks[n]],
+    }
+}
+
+/// Where each file of `job` goes, in the order of [`Job::outputs`]: on the
+/// usual name when the track there may be replaced, else on the one already
+/// made with its settings, else on the first version that is free. `from` is
+/// the first step this run does again, as far as is known before it starts:
+/// [`put`] looks again at what was made.
 pub(crate) fn places(
     config: &Config,
     job: &Job,
-    previous: Option<&Manifest>,
     from: Option<Step>,
     replace: &Replace,
 ) -> Vec<Place> {
     let wanted = as_it_will_be(&job.manifest, from);
-    let tracks = job.manifest.tracks();
     let place = |(n, usual): (usize, PathBuf)| {
-        let made = match job.manifest.mkv {
-            true => &tracks[..],
-            false => &tracks[n..=n],
-        };
         let there = versions(&usual);
         let mut other = None;
         for &version in &there {
             let path = versioned(&usual, version);
-            let differs = differences(config, &path, &wanted, made, previous);
+            // Before its tags are read: they are this file's, or an earlier
+            // one's, never a later one's.
+            let over = stamp(&path);
+            let differs = differences(config, &path, &wanted, &held(&wanted, n));
             if differs.as_ref().is_some_and(Vec::is_empty) {
                 return Place {
-                    over: stamp(&path),
                     usual,
                     version,
+                    over,
                     other: None,
                 };
             }
             if version == 1 {
                 let differs = differs.unwrap_or_default();
+                let agreed = replace.allows(&path);
                 other = Some(Existing { path, differs });
+                if agreed {
+                    return Place {
+                        usual,
+                        version,
+                        over,
+                        other,
+                    };
+                }
             }
         }
-        let over = match &other {
-            Some(found) if replace.allows(&found.path) => stamp(&found.path),
-            _ => None,
-        };
         let free = (1..).find(|version| !there.contains(version));
         Place {
-            version: if over.is_some() { 1 } else { free.unwrap_or(1) },
             usual,
-            over,
+            version: free.unwrap_or(1),
+            over: None,
             other,
         }
     };
@@ -175,29 +194,22 @@ fn as_it_will_be(manifest: &Manifest, from: Option<Step>) -> Manifest {
 }
 
 /// What the file at `path` was made with that `wanted` is not to be, for
-/// the tracks it holds; `None` when neither its tags nor the job that wrote
-/// it say.
+/// the tracks it should hold; `None` when its tags do not say, or say it
+/// holds others of ours.
 fn differences(
     config: &Config,
     path: &Path,
     wanted: &Manifest,
     tracks: &[Track],
-    previous: Option<&Manifest>,
 ) -> Option<Vec<String>> {
     let tagged = tags::read(config, path);
-    // The job says it of what it wrote, until it starts on something else.
-    let finished = previous.filter(|previous| {
-        previous.done >= Step::Remux.number() && previous.outputs.iter().any(|p| p == path)
-    });
+    if tagged.len() != tracks.len() {
+        return None;
+    }
     let mut all = Vec::new();
     for track in tracks {
-        let recorded = tagged.iter().find(|made| made.tracks().contains(track));
-        let made = match (recorded, finished) {
-            (Some(made), _) => made.clone(),
-            (None, Some(previous)) if tagged.is_empty() => tags::recipe(previous, *track)?,
-            _ => return None,
-        };
-        for difference in between(&made, &tags::recipe(wanted, *track)?, *track) {
+        let made = tagged.iter().find(|made| made.tracks().contains(track))?;
+        for difference in between(made, &tags::recipe(wanted, *track)?, *track) {
             if !all.contains(&difference) {
                 all.push(difference);
             }
@@ -289,40 +301,58 @@ fn describe(track: &TrackRef) -> String {
 }
 
 /// The engine and the overlap the stems of `state` were made with, by its
-/// own account, else `run`'s.
+/// own account, else `run`'s; with the elements of each where they differ.
 fn separated_with(state: &Option<SeparateState>, run: Inference) -> String {
     let known = state.as_ref().filter(|state| state.knows_its_settings());
-    let mut all: Vec<String> = match known {
-        Some(state) => state.made_with.iter().map(|made| made.inference).collect(),
-        None => vec![run],
-    }
-    .into_iter()
-    .map(|inference: Inference| {
-        Inference {
-            engine: inference.engine,
-            overlap: inference.overlap,
+    let mut all = BTreeMap::<String, BTreeSet<&str>>::new();
+    let run = [MadeWith {
+        inference: run,
+        elements: Vec::new(),
+    }];
+    for made in known.map_or(&run[..], |state| &state.made_with) {
+        let inference = Inference {
+            engine: made.inference.engine,
+            overlap: made.inference.overlap,
             batch_size: 0,
             ..Inference::default()
-        }
-        .describe()
-    })
-    .collect();
-    all.sort();
-    all.dedup();
-    all.join(" and ")
+        };
+        let elements = all.entry(inference.describe()).or_default();
+        elements.extend(made.elements.iter().map(String::as_str));
+    }
+    if all.len() == 1 {
+        return all.into_keys().collect();
+    }
+    let of = |(how, elements): (String, BTreeSet<&str>)| {
+        let elements: Vec<&str> = elements.into_iter().collect();
+        format!("{how} for {}", elements.join(", "))
+    };
+    all.into_iter().map(of).collect::<Vec<_>>().join(" and ")
 }
 
-/// Give a finished file its name, and return the version it is. The file
-/// it was to take the place of is replaced if it is still the one that was
-/// looked at; any other that is there by now is left, and the next version
-/// that is free is taken. That name is taken before it is written to, so
-/// that no other run can.
-pub(crate) fn put(finished: &Path, place: &Place) -> Result<u32> {
+/// Give the `n`-th file of a run its name, and return the version it is.
+/// The file it was to take the place of is replaced if it is still the one
+/// that was looked at, and was agreed to or made as this one was in the end
+/// (`manifest`): stems that were kept, or had to be made again, are known
+/// only then. Any other is left, and the next version that is free is taken.
+/// That name is taken before it is written to, so that no other run can.
+pub(crate) fn put(
+    config: &Config,
+    finished: &Path,
+    place: &Place,
+    manifest: &Manifest,
+    n: usize,
+) -> Result<u32> {
     let path = |version| versioned(&place.usual, version);
     let moved = |to: &Path| fs::rename(finished, to).map_err(|e| Error::io(to, e));
-    if place.over.is_some() && stamp(&path(place.version)) == place.over {
-        moved(&path(place.version))?;
-        return Ok(place.version);
+    if place.over.is_some() {
+        let there = path(place.version);
+        let same = || differences(config, &there, manifest, &held(manifest, n));
+        if (place.replaces() || same().is_some_and(|differs| differs.is_empty()))
+            && stamp(&there) == place.over
+        {
+            moved(&there)?;
+            return Ok(place.version);
+        }
     }
     let mut version = place.version;
     loop {
@@ -340,5 +370,58 @@ pub(crate) fn put(finished: &Path, place: &Place) -> Result<u32> {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => version += 1,
             Err(e) => return Err(Error::io(&output, e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::tests::manifest;
+
+    /// The same two overlaps on other elements are another track; the size
+    /// of a batch is not.
+    #[test]
+    fn a_separation_of_two_settings_says_which_elements_had_which() {
+        let made = |parts: &[(u32, u32, &[&str])]| {
+            let made_with = parts
+                .iter()
+                .map(|(overlap, batch_size, elements)| MadeWith {
+                    inference: Inference {
+                        overlap: *overlap,
+                        batch_size: *batch_size,
+                        ..Inference::default()
+                    },
+                    elements: elements.iter().map(|e| e.to_string()).collect(),
+                });
+            let mut made = manifest();
+            made.separate_original = Some(SeparateState {
+                signature: String::new(),
+                elements: vec!["10".into(), "11".into()],
+                made_with: made_with.collect(),
+                unrecorded: None,
+                lkfs: -27.0,
+                identical: None,
+            });
+            made
+        };
+        let track = manifest().tracks()[0];
+        let one = made(&[(25, 1, &["10"]), (50, 1, &["11"])]);
+        let other = made(&[(50, 1, &["10"]), (25, 1, &["11"])]);
+        let differs = between(&one, &other, track);
+        assert_eq!(differs.len(), 1, "{differs:?}");
+        assert!(
+            differs[0].contains("25 % overlap for 10 and"),
+            "{differs:?}"
+        );
+        let batches = made(&[(50, 4, &["11"]), (25, 2, &["10"])]);
+        assert_eq!(between(&one, &batches, track), [""; 0]);
+        // One setting for all is said without them.
+        let whole = made(&[(25, 1, &["10", "11"])]);
+        let mut run = manifest();
+        run.inference = Inference {
+            overlap: 25,
+            ..Inference::default()
+        };
+        assert_eq!(between(&whole, &run, track), [""; 0]);
     }
 }

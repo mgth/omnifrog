@@ -202,7 +202,7 @@ fn recorded(tag: &str) -> Option<Manifest> {
 }
 
 /// The recipe of each track of the file at `path` that carries one; none
-/// when it cannot be read, or was made by something else.
+/// when one of them cannot be read, or it was made by something else.
 pub fn read(config: &Config, path: &Path) -> Vec<Manifest> {
     let Ok(ffprobe) = tools::require(config, Tool::Ffprobe) else {
         return Vec::new();
@@ -218,8 +218,10 @@ pub fn read(config: &Config, path: &Path) -> Vec<Manifest> {
         .unwrap_or_default();
     let streams = said["streams"].as_array().into_iter().flatten();
     streams
-        .filter_map(|stream| recorded(stream["tags"]["OMNIFROG_MANIFEST"].as_str()?))
-        .collect()
+        .filter_map(|stream| stream["tags"]["OMNIFROG_MANIFEST"].as_str())
+        .map(recorded)
+        .collect::<Option<_>>()
+        .unwrap_or_default()
 }
 
 /// What separates the parts of a path, on any system: a manifest made on

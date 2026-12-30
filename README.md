@@ -521,9 +521,9 @@ track of the same name what it was made with:
 
 - the same settings: the track is the run's own. There is nothing to do while the job's directory is
   there; once it is gone, the track is made again and replaced;
-- other settings, or none that can be read (a file without these tags): the track is kept, and the
-  new one is written beside it as `…-hz-v2.mka`, then `-v3`. The run says which file it keeps and
-  what differs. The next run with the same settings finds that one again, whatever its number.
+- other settings, or none that can be read (a file without these tags, or one that holds another of
+  this program's tracks besides): the track is kept, and the new one is written beside it as
+  `…-hz-v2.mka`, then `-v3`. The run says which file it keeps and what differs. The next run with the same settings finds that one again, whatever its number.
   `--replace` writes over the track of the usual name instead. The window keeps both.
 
 What is compared: the film and its two tracks, the passage, the models, the pairs, the engine and the
@@ -532,8 +532,14 @@ not: the size of the batches and of the blocks, which are about memory, and the 
 programs, so a track made by an older harlettizer with the same settings counts as the same. The
 engine and the overlap never make a kept job separate again: that is still `--restart`.
 
+A file named in an option counts by its name alone, which is all the tags say of it. harlettizer
+takes the settings its frames are signed with and the reports it writes that way, and the sound
+depends on none of them.
+
 The file is looked at once more when the track is finished: one that came or changed during the run
-is never written over, even with `--replace`, and the new track takes the next free number.
+is never written over, even with `--replace`, and the new track takes the next free number. Without
+`--replace` it also does when the track turned out to be made otherwise than the one there, from
+stems kept from a run with another overlap for one.
 
 ## The test bench
 

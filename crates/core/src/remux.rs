@@ -102,46 +102,42 @@ pub struct NewTrack<'a> {
 /// timestamps where they belong, and still spans any film.
 const TIMESTAMP_SCALE: &str = "100000";
 
-/// Write a new track alone, as an `.mka`, beside `output` and hidden: what
-/// it returns is for [`crate::existing::put`] to give its name.
+/// Write a new track alone, as an `.mka`, in the file [`temporary`] gives,
+/// for [`crate::existing::put`] to name.
 pub fn mka(
     config: &Config,
     track: NewTrack,
     start: f64,
-    output: &Path,
+    temporary: &Path,
     progress: Progress,
-) -> Result<PathBuf> {
+) -> Result<()> {
     let mkvmerge = tools::require(config, Tool::Mkvmerge)?;
-    let temporary = temporary(output)?;
     let mut command = crate::run::command(mkvmerge);
-    command.args(["--gui-mode", "-o"]).arg(&temporary).args([
+    command.args(["--gui-mode", "-o"]).arg(temporary).args([
         "--timestamp-scale",
         TIMESTAMP_SCALE,
         "--no-chapters",
     ]);
     new_track(&mut command, track, start, true);
-    merge(command, &temporary, progress)?;
-    Ok(temporary)
+    merge(command, temporary, progress)
 }
 
 /// Write the full film: the source's picture, subtitles, chapters and
-/// attachments, the new tracks, the original, and the dub as it was; beside
-/// `output` as [`mka`] does.
+/// attachments, the new tracks, the original, and the dub as it was; in
+/// `temporary` as [`mka`] does.
 pub fn mkv(
     config: &Config,
     source: &Path,
     original: &TrackRef,
     dub: &TrackRef,
     new: &[NewTrack],
-    output: &Path,
+    temporary: &Path,
     progress: Progress,
-) -> Result<PathBuf> {
+) -> Result<()> {
     let mkvmerge = tools::require(config, Tool::Mkvmerge)?;
     let ids = identify(&mkvmerge, source)?;
-    let temporary = temporary(output)?;
-    let command = mkv_command(&mkvmerge, &ids, source, original, dub, new, &temporary)?;
-    merge(command, &temporary, progress)?;
-    Ok(temporary)
+    let command = mkv_command(&mkvmerge, &ids, source, original, dub, new, temporary)?;
+    merge(command, temporary, progress)
 }
 
 /// The mkvmerge that writes the full film into `temporary`: the source
@@ -284,28 +280,22 @@ fn merge(command: Command, temporary: &Path, progress: Progress) -> Result<()> {
     Ok(())
 }
 
-/// What the temporary's name has before and after the final file's.
-const HIDDEN: (&str, &str) = (".", ".part");
+/// The longest name of a file here, in bytes: what most file systems take.
+pub(crate) const LONGEST_NAME: usize = 255;
 
-/// The longest name of a file here whose temporary can be written beside it,
-/// in bytes: most file systems take 255.
-pub(crate) const LONGEST_NAME: usize = 255 - HIDDEN.0.len() - HIDDEN.1.len();
-
-/// `.<name>.part` beside the final file: hidden, and with an extension no
-/// library scanner takes for a track.
-fn temporary(output: &Path) -> Result<PathBuf> {
-    let dir = output
+/// The file a remux writes beside `output` until it is whole, hidden and
+/// with an extension no library scanner takes for a track:
+/// `.omnifrog~<hash>.part`. It is the job's own (`dir`), so that two runs
+/// that would give a track the same name do not write into each other's, and
+/// the next run of a job that was stopped removes what it left.
+pub fn temporary(dir: &Path, output: &Path) -> Result<PathBuf> {
+    let beside = output
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-    let name = output
-        .file_name()
-        .ok_or_else(|| Error::msg(format!("{}: not a file name", output.display())))?;
-    let mut hidden = std::ffi::OsString::from(HIDDEN.0);
-    hidden.push(name);
-    hidden.push(HIDDEN.1);
-    let path = dir.join(hidden);
+    fs::create_dir_all(beside).map_err(|e| Error::io(beside, e))?;
+    let name = crate::job::cut(&dir.to_string_lossy(), crate::NAME);
+    let path = beside.join(format!(".{name}.part"));
     let _ = fs::remove_file(&path);
     Ok(path)
 }
@@ -557,10 +547,17 @@ mod tests {
         let dir = std::env::temp_dir();
         let taken = dir.join(format!("omnifrog-remux-{}", std::process::id()));
         fs::write(&taken, b"").unwrap();
-        let path = temporary(&taken.join("F.Omnifrog-x.mka"));
+        let job = Path::new("/work/F.omnifrog");
+        let path = temporary(job, &taken.join("F.Omnifrog-x.mka"));
         assert!(path.is_err());
         let _ = fs::remove_file(&taken);
-        let path = temporary(&dir.join("F.Omnifrog-x.mka")).unwrap();
-        assert_eq!(path, dir.join(".F.Omnifrog-x.mka.part"));
+        let output = dir.join("F.Omnifrog-x.mka");
+        let path = temporary(job, &output).unwrap();
+        assert_eq!(path.parent(), Some(&*dir));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with('.') && name.ends_with(".part"), "{name}");
+        // Another run's, of the same film in another working directory.
+        let other = temporary(Path::new("/other/F.omnifrog"), &output);
+        assert_ne!(path, other.unwrap());
     }
 }

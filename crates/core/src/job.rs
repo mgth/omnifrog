@@ -823,7 +823,7 @@ const HASH: usize = 9;
 /// spelled out rather than taken from the standard library, whose hasher may
 /// change between releases: a job has to find its directory again after an
 /// upgrade.
-fn cut(name: &str, head: &str) -> String {
+pub(crate) fn cut(name: &str, head: &str) -> String {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in name.bytes() {
         hash ^= u32::from(byte);
