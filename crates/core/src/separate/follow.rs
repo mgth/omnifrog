@@ -1570,6 +1570,7 @@ impl<'a> Follower<'a> {
             device,
             worker: Some(worker),
             streams: Vec::new(),
+            stop: None,
         });
     }
 
@@ -1924,6 +1925,7 @@ impl Early<'_> {
     /// Stop what its worker does when `stop` is raised, and say when that
     /// worker last moved.
     pub(super) fn watch(&mut self, stop: Stop) -> Pulse {
+        self.machine.stop = Some(stop.clone());
         match &mut self.machine.worker {
             Some(worker) => {
                 worker.set_stop(Some(stop));
@@ -1938,16 +1940,13 @@ impl Early<'_> {
     /// worker for the normal dub step, including an already complete
     /// channel. `Ok(false)`: there is nothing to advance. A channel that
     /// fails goes back in line, from its beginning, for another machine or
-    /// for the dub's step.
+    /// for the dub's step, with the others begun here if the worker is gone.
     pub(super) fn advance(&mut self, who: &str, progress: Progress) -> Result<bool> {
         let common = self.common;
         let machine = &mut *self.machine;
         let Some(worker) = machine.worker.as_mut() else {
             return Ok(false);
         };
-        if !worker.is_alive() {
-            return Ok(false);
-        }
         let index = match machine.streams.iter().position(|s| s.written < s.length) {
             Some(i) => i,
             None => {
@@ -2006,12 +2005,20 @@ impl Early<'_> {
             }
         });
         if let Err(why) = result {
-            let lost = machine.streams.remove(index);
-            let pass = lost.pass;
-            common.made(pass, None, progress);
-            // Gone from the disk first: whoever takes the pass writes there.
-            machine.let_go(lost);
-            common.back(pass);
+            // A worker that is gone will not finish the others either.
+            let gone = !worker.is_alive();
+            for i in (0..machine.streams.len()).rev() {
+                let stream = &machine.streams[i];
+                if i != index && !(gone && stream.written < stream.length) {
+                    continue;
+                }
+                let lost = machine.streams.remove(i);
+                let pass = lost.pass;
+                common.made(pass, None, progress);
+                // Gone from the disk first: whoever takes the pass writes there.
+                machine.let_go(lost);
+                common.back(pass);
+            }
             return Err(why);
         }
         progress(Event::message(format!(
@@ -2036,6 +2043,8 @@ pub(super) struct Machine {
     device: usize,
     worker: Option<Worker>,
     streams: Vec<Stream>,
+    /// What stops the blocks still coming back since [`Early::watch`].
+    stop: Option<Stop>,
 }
 
 impl Machine {
@@ -2101,6 +2110,12 @@ impl Machine {
 
     pub(super) fn take_worker(&mut self) -> Option<Worker> {
         self.worker.take()
+    }
+
+    /// The stop its next step goes on with: a block still coming back knows
+    /// no other. Not one that was raised, which would stop the step.
+    pub(super) fn stop(&self) -> Option<Stop> {
+        self.stop.clone().filter(|stop| !stop.raised())
     }
 
     /// How many passes it followed.
@@ -3910,6 +3925,7 @@ mod tests {
                 device: 0,
                 worker: Some(Worker::start_command(mock(env), None, &quiet).unwrap()),
                 streams: Vec::new(),
+                stop: None,
             }],
         }
     }
@@ -3981,6 +3997,7 @@ mod tests {
                 device: 0,
                 worker: Some(worker),
                 streams,
+                stop: None,
             };
             machine.keep_begun(&common, &quiet);
             let followed = Followed {
@@ -4148,7 +4165,7 @@ mod tests {
         let worker = worker.as_mut().unwrap();
         worker.kill_now();
         assert!(!worker.is_alive());
-        assert!(!advance_here(&mut followed).unwrap());
+        assert!(advance_here(&mut followed).is_err());
         let beside = followed.beside();
         assert!(beside.lock().is_some());
         // Nobody else gets it meanwhile; once both let go, anyone does.
@@ -4184,6 +4201,7 @@ mod tests {
             device: 1,
             worker: Some(*worker),
             streams: Vec::new(),
+            stop: None,
         });
         dub
     }
@@ -4291,6 +4309,50 @@ mod tests {
         bench.separate_dub(&job, &film.channels(), Some(dub), &[], &said.progress());
         assert!(!said.any("made whole instead"), "{}", said.lines());
         same(&Bench::outputs(&job), &expected);
+    }
+
+    /// A remote that is gone between two blocks, with two channels begun: both
+    /// are in line at once for whoever still can.
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_gone_between_two_blocks_gives_back_all_it_began() {
+        let mut bench = Bench::new("early-gone");
+        let film = Film::objects(1, 60_000).dubbed();
+        let job = bench.job("early", Pairs::default());
+        film.extracted(&job.extract_dir());
+        bench.config.remotes = vec![far_mock(&bench, &[])];
+        let mut dub = waiting_dub_beside(&bench, &job, &film, &[]);
+        let line = in_line(&dub);
+        assert!(advance_there(&mut dub).unwrap());
+        let first = dub.machines[1].streams.remove(0);
+        assert!(advance_there(&mut dub).unwrap());
+        dub.machines[1].streams.insert(0, first);
+        assert_eq!(in_line(&dub), line[2..]);
+        dub.machines[1].worker.as_mut().unwrap().kill_now();
+        assert!(advance_there(&mut dub).is_err());
+        assert!(dub.passes().is_empty());
+        assert_eq!(in_line(&dub), line);
+    }
+
+    /// A block still coming back when the dub's step begins is stopped with
+    /// that step, which goes on with the same stop, unless it was raised.
+    #[test]
+    fn the_dub_s_step_stops_the_blocks_begun_before_it() {
+        let bench = Bench::new("early-stop");
+        let film = Film::objects(1, 60_000).dubbed();
+        let job = bench.job("early", Pairs::default());
+        film.extracted(&job.extract_dir());
+        let mut dub = waiting_dub(&bench, &job, &film, &[]);
+        let stop = Stop::new();
+        dub.early(1).remove(0).unwrap().watch(stop.clone());
+        let step = |dub: &Followed| {
+            let mut shared = super::super::Shared::new([0].into(), 1, 2);
+            shared.hand_on(1, &dub.machines[0]);
+            shared
+        };
+        step(&dub).fail(0, Error::msg("the disk is full"));
+        assert!(stop.raised());
+        assert!(!step(&dub).stop(1).raised());
     }
 
     /// The original of `film` separated beside a remote, the mock for

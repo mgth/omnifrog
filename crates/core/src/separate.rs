@@ -1224,6 +1224,15 @@ impl Shared {
         queue.pending[device] += count;
     }
 
+    /// The remote `device` comes with what it `began`: its passes, and the
+    /// stop of the blocks still coming back.
+    fn hand_on(&mut self, device: usize, began: &Machine) {
+        self.expect(device, began.followed());
+        if let Some(stop) = began.stop() {
+            self.stops[device] = stop;
+        }
+    }
+
     /// `device` goes on `pass`, one it followed during the extraction and
     /// was counted for ([`Shared::expect`]): a pass under way like any
     /// other, which another device makes again, and may claim first, once
@@ -1556,11 +1565,12 @@ fn run(
             let mut handed: Vec<Option<Machine>> = (0..devices)
                 .map(|device| followed.as_mut().and_then(|f| f.machine(device)))
                 .collect();
-            let shared = Shared::new(todo.iter().copied().collect(), plan.passes.len(), devices);
+            let mut shared =
+                Shared::new(todo.iter().copied().collect(), plan.passes.len(), devices);
             // Include remote tails in the queue's completion and stall checks.
             for (device, began) in handed.iter().enumerate().skip(1) {
                 if let Some(began) = began {
-                    shared.expect(device, began.followed());
+                    shared.hand_on(device, began);
                 }
             }
             // With remotes, every line says which machine it is about.
