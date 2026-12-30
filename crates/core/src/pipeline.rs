@@ -346,6 +346,7 @@ fn run_logged(
     let models = (model_original, model_dub);
     let manifest = asked(config, options, &media, (original, dub), models);
     let mut job = Job::new(config, manifest);
+    let _alone = job.alone()?;
     let (previous, complaint) = job.previous();
     if let Some(complaint) = complaint {
         progress(Event::message(complaint));
@@ -706,11 +707,6 @@ fn run_logged(
             }
             Step::Remux => {
                 announce(step, progress);
-                // A run at a time: another of the same job writes the same
-                // files under the same temporary names.
-                let path = job.master_dir().join("remux.lock");
-                let alone = std::fs::File::create(&path).map_err(|e| Error::io(&path, e))?;
-                alone.lock().map_err(|e| Error::io(&path, e))?;
                 let made = job.manifest.tracks();
                 let names = remux::track_names(&made, &job.manifest.dts_opts);
                 let mut streams = Vec::new();
@@ -3789,36 +3785,43 @@ echo ']}}'"#,
         assert_eq!(fs::read_to_string(&usual).unwrap(), both);
     }
 
-    /// Two runs that finish one job at once both write whole files.
+    /// A job is one run's from its manifest to its cleanup: another, with
+    /// other options, is refused and touches nothing of it.
     #[cfg(unix)]
     #[test]
-    fn two_runs_of_a_finished_job_do_not_write_into_each_other_s_file() {
+    fn a_second_run_of_a_job_is_refused_until_the_first_is_done() {
         let (mut fakes, film, usual) = made("two-runs", "");
-        let whole = fs::metadata(&usual).unwrap().len();
-        fs::write(&usual, "from elsewhere").unwrap();
+        fs::remove_file(&usual).unwrap();
+        fakes.config.keep_work = false;
+        let dir = fakes.separated(&film).dir;
         let mkvmerge = fakes.config.tools.mkvmerge.take().unwrap();
-        let slow = format!("'{}' \"$@\"\nsleep 0.5", mkvmerge.display());
+        let (begun, go) = (dir.with_extension("begun"), dir.with_extension("go"));
+        let slow = format!(
+            "touch '{}'\nfor n in $(seq 200); do [ -e '{}' ] && break; sleep 0.05; done\n\
+             '{}' \"$@\"",
+            begun.display(),
+            go.display(),
+            mkvmerge.display()
+        );
         fakes.config.tools.mkvmerge = Some(fakes.tools.script("mkvmerge-slow", &slow));
-        let film = Options {
-            replace: Replace::Any,
-            ..film
-        };
-        let mut outputs: Vec<PathBuf> = std::thread::scope(|scope| {
-            let after = |millis| {
-                let (fakes, film) = (&fakes, &film);
-                scope.spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(millis));
-                    told(fakes, film).1.outputs.remove(0)
-                })
-            };
-            // The second comes while the first is writing.
-            [after(0), after(250)].map(|run| run.join().unwrap()).into()
+        let mut other = fakes.config.clone();
+        other.iamf_opts = "--dialnorm -20".into();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| told(&fakes, &film).1.outputs);
+            while !begun.exists() && !first.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let before = holds(&dir);
+            let refused = run(&other, &film, &|_| {}).unwrap_err().to_string();
+            let after = holds(&dir);
+            fs::write(&go, "").unwrap();
+            assert_eq!(first.join().unwrap(), [usual]);
+            assert!(refused.contains("another run is at work"), "{refused}");
+            assert_eq!(after, before);
         });
-        outputs.sort();
-        for output in &outputs {
-            assert_eq!(fs::metadata(output).unwrap().len(), whole);
-        }
-        assert!(outputs.contains(&usual), "{outputs:?}");
+        assert!(!dir.exists());
+        fakes.separated(&film);
+        run(&other, &film, &|_| {}).unwrap();
     }
 
     /// A codec the free options name is not one that can be chosen, LPCM: a

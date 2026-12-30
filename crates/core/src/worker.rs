@@ -1731,36 +1731,7 @@ impl Lock {
     /// has looked held for [`TAKE_GRACE`].
     pub(crate) fn take_for(work_dir: &Path, name: &str, run: Option<&str>) -> Result<Self> {
         fs::create_dir_all(work_dir).map_err(|e| Error::io(work_dir, e))?;
-        let path = work_dir.join(name);
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| Error::io(&path, e))?;
-        let deadline = Instant::now() + TAKE_GRACE;
-        loop {
-            match lock(&file) {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(fs::TryLockError::WouldBlock) => {
-                    let holder = fs::read_to_string(&path).unwrap_or_default();
-                    return Err(Error::msg(format!(
-                        "another run is separating{}; wait for it to finish",
-                        match holder.lines().next().unwrap_or_default().trim() {
-                            "" => String::new(),
-                            pid => format!(" (process {pid})"),
-                        }
-                    )));
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(Error::io(&path, e)),
-            }
-        }
-        let _ = file.set_len(0);
-        let _ = writeln!(file, "{}", std::process::id());
+        let mut file = hold(&work_dir.join(name), "another run is separating")?;
         if let Some(run) = run {
             let _ = writeln!(file, "{run}");
         }
@@ -1781,6 +1752,42 @@ impl Lock {
             }),
         })
     }
+}
+
+/// The file at `path`, created if need be, locked for as long as it is open,
+/// and holding this process's id. Refused, `busy` being what is said of the
+/// run that has it, once it has looked held for [`TAKE_GRACE`].
+pub(crate) fn hold(path: &Path, busy: &str) -> Result<fs::File> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| Error::io(path, e))?;
+    let deadline = Instant::now() + TAKE_GRACE;
+    loop {
+        match lock(&file) {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(path).unwrap_or_default();
+                return Err(Error::msg(format!(
+                    "{busy}{}; wait for it to finish",
+                    match holder.lines().next().unwrap_or_default().trim() {
+                        "" => String::new(),
+                        pid => format!(" (process {pid})"),
+                    }
+                )));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(Error::io(path, e)),
+        }
+    }
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "{}", std::process::id());
+    Ok(file)
 }
 
 /// How long a take waits for a lock that looks held before it refuses.

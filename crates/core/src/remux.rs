@@ -280,8 +280,10 @@ fn merge(command: Command, temporary: &Path, progress: Progress) -> Result<()> {
     Ok(())
 }
 
-/// The longest name of a file here, in bytes: what most file systems take.
-pub(crate) const LONGEST_NAME: usize = 255;
+/// The longest name of a file here, in bytes. Most file systems take 255;
+/// this is what earlier versions cut their names to, which are found again
+/// only if it stays.
+pub(crate) const LONGEST_NAME: usize = 249;
 
 /// The file a remux writes beside `output` until it is whole, hidden and
 /// with an extension no library scanner takes for a track:

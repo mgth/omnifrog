@@ -1025,6 +1025,18 @@ impl Job {
             .collect()
     }
 
+    /// The job for this run alone, until what is returned is dropped: another
+    /// would write the same files and clean them away. The lock is beside the
+    /// directory, `.omnifrog~<hash>.lock`, and stays there as the
+    /// separation's does ([`crate::worker::Lock`]).
+    pub(crate) fn alone(&self) -> Result<fs::File> {
+        let work = self.dir.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(work).map_err(|e| Error::io(work, e))?;
+        let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        let path = work.join(format!(".{}.lock", cut(&name, crate::NAME)));
+        crate::worker::hold(&path, "another run is at work on this film")
+    }
+
     /// Remove what this program put in the job's directory, and the
     /// directory once it is empty. Only its own entries, by name: whatever
     /// else is in there is not this program's to delete.
